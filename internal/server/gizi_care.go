@@ -1036,7 +1036,14 @@ func CreateGiziNutritionEpisodeHandler(c *gin.Context) {
 		respondInternalError(c, err)
 		return
 	}
-	c.JSON(http.StatusCreated, gin.H{"data": episodeJSON(created), "meta": gin.H{}})
+	c.JSON(http.StatusCreated, gin.H{"data": episodeJSON(sqlcgen.ClinicalNutritionEpisode{
+		ID: created.ID, CompanyID: created.CompanyID, MerchantID: created.MerchantID,
+		PersonID: created.PersonID, AdmissionID: created.AdmissionID, Profile: created.Profile,
+		RiskOverride: created.RiskOverride, Status: created.Status, Extras: created.Extras,
+		StartedAt: created.StartedAt, ClosedAt: created.ClosedAt, CreatedAt: created.CreatedAt,
+		CreatedBy: created.CreatedBy, UpdatedAt: created.UpdatedAt, UpdatedBy: created.UpdatedBy,
+		RowVersion: created.RowVersion,
+	}), "meta": gin.H{}})
 }
 
 // GetGiziNutritionEpisodeHandler godoc
@@ -1077,7 +1084,14 @@ func GetGiziNutritionEpisodeHandler(c *gin.Context) {
 		respondInternalError(c, err)
 		return
 	default:
-		resp["episode"] = episodeJSON(episode)
+		resp["episode"] = episodeJSON(sqlcgen.ClinicalNutritionEpisode{
+			ID: episode.ID, CompanyID: episode.CompanyID, MerchantID: episode.MerchantID,
+			PersonID: episode.PersonID, AdmissionID: episode.AdmissionID, Profile: episode.Profile,
+			RiskOverride: episode.RiskOverride, Status: episode.Status, Extras: episode.Extras,
+			StartedAt: episode.StartedAt, ClosedAt: episode.ClosedAt, CreatedAt: episode.CreatedAt,
+			CreatedBy: episode.CreatedBy, UpdatedAt: episode.UpdatedAt, UpdatedBy: episode.UpdatedBy,
+			RowVersion: episode.RowVersion,
+		})
 		// Rules engine D5 (spec §6): level engine + override tampil bersama.
 		risk, _, err := evaluateGiziRisk(c.Request.Context(), q, episode.PersonID, admissionID, episode.Profile)
 		if err != nil {
@@ -1152,7 +1166,14 @@ func giziEpisodeForWrite(c *gin.Context, q *sqlcgen.Queries, merchantID, id pgty
 		respondInternalError(c, err)
 		return sqlcgen.ClinicalNutritionEpisode{}, false
 	}
-	return episode, true
+	return sqlcgen.ClinicalNutritionEpisode{
+		ID: episode.ID, CompanyID: episode.CompanyID, MerchantID: episode.MerchantID,
+		PersonID: episode.PersonID, AdmissionID: episode.AdmissionID, Profile: episode.Profile,
+		RiskOverride: episode.RiskOverride, Status: episode.Status, Extras: episode.Extras,
+		StartedAt: episode.StartedAt, ClosedAt: episode.ClosedAt, CreatedAt: episode.CreatedAt,
+		CreatedBy: episode.CreatedBy, UpdatedAt: episode.UpdatedAt, UpdatedBy: episode.UpdatedBy,
+		RowVersion: episode.RowVersion,
+	}, true
 }
 
 // UpdateGiziNutritionEpisodeHandler godoc
@@ -1250,7 +1271,14 @@ func UpdateGiziNutritionEpisodeHandler(c *gin.Context) {
 	if !refreshGiziRules(c, q, updated.CompanyID, updated.MerchantID, updated.PersonID, updated.AdmissionID, updated.ID) {
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"data": episodeJSON(updated), "meta": gin.H{}})
+	c.JSON(http.StatusOK, gin.H{"data": episodeJSON(sqlcgen.ClinicalNutritionEpisode{
+		ID: updated.ID, CompanyID: updated.CompanyID, MerchantID: updated.MerchantID,
+		PersonID: updated.PersonID, AdmissionID: updated.AdmissionID, Profile: updated.Profile,
+		RiskOverride: updated.RiskOverride, Status: updated.Status, Extras: updated.Extras,
+		StartedAt: updated.StartedAt, ClosedAt: updated.ClosedAt, CreatedAt: updated.CreatedAt,
+		CreatedBy: updated.CreatedBy, UpdatedAt: updated.UpdatedAt, UpdatedBy: updated.UpdatedBy,
+		RowVersion: updated.RowVersion,
+	}), "meta": gin.H{}})
 }
 
 // RevertGiziNutritionProfileHandler godoc
@@ -1310,7 +1338,14 @@ func RevertGiziNutritionProfileHandler(c *gin.Context) {
 		respondInternalError(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"data": episodeJSON(updated), "reverted": true, "meta": gin.H{}})
+	c.JSON(http.StatusOK, gin.H{"data": episodeJSON(sqlcgen.ClinicalNutritionEpisode{
+		ID: updated.ID, CompanyID: updated.CompanyID, MerchantID: updated.MerchantID,
+		PersonID: updated.PersonID, AdmissionID: updated.AdmissionID, Profile: updated.Profile,
+		RiskOverride: updated.RiskOverride, Status: updated.Status, Extras: updated.Extras,
+		StartedAt: updated.StartedAt, ClosedAt: updated.ClosedAt, CreatedAt: updated.CreatedAt,
+		CreatedBy: updated.CreatedBy, UpdatedAt: updated.UpdatedAt, UpdatedBy: updated.UpdatedBy,
+		RowVersion: updated.RowVersion,
+	}), "reverted": true, "meta": gin.H{}})
 }
 
 // ListGiziNutritionEpisodesHandler godoc
@@ -1368,7 +1403,14 @@ func ListGiziNutritionEpisodesHandler(c *gin.Context) {
 				"reverted_at":     tsJSON(ch.RevertedAt),
 			})
 		}
-		item := episodeJSON(e)
+		item := episodeJSON(sqlcgen.ClinicalNutritionEpisode{
+			ID: e.ID, CompanyID: e.CompanyID, MerchantID: e.MerchantID,
+			PersonID: e.PersonID, AdmissionID: e.AdmissionID, Profile: e.Profile,
+			RiskOverride: e.RiskOverride, Status: e.Status, Extras: e.Extras,
+			StartedAt: e.StartedAt, ClosedAt: e.ClosedAt, CreatedAt: e.CreatedAt,
+			CreatedBy: e.CreatedBy, UpdatedAt: e.UpdatedAt, UpdatedBy: e.UpdatedBy,
+			RowVersion: e.RowVersion,
+		})
 		item["kunjungan_count"] = kunjungan
 		item["profile_changes"] = changeList
 		data = append(data, item)

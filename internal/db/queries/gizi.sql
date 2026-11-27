@@ -276,3 +276,45 @@ INSERT INTO clinical.person_growth_context
     (company_id, person_id, bbl_kg, usia_gestasi_mgg, source_ref, recorded_at, recorded_by)
 VALUES ($1, $2, $3, $4, $5, $6, $7)
 RETURNING *;
+
+-- Rule follow-up gizi (plan 2026-11-27-gizi-stunting-g1-api Task 1, spec §5.3;
+-- tabel ref migration 000111, PK (profile, risk_level)).
+-- name: GetNutritionFollowupRule :one
+SELECT * FROM ref.nutrition_followup_rule
+WHERE profile = $1 AND risk_level = $2;
+
+-- Antropometri lengkap SEMUA admission person (plan 2026-11-27 Task 1; kolom
+-- persis ListAnthropometryByAdmission, kondisi per-person). Nama membedakan
+-- dari ListAnthropometryByPerson (titik kurva, kolom minim, growth_series.go).
+-- name: ListAnthropometryFullByPerson :many
+SELECT a.id, a.person_id, a.admission_id, a.measured_at, a.gender, a.age_days,
+       a.bb_kg, a.tb_cm, a.source_ref, a.extras,
+       a.zscore_bbu, a.zscore_tbu, a.zscore_bbtb, a.zscore_imtu, a.zscore_lku,
+       a.zscore_lila, a.imt, a.imt_kategori, a.status, a.curve_version,
+       a.row_version, p.full_name AS person_name
+FROM clinical.anthropometry a
+JOIN core.person p ON p.id = a.person_id
+WHERE a.person_id = $1
+ORDER BY a.measured_at DESC;
+
+-- Konteks lingkungan/WASH person (plan 2026-11-27 Task 1, spec §5.4; tabel
+-- migration 000111, UNIQUE (company_id, person_id)).
+-- name: CreatePersonEnvironmentContext :exec
+INSERT INTO clinical.person_environment_context
+    (company_id, person_id, sumber_air_minum, jamban, jamban_penampung,
+     kloset_anti_vektor, olah_air_rebus, olah_air_endap_saring,
+     olah_air_wadah_aman, ctps_tempat, ctps_air_mengalir, ctps_sabun,
+     sampah_tidak_serakan, sampah_tempat_tertutup, sampah_pilah,
+     sampah_tidak_bakar, sampah_tidak_buang_sungai, limbah_tidak_genangan,
+     limbah_saluran_kedap, limbah_sumur_resapan, source_ref, recorded_at, recorded_by)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16,
+        $17, $18, $19, $20, $21, $22, $23);
+
+-- name: GetPersonEnvironmentContextByPerson :one
+SELECT * FROM clinical.person_environment_context
+WHERE company_id = $1 AND person_id = $2;
+
+-- Riwayat diagnosis person lintas admission (plan 2026-11-27 Task 1, spec §6.6;
+-- clinical.diagnosis tanpa person_id → JOIN operations.admission).
+-- name: ListRecentDiagnosesByPerson :many
+SELECT d.admission_id, d.dx_role, d.primary_code, d.primary_display, a.admission_at, a.admission_type, a.discharge_at FROM clinical.diagnosis d JOIN operations.admission a ON a.id = d.admission_id WHERE a.person_id = $1 AND a.deleted_at IS NULL ORDER BY a.admission_at DESC;
