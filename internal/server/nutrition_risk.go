@@ -87,7 +87,10 @@ func evaluateGiziRisk(ctx context.Context, q *sqlcgen.Queries, personID, admissi
 			mnasfScore, hasMnasf = int(r.Score), true
 		}
 	}
-	rows, err := q.ListAnthropometryByAdmission(ctx, admissionID)
+	// Seri antropometri PER-PERSON lintas admission (plan 2026-11-27-gizi-
+	// stunting-g1-api Task 2, spec §6.6 — hanya scope query dilonggarkan,
+	// D-G1-05; kolom identik ListAnthropometryByAdmission).
+	rows, err := q.ListAnthropometryFullByPerson(ctx, personID)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -189,6 +192,35 @@ func evaluateGiziRisk(ctx context.Context, q *sqlcgen.Queries, personID, admissi
 					}
 				}
 			}
+		}
+	}
+
+	// Determinan non-gizi per-person (plan 2026-11-27-gizi-stunting-g1-api
+	// Task 2, spec §6.6): infeksi/WASH/imunisasi/sos-ek. txDay = hari
+	// transaksi zona merchant admission konteks (jendela 30 hari infeksi).
+	admissionRow, err := q.GetAdmissionByID(ctx, admissionID)
+	if err != nil {
+		return nil, nil, err
+	}
+	person, err := q.GetPersonByID(ctx, personID)
+	if err != nil {
+		return nil, nil, err
+	}
+	loc, err := merchantLocation(ctx, q, admissionRow.MerchantID)
+	if err != nil {
+		return nil, nil, err
+	}
+	txDay := localDayStart(time.Now(), loc)
+	flags, err := giziDeterminantFlags(ctx, q, person, txDay)
+	if err != nil {
+		return nil, nil, err
+	}
+	// Label sos-ek literal §6.2: "Sos-ek: umum · {pendidikan}"; pendidikan
+	// kosong/tak ketemu → "Sos-ek: umum".
+	sosEkLabel := "Sos-ek: umum"
+	if flags.SosEkRentan && person.EducationConceptID.Valid {
+		if disp, err := q.GetConceptDisplayByID(ctx, person.EducationConceptID); err == nil && disp != "" {
+			sosEkLabel = "Sos-ek: umum · " + disp
 		}
 	}
 
@@ -370,6 +402,28 @@ func evaluateGiziRisk(ctx context.Context, q *sqlcgen.Queries, personID, admissi
 		triggers = append(triggers, gin.H{"code": "tinja_pucat", "display_only": true,
 			"label": "Warna tinja " + strconv.Itoa(tinjaNomor)})
 	}
+	// Trigger determinan (spec §6.6, Q1 TERKUNCI: pemicu determinan maks
+	// SEDANG — level tinggi tetap murni indikator klinis; baris level di
+	// bawah menaikkan rendah→sedang untuk semua pemicu, tanpa path
+	// determinan→tinggi). Label literal §6.2. Imunisasi HANYA profil
+	// balita/anak; WASH buruk HANYA bila data tersedia (belum_diisi bukan
+	// pemicu).
+	if flags.InfeksiAktif != "" {
+		triggers = append(triggers, gin.H{"code": "infeksi_aktif", "risk": "sedang",
+			"label": "Infeksi: " + flags.InfeksiAktif + " aktif"})
+	}
+	if flags.WashBurukTersedia {
+		triggers = append(triggers, gin.H{"code": "wash_buruk", "risk": "sedang",
+			"label": "WASH buruk"})
+	}
+	if flags.ImunisasiTertunda && (profile == "balita" || profile == "anak") {
+		triggers = append(triggers, gin.H{"code": "imunisasi_tertunda", "risk": "sedang",
+			"label": "Imunisasi tertunda"})
+	}
+	if flags.SosEkRentan {
+		triggers = append(triggers, gin.H{"code": "sos_ek_rentan", "risk": "sedang",
+			"label": sosEkLabel})
+	}
 	// Level: tinggi bila MST 4–5 / MNA-SF <8 / band anak tinggi /
 	// (lila_kek DAN hb_rendah); sedang bila >= 1 pemicu lain; rendah nihil.
 	level := "rendah"
@@ -381,6 +435,13 @@ func evaluateGiziRisk(ctx context.Context, q *sqlcgen.Queries, personID, admissi
 	}
 	if level == "rendah" && len(triggers) > 0 {
 		level = "sedang"
+	}
+	// Infeksi riwayat display-only (spec §6.6: BUKAN pemicu) — ditambahkan
+	// SETELAH perhitungan level agar tidak ikut len(triggers) rendah→sedang;
+	// tetap masuk triggers[]+reasons[] untuk asesmen.
+	if flags.InfeksiRiwayat {
+		triggers = append(triggers, gin.H{"code": "infeksi_riwayat", "display_only": true,
+			"label": "Infeksi riwayat"})
 	}
 	reasons := make([]string, 0, len(triggers))
 	for _, t := range triggers {

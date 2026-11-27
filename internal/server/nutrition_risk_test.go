@@ -5,6 +5,7 @@ package server_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"testing"
 	"time"
@@ -604,5 +605,280 @@ func TestNutritionRiskBalitaHb(t *testing.T) {
 	postHb(t, f, 9.8)
 	if risk = getRisk(t, f); hbTrigger(t, risk) != nil {
 		t.Fatalf("(f) risk = %v, want tanpa hb_rendah (usia 4 bln)", risk)
+	}
+}
+
+// gziDeterminantTrigger cari trigger by code, return map-nya (nil bila tak ada).
+func gziDeterminantTrigger(t *testing.T, risk map[string]any, code string) map[string]any {
+	t.Helper()
+	raw, ok := risk["triggers"].([]any)
+	if !ok {
+		return nil
+	}
+	for _, tr := range raw {
+		if m, ok := tr.(map[string]any); ok && m["code"] == code {
+			return m
+		}
+	}
+	return nil
+}
+
+// gziSeedWash INSERT clinical.person_environment_context dengan baseline
+// "baik" (sumber pipa, jamban_sendiri+tangki_septik, semua boolean true) —
+// field di `edits` menimpa nilai baseline per kolom (definisi buruk/cukup
+// literal spec §6.6).
+func gziSeedWash(t *testing.T, ctx context.Context, pool *pgxpool.Pool, companyID, personID string, edits map[string]any) {
+	t.Helper()
+	vals := map[string]any{
+		"sumber_air_minum": "pipa", "jamban": "jamban_sendiri",
+		"jamban_penampung": "tangki_septik", "kloset_anti_vektor": true,
+		"olah_air_rebus": true, "olah_air_endap_saring": true, "olah_air_wadah_aman": true,
+		"ctps_tempat": true, "ctps_air_mengalir": true, "ctps_sabun": true,
+		"sampah_tidak_serakan": true, "sampah_tempat_tertutup": true, "sampah_pilah": true,
+		"sampah_tidak_bakar": true, "sampah_tidak_buang_sungai": true,
+		"limbah_tidak_genangan": true, "limbah_saluran_kedap": true, "limbah_sumur_resapan": true,
+	}
+	for k, v := range edits {
+		vals[k] = v
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO clinical.person_environment_context
+		  (company_id, person_id, sumber_air_minum, jamban, jamban_penampung,
+		   kloset_anti_vektor, olah_air_rebus, olah_air_endap_saring, olah_air_wadah_aman,
+		   ctps_tempat, ctps_air_mengalir, ctps_sabun,
+		   sampah_tidak_serakan, sampah_tempat_tertutup, sampah_pilah,
+		   sampah_tidak_bakar, sampah_tidak_buang_sungai,
+		   limbah_tidak_genangan, limbah_saluran_kedap, limbah_sumur_resapan,
+		   source_ref, recorded_at, recorded_by)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,'test',now(),'00000000-0000-0000-0000-000000000000')
+		ON CONFLICT (company_id, person_id) DO NOTHING`,
+		companyID, personID,
+		vals["sumber_air_minum"], vals["jamban"], vals["jamban_penampung"],
+		vals["kloset_anti_vektor"], vals["olah_air_rebus"], vals["olah_air_endap_saring"], vals["olah_air_wadah_aman"],
+		vals["ctps_tempat"], vals["ctps_air_mengalir"], vals["ctps_sabun"],
+		vals["sampah_tidak_serakan"], vals["sampah_tempat_tertutup"], vals["sampah_pilah"],
+		vals["sampah_tidak_bakar"], vals["sampah_tidak_buang_sungai"],
+		vals["limbah_tidak_genangan"], vals["limbah_saluran_kedap"], vals["limbah_sumur_resapan"]); err != nil {
+		t.Fatalf("seed wash: %v", err)
+	}
+}
+
+// gziSeedDiagnosis INSERT clinical.diagnosis satu baris (kolom NOT NULL
+// minimal) untuk person admission terkait.
+func gziSeedDiagnosis(t *testing.T, ctx context.Context, pool *pgxpool.Pool, companyID, merchantID, userID, admissionID, conceptID, code, display string) {
+	t.Helper()
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO clinical.diagnosis
+		  (company_id, merchant_id, admission_id, dx_role, concept_id,
+		   primary_system, primary_code, primary_display, created_by)
+		VALUES ($1,$2,$3,'primary',$4,'icd10',$5,$6,$7)`,
+		companyID, merchantID, admissionID, conceptID, code, display, userID); err != nil {
+		t.Fatalf("seed diagnosis %s: %v", code, err)
+	}
+}
+
+// Konsep/system uji determinan (test DB hanya migrations — tanpa seed
+// katalog, jadi fixture insert sendiri). gziConceptDx = konsep diagnosis,
+// gziConceptEdu = konsep pendidikan display 'S1'.
+const (
+	gziSystemID   = "00000000-0000-0000-0002-000000000099"
+	gziConceptDx  = "00000000-0000-0000-0003-000000000098"
+	gziConceptEdu = "00000000-0000-0000-0003-000000000099"
+	gziPayerID    = "00000000-0000-0000-0013-000000000099"
+)
+
+func gziSeedConcepts(t *testing.T, ctx context.Context, pool *pgxpool.Pool) {
+	t.Helper()
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO terminology.code_system (id, system_uri, name, version)
+		VALUES ($1,'urn:test:gizi-det','gizi-det-test','1.0')
+		ON CONFLICT (id) DO NOTHING`, gziSystemID); err != nil {
+		t.Fatalf("seed code_system: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO terminology.concept (id, code_system_id, code, display)
+		VALUES ($1,$2,'DX-TEST','Test'), ($3,$2,'EDU-TEST-S1','S1')
+		ON CONFLICT (id) DO NOTHING`, gziConceptDx, gziSystemID, gziConceptEdu); err != nil {
+		t.Fatalf("seed concept: %v", err)
+	}
+}
+
+// gziSeedPayer payer self_pay untuk test penjamin admission terakhir.
+func gziSeedPayer(t *testing.T, ctx context.Context, pool *pgxpool.Pool, companyID, merchantID string) {
+	t.Helper()
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO core.payer (id, company_id, merchant_id, code, name, payer_type)
+		VALUES ($1,$2,$3,'UMUM-TEST','Pasien Umum','self_pay')
+		ON CONFLICT (id) DO NOTHING`, gziPayerID, companyID, merchantID); err != nil {
+		t.Fatalf("seed payer: %v", err)
+	}
+}
+
+// TestGiziDeterminantWash — trigger wash_buruk 3 kondisi literal §6.6 +
+// tanpa-baris + baik + cukup (cukup BUKAN pemicu). Profil dewasa (tanpa DOB)
+// supaya domain imunisasi tidak ikut; person tanpa diagnosis → sos-ek/infeksi
+// tidak aktif, jadi level murni dari WASH.
+func TestGiziDeterminantWash(t *testing.T) {
+	ctx := context.Background()
+	pool := newTestPostgresPool(t, ctx)
+	router := gzNewRouter(t, ctx, pool)
+	companyID, merchantID, _, token := gzSeedEnv(t, ctx, pool, router, "detwash")
+
+	newEpisode := func(t *testing.T, label string) string {
+		t.Helper()
+		_, admissionID := cfSeedAdmission(t, ctx, pool, router, token, companyID, merchantID, "gdw-"+label)
+		rec, _ := cfDo(t, router, http.MethodPost, "/api/v1/clinical/nutrition-episode", token, companyID, merchantID, map[string]any{
+			"admission_id": admissionID, "profile": "dewasa"})
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("episode %s = %d", label, rec.Code)
+		}
+		return admissionID
+	}
+	getRisk := func(t *testing.T, admissionID string) map[string]any {
+		t.Helper()
+		rec, resp := cfDo(t, router, http.MethodGet, "/api/v1/clinical/nutrition-episode?admission_id="+admissionID, token, companyID, merchantID, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("get risk = %d: %s", rec.Code, rec.Body.String())
+		}
+		return resp["risk"].(map[string]any)
+	}
+
+	cases := []struct {
+		name  string
+		edits map[string]any
+		seed  bool
+		buruk bool
+		level string
+	}{
+		{"a sumber air tak terlindungi", map[string]any{"sumber_air_minum": "sungai_mata_air_tak_terlindungi"}, true, true, "sedang"},
+		{"b jamban sembarangan", map[string]any{"jamban": "sembarangan", "jamban_penampung": nil}, true, true, "sedang"},
+		{"c olah air rebus+wadah false", map[string]any{"olah_air_rebus": false, "olah_air_wadah_aman": false}, true, true, "sedang"},
+		{"d wash baik", nil, true, false, "rendah"},
+		{"e tanpa baris context", nil, false, false, "rendah"},
+		{"f wash cukup bukan pemicu", map[string]any{"kloset_anti_vektor": false}, true, false, "rendah"},
+	}
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			admissionID := newEpisode(t, fmt.Sprintf("c%d", i))
+			if tc.seed {
+				personID := personOfAdmission(t, ctx, pool, admissionID)
+				gziSeedWash(t, ctx, pool, companyID, personID, tc.edits)
+			}
+			risk := getRisk(t, admissionID)
+			tr := gziDeterminantTrigger(t, risk, "wash_buruk")
+			if tc.buruk && tr == nil {
+				t.Fatalf("(%s) risk = %v, want wash_buruk", tc.name, risk)
+			}
+			if !tc.buruk && tr != nil {
+				t.Fatalf("(%s) risk = %v, want tanpa wash_buruk", tc.name, risk)
+			}
+			if tc.buruk && tr["label"] != "WASH buruk" {
+				t.Fatalf("(%s) label = %v, want 'WASH buruk'", tc.name, tr["label"])
+			}
+			if risk["level"] != tc.level {
+				t.Fatalf("(%s) level = %v, want %s", tc.name, risk["level"], tc.level)
+			}
+		})
+	}
+}
+
+// TestGiziDeterminantInfeksiSosEk — infeksi aktif (A/B ≤30 hari) label
+// "Infeksi: {display} aktif"; riwayat (A/B >30 hari ≤1 tahun) display-only
+// label "Infeksi riwayat" TANPA nama diagnosis; sos_ek_rentan = admission
+// terakhir primary_payer_id IS NULL dengan label "Sos-ek: umum · {pendidikan}"
+// / "Sos-ek: umum" (pendidikan kosong). Ekspektasi dihitung dari definisi
+// §6.6, bukan output kode.
+func TestGiziDeterminantInfeksiSosEk(t *testing.T) {
+	ctx := context.Background()
+	pool := newTestPostgresPool(t, ctx)
+	router := gzNewRouter(t, ctx, pool)
+	companyID, merchantID, userID, token := gzSeedEnv(t, ctx, pool, router, "detinf")
+	gziSeedConcepts(t, ctx, pool)
+	gziSeedPayer(t, ctx, pool, companyID, merchantID)
+
+	newEpisode := func(t *testing.T, label string) string {
+		t.Helper()
+		_, admissionID := cfSeedAdmission(t, ctx, pool, router, token, companyID, merchantID, "gdi-"+label)
+		rec, _ := cfDo(t, router, http.MethodPost, "/api/v1/clinical/nutrition-episode", token, companyID, merchantID, map[string]any{
+			"admission_id": admissionID, "profile": "dewasa"})
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("episode %s = %d", label, rec.Code)
+		}
+		return admissionID
+	}
+	getRisk := func(t *testing.T, admissionID string) map[string]any {
+		t.Helper()
+		rec, resp := cfDo(t, router, http.MethodGet, "/api/v1/clinical/nutrition-episode?admission_id="+admissionID, token, companyID, merchantID, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("get risk = %d: %s", rec.Code, rec.Body.String())
+		}
+		return resp["risk"].(map[string]any)
+	}
+
+	// (a) infeksi aktif: dx A09 hari ini (admission_at sekarang < 30 hari) →
+	// pemicu "Infeksi: Diare aktif" + level sedang; admission tanpa penjamin
+	// (payer di-NULL-kan — fixture cfSeedAdmission selalu set self_pay) →
+	// sos-ek ikut terdeteksi (pendidikan kosong → "Sos-ek: umum").
+	a := newEpisode(t, "a")
+	if _, err := pool.Exec(ctx, `UPDATE operations.admission SET primary_payer_id = NULL WHERE id = $1::uuid`, a); err != nil {
+		t.Fatalf("null-kan payer: %v", err)
+	}
+	gziSeedDiagnosis(t, ctx, pool, companyID, merchantID, userID, a, gziConceptDx, "A09", "Diare")
+	risk := getRisk(t, a)
+	if tr := gziDeterminantTrigger(t, risk, "infeksi_aktif"); tr == nil || tr["label"] != "Infeksi: Diare aktif" {
+		t.Fatalf("(a) risk = %v, want infeksi_aktif 'Infeksi: Diare aktif'", risk)
+	}
+	if tr := gziDeterminantTrigger(t, risk, "sos_ek_rentan"); tr == nil || tr["label"] != "Sos-ek: umum" {
+		t.Fatalf("(a) sos-ek = %v, want 'Sos-ek: umum'", risk["triggers"])
+	}
+	if risk["level"] != "sedang" {
+		t.Fatalf("(a) level = %v, want sedang", risk["level"])
+	}
+
+	// (b) infeksi riwayat: admission_at 200 hari lalu (dalam 1 tahun) →
+	// display-only "Infeksi riwayat" (tanpa nama diagnosis); penjamin diisi
+	// (payer seed self_pay) → TANPA sos-ek → level tetap rendah (display-only
+	// tidak menaikkan level).
+	b := newEpisode(t, "b")
+	if _, err := pool.Exec(ctx, `UPDATE operations.admission SET admission_at = now() - interval '200 days', primary_payer_id = $2::uuid WHERE id = $1::uuid`, b, gziPayerID); err != nil {
+		t.Fatalf("set admission lama+payer: %v", err)
+	}
+	gziSeedDiagnosis(t, ctx, pool, companyID, merchantID, userID, b, gziConceptDx, "B01", "Tifoid")
+	risk = getRisk(t, b)
+	tr := gziDeterminantTrigger(t, risk, "infeksi_riwayat")
+	if tr == nil || tr["label"] != "Infeksi riwayat" || tr["display_only"] != true {
+		t.Fatalf("(b) risk = %v, want infeksi_riwayat display-only 'Infeksi riwayat'", risk)
+	}
+	if gziDeterminantTrigger(t, risk, "infeksi_aktif") != nil {
+		t.Fatalf("(b) risk = %v, want tanpa infeksi_aktif", risk)
+	}
+	if gziDeterminantTrigger(t, risk, "sos_ek_rentan") != nil {
+		t.Fatalf("(b) risk = %v, want tanpa sos_ek_rentan (payer terisi)", risk)
+	}
+	if risk["level"] != "rendah" {
+		t.Fatalf("(b) level = %v, want rendah (riwayat display-only)", risk["level"])
+	}
+
+	// (c) sos-ek dengan pendidikan: dx non-A/B (E11) → tanpa infeksi; person
+	// education EDU-S1 (display seed 'S1') + payer NULL → label
+	// "Sos-ek: umum · S1", level sedang.
+	c := newEpisode(t, "c")
+	personC := personOfAdmission(t, ctx, pool, c)
+	if _, err := pool.Exec(ctx, `UPDATE core.person SET education_concept_id = $2::uuid WHERE id = $1::uuid`, personC, gziConceptEdu); err != nil {
+		t.Fatalf("set pendidikan: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE operations.admission SET primary_payer_id = NULL WHERE id = $1::uuid`, c); err != nil {
+		t.Fatalf("null-kan payer: %v", err)
+	}
+	gziSeedDiagnosis(t, ctx, pool, companyID, merchantID, userID, c, gziConceptDx, "E11", "Diabetes")
+	risk = getRisk(t, c)
+	if tr := gziDeterminantTrigger(t, risk, "sos_ek_rentan"); tr == nil || tr["label"] != "Sos-ek: umum · S1" {
+		t.Fatalf("(c) risk = %v, want sos_ek_rentan 'Sos-ek: umum · S1'", risk)
+	}
+	if gziDeterminantTrigger(t, risk, "infeksi_aktif") != nil || gziDeterminantTrigger(t, risk, "infeksi_riwayat") != nil {
+		t.Fatalf("(c) risk = %v, want tanpa domain infeksi (dx non-A/B)", risk)
+	}
+	if risk["level"] != "sedang" {
+		t.Fatalf("(c) level = %v, want sedang", risk["level"])
 	}
 }
