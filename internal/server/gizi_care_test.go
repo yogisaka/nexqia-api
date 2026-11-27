@@ -213,8 +213,12 @@ func TestGiziNutritionEpisodeAPI(t *testing.T) {
 	}
 	ep := resp["data"].(map[string]any)
 	if ep["profile"] != "dewasa" || ep["status"] != "active" || ep["person_id"] != personID ||
-		ep["admission_id"] != admissionID || ep["closed_at"] != nil || ep["row_version"].(float64) != 1 {
+		ep["admission_id"] != admissionID || ep["closed_at"] != nil || ep["row_version"].(float64) != 2 {
 		t.Fatalf("episode = %v", ep)
+	}
+	// Siklus 'gizi' otomatis dibuat (G1 Task 3): link terisi + ordinal 1.
+	if ep["care_episode_id"] == nil || ep["care_episode_ordinal"].(float64) != 1 {
+		t.Fatalf("siklus = %v", ep)
 	}
 	episodeID := ep["id"].(string)
 
@@ -243,15 +247,16 @@ func TestGiziNutritionEpisodeAPI(t *testing.T) {
 		t.Fatalf("rv conflict = %d %v", rec.Code, resp)
 	}
 
-	// PATCH status closed → closed_at terisi.
+	// PATCH status closed → closed_at terisi (row_version create = 2 via link
+	// UPDATE; PATCH +1 = 3).
 	rec, resp = cfDo(t, router, http.MethodPatch, "/api/v1/clinical/nutrition-episode/"+episodeID, token, companyID, merchantID, map[string]any{
-		"row_version": 1, "status": "closed",
+		"row_version": 2, "status": "closed",
 	})
 	if rec.Code != http.StatusOK {
 		t.Fatalf("close = %d: %s", rec.Code, rec.Body.String())
 	}
 	closed := resp["data"].(map[string]any)
-	if closed["status"] != "closed" || closed["closed_at"] == nil || closed["row_version"].(float64) != 2 {
+	if closed["status"] != "closed" || closed["closed_at"] == nil || closed["row_version"].(float64) != 3 {
 		t.Fatalf("closed = %v", closed)
 	}
 
@@ -650,8 +655,9 @@ func TestGiziProfileGuardAPI(t *testing.T) {
 			t.Fatalf("anthro = %d: %s", rec.Code, rec.Body.String())
 		}
 		// PATCH dewasa→bumil: audit 1 baris, data kunjungan tetap.
+		// row_version create = 2 (link siklus via trg_touch_row).
 		rec, resp = cfDo(t, router, http.MethodPatch, "/api/v1/clinical/nutrition-episode/"+epID, token, companyID, merchantID, map[string]any{
-			"row_version": 1, "profile": "bumil",
+			"row_version": 2, "profile": "bumil",
 		})
 		if rec.Code != http.StatusOK {
 			t.Fatalf("patch = %d: %s", rec.Code, rec.Body.String())
@@ -679,7 +685,7 @@ func TestGiziProfileGuardAPI(t *testing.T) {
 		})
 		epID := resp["data"].(map[string]any)["id"].(string)
 		cfDo(t, router, http.MethodPatch, "/api/v1/clinical/nutrition-episode/"+epID, token, companyID, merchantID, map[string]any{
-			"row_version": 1, "profile": "bumil",
+			"row_version": 2, "profile": "bumil",
 		})
 		// Revert pertama: profil balik dewasa + baris audit reverted_at terisi.
 		rec, resp = cfDo(t, router, http.MethodPost, "/api/v1/clinical/nutrition-episode/"+epID+"/revert-profile", token, companyID, merchantID, nil)
@@ -712,10 +718,10 @@ func TestGiziProfileGuardAPI(t *testing.T) {
 		})
 		oldID := resp["data"].(map[string]any)["id"].(string)
 		cfDo(t, router, http.MethodPatch, "/api/v1/clinical/nutrition-episode/"+oldID, token, companyID, merchantID, map[string]any{
-			"row_version": 1, "profile": "bumil",
+			"row_version": 2, "profile": "bumil",
 		})
 		cfDo(t, router, http.MethodPatch, "/api/v1/clinical/nutrition-episode/"+oldID, token, companyID, merchantID, map[string]any{
-			"row_version": 2, "status": "closed",
+			"row_version": 4, "status": "closed",
 		})
 		rec, resp = cfDo(t, router, http.MethodPost, "/api/v1/clinical/nutrition-episode", token, companyID, merchantID, map[string]any{
 			"admission_id": adm2, "profile": "lansia",
@@ -901,5 +907,300 @@ func TestGiziPemicuBumilEdgeMggKosong(t *testing.T) {
 	}
 	if n := gzNsrCountAdmission(t, ctx, pool, admissionID); n != 1 {
 		t.Fatalf("nsr edge = %d, want 1", n)
+	}
+}
+
+// gzSeedKehamilanCycle inserts an active care_episode kind 'kehamilan'
+// (ordinal 1 — buatan fixture, bukan via API kebidanan) and returns its id.
+func gzSeedKehamilanCycle(t *testing.T, ctx context.Context, pool *pgxpool.Pool, companyID, merchantID, personID string) string {
+	t.Helper()
+	var id string
+	if err := pool.QueryRow(ctx,
+		"INSERT INTO operations.care_episode (company_id, merchant_id, person_id, kind, ordinal_no, status) VALUES ($1::uuid, $2::uuid, $3::uuid, 'kehamilan', 1, 'active') RETURNING id::text",
+		companyID, merchantID, personID).Scan(&id); err != nil {
+		t.Fatalf("seed kehamilan cycle: %v", err)
+	}
+	return id
+}
+
+// gzCycleOf reads (care_episode_id, ordinal_no, kind, status) linked to one
+// nutrition episode (NULL care_episode_id → kind/status "").
+func gzCycleOf(t *testing.T, ctx context.Context, pool *pgxpool.Pool, episodeID string) (string, int, string, string, bool) {
+	t.Helper()
+	var careID *string
+	var ordinal *int
+	var kind, status string
+	if err := pool.QueryRow(ctx, `
+		SELECT ne.care_episode_id::text, ce.ordinal_no, coalesce(ce.kind, ''), coalesce(ce.status, '')
+		FROM clinical.nutrition_episode ne
+		LEFT JOIN operations.care_episode ce ON ce.id = ne.care_episode_id
+		WHERE ne.id = $1::uuid`, episodeID).Scan(&careID, &ordinal, &kind, &status); err != nil {
+		t.Fatalf("cycle of %s: %v", episodeID, err)
+	}
+	id, ord := "", 0
+	if careID != nil {
+		id, ord = *careID, *ordinal
+	}
+	return id, ord, kind, status, careID != nil
+}
+
+// gzGiziCycleCount counts active care_episode kind 'gizi' of a person.
+func gzGiziCycleCount(t *testing.T, ctx context.Context, pool *pgxpool.Pool, personID string) int {
+	t.Helper()
+	var n int
+	if err := pool.QueryRow(ctx,
+		"SELECT count(*) FROM operations.care_episode WHERE person_id = $1::uuid AND kind = 'gizi' AND status = 'active'",
+		personID).Scan(&n); err != nil {
+		t.Fatalf("count gizi cycle: %v", err)
+	}
+	return n
+}
+
+// gzRuntimeRouter builds a second router over a pool connected as
+// app_runtime (login di-enable test-local) — role non-owner sehingga RLS
+// care_episode AKTIF (pola production: runtime bukan pemilik tabel). Dipakai
+// untuk failure deterministik lintas-merchant pada write kedua siklus.
+func gzRuntimeRouter(t *testing.T, ctx context.Context, pool *pgxpool.Pool) *gin.Engine {
+	t.Helper()
+	cc := pool.Config().ConnConfig
+	if _, err := pool.Exec(ctx, "ALTER ROLE app_runtime WITH LOGIN PASSWORD 'gzrt'"); err != nil {
+		t.Fatalf("enable login app_runtime: %v", err)
+	}
+	dsn := fmt.Sprintf("postgres://app_runtime:gzrt@%s:%d/%s?sslmode=disable", cc.Host, cc.Port, cc.Database)
+	rtPool, err := pgxpool.New(ctx, dsn)
+	if err != nil {
+		t.Fatalf("connect app_runtime: %v", err)
+	}
+	t.Cleanup(rtPool.Close)
+	cfg := testConfig()
+	cfg.RateLimitAPITokensPerMinute = 6000
+	cfg.RateLimitAPIBurst = 1000
+	return server.NewRouter(rtPool, newTestRedisClient(t, ctx), cfg)
+}
+
+// TestGiziEpisodeLinksCycle — lifecycle episode ↔ siklus (plan G1 Task 3,
+// spec §6.1): balita → siklus 'gizi' dibuat + terisi; bumil → menaut episode
+// kehamilan aktif bila ada, NULL bila tidak (TANPA siklus 'gizi'); ganti
+// profil bumil→menyusui → re-link siklus 'gizi'; write-1 sukses + write-2
+// gagal → episode TIDAK tersimpan (rollback tx ambient).
+func TestGiziEpisodeLinksCycle(t *testing.T) {
+	ctx := context.Background()
+	pool := newTestPostgresPool(t, ctx)
+	router := gzNewRouter(t, ctx, pool)
+	companyID, merchantID, _, token := gzSeedEnv(t, ctx, pool, router, "link")
+
+	// 1. Balita (non-bumil) → siklus 'gizi' dibuat, ordinal 1 (definisi
+	// kontrak: ordinal = CountCareEpisodePersonKind+1; person baru → 0+1).
+	personID, admissionID := gzSeedBalita(t, ctx, pool, router, token, companyID, merchantID, "lk1")
+	rec, resp := cfDo(t, router, http.MethodPost, "/api/v1/clinical/nutrition-episode", token, companyID, merchantID, map[string]any{
+		"admission_id": admissionID, "profile": "balita",
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create balita = %d: %s", rec.Code, rec.Body.String())
+	}
+	ep1 := resp["data"].(map[string]any)
+	if gzNum(t, ep1["care_episode_ordinal"]) != 1 || ep1["care_episode_id"] == nil {
+		t.Fatalf("balita siklus = %v", ep1)
+	}
+	if careID, ordinal, kind, status, linked := gzCycleOf(t, ctx, pool, ep1["id"].(string)); !linked || kind != "gizi" || status != "active" || ordinal != 1 {
+		t.Fatalf("db balita = linked=%v %s/%d/%s", linked, careID, ordinal, status)
+	}
+	if n := gzGiziCycleCount(t, ctx, pool, personID); n != 1 {
+		t.Fatalf("siklus gizi balita = %d, want 1", n)
+	}
+
+	// 2. Bumil TANPA episode kehamilan aktif → care_episode_id NULL dan
+	// TIDAK membuat siklus 'gizi' (D-G1-01).
+	p2, adm2 := cfSeedAdmission(t, ctx, pool, router, token, companyID, merchantID, "gzlk2")
+	rec, resp = cfDo(t, router, http.MethodPost, "/api/v1/clinical/nutrition-episode", token, companyID, merchantID, map[string]any{
+		"admission_id": adm2, "profile": "bumil",
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create bumil = %d: %s", rec.Code, rec.Body.String())
+	}
+	ep2 := resp["data"].(map[string]any)
+	if ep2["care_episode_id"] != nil || ep2["care_episode_ordinal"] != nil {
+		t.Fatalf("bumil tanpa kehamilan = %v (harus NULL)", ep2)
+	}
+	if _, _, kind, _, linked := gzCycleOf(t, ctx, pool, ep2["id"].(string)); linked || kind != "" {
+		t.Fatalf("bumil tanpa kehamilan db = linked=%v kind=%s", linked, kind)
+	}
+	if n := gzGiziCycleCount(t, ctx, pool, p2); n != 0 {
+		t.Fatalf("bumil tanpa kehamilan siklus gizi = %d, want 0", n)
+	}
+
+	// 3. Bumil DENGAN episode kehamilan aktif → care_episode_id = kehamilan.
+	p3, adm3 := cfSeedAdmission(t, ctx, pool, router, token, companyID, merchantID, "gzlk3")
+	kebID := gzSeedKehamilanCycle(t, ctx, pool, companyID, merchantID, p3)
+	rec, resp = cfDo(t, router, http.MethodPost, "/api/v1/clinical/nutrition-episode", token, companyID, merchantID, map[string]any{
+		"admission_id": adm3, "profile": "bumil",
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create bumil 2 = %d: %s", rec.Code, rec.Body.String())
+	}
+	ep3 := resp["data"].(map[string]any)
+	if ep3["care_episode_id"] != kebID || gzNum(t, ep3["care_episode_ordinal"]) != 1 {
+		t.Fatalf("bumil kehamilan = %v, want care %s ordinal 1", ep3, kebID)
+	}
+	if n := gzGiziCycleCount(t, ctx, pool, p3); n != 0 {
+		t.Fatalf("bumil kehamilan siklus gizi = %d, want 0", n)
+	}
+
+	// 4. Ganti profil bumil→menyusui (lintas kategori) → re-link siklus
+	// 'gizi' baru (ordinal = count+1 = 1). row_version create = 2 (link
+	// UPDATE via trg_touch_row).
+	rec, resp = cfDo(t, router, http.MethodPatch, "/api/v1/clinical/nutrition-episode/"+ep3["id"].(string), token, companyID, merchantID, map[string]any{
+		"row_version": 2, "profile": "menyusui",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("patch menyusui = %d: %s", rec.Code, rec.Body.String())
+	}
+	patched := resp["data"].(map[string]any)
+	if patched["profile"] != "menyusui" || patched["care_episode_id"] == nil || patched["care_episode_id"] == kebID {
+		t.Fatalf("re-link = %v", patched)
+	}
+	if careID, ordinal, kind, status, linked := gzCycleOf(t, ctx, pool, ep3["id"].(string)); !linked || kind != "gizi" || status != "active" || ordinal != 1 || careID == kebID {
+		t.Fatalf("db re-link = %s/%d/%s", kind, ordinal, status)
+	}
+
+	// 5. Rollback write kedua: write-1 (insert nutrition_episode) sukses lalu
+	// write-2 (pastikan siklus 'gizi') GAGAL deterministik — router kedua
+	// connect sebagai app_runtime (non-owner → RLS care_episode aktif).
+	// Siklus 'gizi' aktif person ada di merchant LAIN satu company: pre-check
+	// GetActive (RLS merchant M1) tak melihatnya → CreateCareEpisode INSERT
+	// kena uq_care_episode_active (unique lintas merchant) → re-fetch (RLS
+	// M1) tetap kosong → respondInternalError → respons ≥400 auto-rollback
+	// episode (RunRequestTx).
+	p4, adm4 := gzSeedBalita(t, ctx, pool, router, token, companyID, merchantID, "lk4")
+	rtRouter := gzRuntimeRouter(t, ctx, pool)
+	var m2 string
+	if err := pool.QueryRow(ctx,
+		"INSERT INTO core.merchant (company_id, code, name) VALUES ($1::uuid, 'gzlk-b', 'Gizi Link Merchant B') RETURNING id::text",
+		companyID).Scan(&m2); err != nil {
+		t.Fatalf("seed merchant b: %v", err)
+	}
+	if _, err := pool.Exec(ctx,
+		"INSERT INTO operations.care_episode (company_id, merchant_id, person_id, kind, ordinal_no, status) VALUES ($1::uuid, $2::uuid, $3::uuid, 'gizi', 1, 'active')",
+		companyID, m2, p4); err != nil {
+		t.Fatalf("seed siklus gizi m2: %v", err)
+	}
+	// Saniti: jalur tulis runtime-role harus sehat dulu (episode + siklus
+	// person lain sukses lewat router yang sama) — agar kegagalan berikutnya
+	// benar-benar dari konflik siklus, bukan masalah grants.
+	p5, adm5 := gzSeedBalita(t, ctx, pool, router, token, companyID, merchantID, "lk5")
+	rec, resp = cfDo(t, rtRouter, http.MethodPost, "/api/v1/clinical/nutrition-episode", token, companyID, merchantID, map[string]any{
+		"admission_id": adm5, "profile": "balita",
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("runtime create saniti = %d: %s", rec.Code, rec.Body.String())
+	}
+	rec, resp = cfDo(t, rtRouter, http.MethodPost, "/api/v1/clinical/nutrition-episode", token, companyID, merchantID, map[string]any{
+		"admission_id": adm4, "profile": "balita",
+	})
+	if rec.Code < http.StatusInternalServerError {
+		t.Fatalf("create konflik siklus lintas merchant harus error, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var nEp int
+	if err := pool.QueryRow(ctx,
+		"SELECT count(*) FROM clinical.nutrition_episode WHERE admission_id = $1::uuid", adm4).
+		Scan(&nEp); err != nil || nEp != 0 {
+		t.Fatalf("episode tersimpan setelah write-2 gagal = %d (%v), want 0 (rollback)", nEp, err)
+	}
+	if n := gzGiziCycleCount(t, ctx, pool, p4); n != 1 {
+		t.Fatalf("siklus gizi p4 = %d, want 1 (m2 tidak tersentuh)", n)
+	}
+	if n := gzGiziCycleCount(t, ctx, pool, p5); n != 1 {
+		t.Fatalf("siklus gizi p5 = %d, want 1", n)
+	}
+}
+
+// TestGiziCloseCycle — POST /clinical/nutrition-cycle/:id/close (spec §6.1
+// Q3 terkunci): confirm wajib, reason enum, 404 non-gizi/tertutup, sukses
+// close_context {"confirm":true,"reason":...}; episode per-admission tetap.
+func TestGiziCloseCycle(t *testing.T) {
+	ctx := context.Background()
+	pool := newTestPostgresPool(t, ctx)
+	router := gzNewRouter(t, ctx, pool)
+	companyID, merchantID, _, token := gzSeedEnv(t, ctx, pool, router, "close")
+	_, admissionID := cfSeedAdmission(t, ctx, pool, router, token, companyID, merchantID, "gzcls")
+	rec, resp := cfDo(t, router, http.MethodPost, "/api/v1/clinical/nutrition-episode", token, companyID, merchantID, map[string]any{
+		"admission_id": admissionID, "profile": "dewasa",
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create = %d: %s", rec.Code, rec.Body.String())
+	}
+	epID := resp["data"].(map[string]any)["id"].(string)
+	cycleID := resp["data"].(map[string]any)["care_episode_id"].(string)
+	personID := resp["data"].(map[string]any)["person_id"].(string)
+
+	// Tanpa confirm → 400 pesan kontrak.
+	rec, resp = cfDo(t, router, http.MethodPost, "/api/v1/clinical/nutrition-cycle/"+cycleID+"/close", token, companyID, merchantID, map[string]any{
+		"reason": "rujuk",
+	})
+	if rec.Code != http.StatusBadRequest || resp["error"] != "konfirmasi tutup siklus diperlukan" {
+		t.Fatalf("tanpa confirm = %d %v", rec.Code, resp)
+	}
+	// confirm false → 400 juga.
+	rec, resp = cfDo(t, router, http.MethodPost, "/api/v1/clinical/nutrition-cycle/"+cycleID+"/close", token, companyID, merchantID, map[string]any{
+		"confirm": false, "reason": "rujuk",
+	})
+	if rec.Code != http.StatusBadRequest || resp["error"] != "konfirmasi tutup siklus diperlukan" {
+		t.Fatalf("confirm false = %d %v", rec.Code, resp)
+	}
+	// reason di luar enum → 400 pesan kontrak.
+	rec, resp = cfDo(t, router, http.MethodPost, "/api/v1/clinical/nutrition-cycle/"+cycleID+"/close", token, companyID, merchantID, map[string]any{
+		"confirm": true, "reason": "lain_lain",
+	})
+	if rec.Code != http.StatusBadRequest || resp["error"] != "invalid value for field 'reason'" {
+		t.Fatalf("reason invalid = %d %v", rec.Code, resp)
+	}
+	// id bukan kind 'gizi' → 404.
+	kebID := gzSeedKehamilanCycle(t, ctx, pool, companyID, merchantID, personID)
+	rec, resp = cfDo(t, router, http.MethodPost, "/api/v1/clinical/nutrition-cycle/"+kebID+"/close", token, companyID, merchantID, map[string]any{
+		"confirm": true, "reason": "rujuk",
+	})
+	if rec.Code != http.StatusNotFound || resp["error"] != "siklus gizi tidak ditemukan" {
+		t.Fatalf("close kehamilan = %d %v", rec.Code, resp)
+	}
+	// id tak dikenal → 404.
+	rec, resp = cfDo(t, router, http.MethodPost, "/api/v1/clinical/nutrition-cycle/00000000-0000-0000-0000-00000000000a/close", token, companyID, merchantID, map[string]any{
+		"confirm": true, "reason": "rujuk",
+	})
+	if rec.Code != http.StatusNotFound || resp["error"] != "siklus gizi tidak ditemukan" {
+		t.Fatalf("close unknown = %d %v", rec.Code, resp)
+	}
+
+	// Sukses: close_context {"confirm":true,"reason":"rujuk"} + closed_at.
+	rec, resp = cfDo(t, router, http.MethodPost, "/api/v1/clinical/nutrition-cycle/"+cycleID+"/close", token, companyID, merchantID, map[string]any{
+		"confirm": true, "reason": "rujuk",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("close sukses = %d: %s", rec.Code, rec.Body.String())
+	}
+	data := resp["data"].(map[string]any)
+	if data["id"] != cycleID || data["status"] != "closed" || data["closed_at"] == nil {
+		t.Fatalf("close data = %v", data)
+	}
+	var status, ctxReason string
+	var closedAt *time.Time
+	if err := pool.QueryRow(ctx, `
+		SELECT status::text, close_context->>'reason', closed_at
+		FROM operations.care_episode WHERE id = $1::uuid`, cycleID).
+		Scan(&status, &ctxReason, &closedAt); err != nil || status != "closed" || ctxReason != "rujuk" || closedAt == nil {
+		t.Fatalf("db close = %s/%s/%v (%v), want closed/rujuk/non-null", status, ctxReason, closedAt, err)
+	}
+	// Episode gizi per-admission TIDAK ikut ditutup (lifecycle sendiri).
+	var epStatus string
+	if err := pool.QueryRow(ctx,
+		"SELECT status::text FROM clinical.nutrition_episode WHERE id = $1::uuid", epID).
+		Scan(&epStatus); err != nil || epStatus != "active" {
+		t.Fatalf("episode setelah close = %s (%v), want active", epStatus, err)
+	}
+	// Sudah closed → 404 (idempoten guard).
+	rec, resp = cfDo(t, router, http.MethodPost, "/api/v1/clinical/nutrition-cycle/"+cycleID+"/close", token, companyID, merchantID, map[string]any{
+		"confirm": true, "reason": "rujuk",
+	})
+	if rec.Code != http.StatusNotFound || resp["error"] != "siklus gizi tidak ditemukan" {
+		t.Fatalf("close ulang = %d %v", rec.Code, resp)
 	}
 }

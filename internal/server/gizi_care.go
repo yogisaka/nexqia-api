@@ -16,6 +16,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/yogisaka/nexqia-api/internal/db/sqlcgen"
@@ -29,6 +30,7 @@ func RegisterGiziCareRoutes(rg *gin.RouterGroup) {
 	rg.PATCH("/clinical/nutrition-episode/:id", UpdateGiziNutritionEpisodeHandler)
 	rg.POST("/clinical/nutrition-episode/:id/revert-profile", RevertGiziNutritionProfileHandler)
 	rg.GET("/clinical/nutrition-episodes", ListGiziNutritionEpisodesHandler)
+	rg.POST("/clinical/nutrition-cycle/:id/close", CloseGiziNutritionCycleHandler)
 	rg.POST("/clinical/person-growth-context", CreateGiziGrowthContextHandler)
 }
 
@@ -699,19 +701,133 @@ func latestAnthropometryJSON(r sqlcgen.GetLatestAnthropometryByPersonRow) gin.H 
 	})
 }
 
-func episodeJSON(e sqlcgen.ClinicalNutritionEpisode) gin.H {
+// episodeJSON renders a nutrition episode row plus its siklus anchor fields
+// (plan G1 Task 3): care_episode_id (NULL bila tanpa siklus) dan
+// care_episode_ordinal (ordinal_no care_episode terkait — chip "Siklus #N"
+// RiwayatEpisode FE).
+func episodeJSON(e sqlcgen.ClinicalNutritionEpisode, cycleOrdinal pgtype.Int4) gin.H {
 	return gin.H{
-		"id":            uuidJSON(e.ID),
-		"person_id":     uuidJSON(e.PersonID),
-		"admission_id":  uuidJSON(e.AdmissionID),
-		"profile":       e.Profile,
-		"risk_override": textJSON(e.RiskOverride),
-		"status":        e.Status,
-		"extras":        rawJSONOrNil(e.Extras),
-		"started_at":    tsJSON(e.StartedAt),
-		"closed_at":     tsJSON(e.ClosedAt),
-		"row_version":   e.RowVersion,
+		"id":                   uuidJSON(e.ID),
+		"person_id":            uuidJSON(e.PersonID),
+		"admission_id":         uuidJSON(e.AdmissionID),
+		"profile":              e.Profile,
+		"risk_override":        textJSON(e.RiskOverride),
+		"status":               e.Status,
+		"extras":               rawJSONOrNil(e.Extras),
+		"started_at":           tsJSON(e.StartedAt),
+		"closed_at":            tsJSON(e.ClosedAt),
+		"care_episode_id":      uuidJSON(e.CareEpisodeID),
+		"care_episode_ordinal": intOrNil(cycleOrdinal),
+		"row_version":          e.RowVersion,
 	}
+}
+
+// giziEpisodeJSONByID fetches the episode row + siklus ordinal in one query
+// (LEFT JOIN operations.care_episode) and renders the contract shape. Re-fetch
+// after writes is required: trg_touch_row (000097:129) bumps row_version on
+// the care_episode_id link UPDATE, so the write RETURNING would be stale.
+func giziEpisodeJSONByID(c *gin.Context, id pgtype.UUID) (gin.H, bool) {
+	var e sqlcgen.ClinicalNutritionEpisode
+	var ordinal pgtype.Int4
+	err := TxFromContext(c).QueryRow(c.Request.Context(), `
+		SELECT e.id, e.company_id, e.merchant_id, e.person_id, e.admission_id,
+		       e.profile, e.risk_override, e.status, e.extras, e.started_at,
+		       e.closed_at, e.care_episode_id, e.created_at, e.created_by,
+		       e.updated_at, e.updated_by, e.row_version, ce.ordinal_no
+		FROM clinical.nutrition_episode e
+		LEFT JOIN operations.care_episode ce ON ce.id = e.care_episode_id
+		WHERE e.id = $1`, id).Scan(
+		&e.ID, &e.CompanyID, &e.MerchantID, &e.PersonID, &e.AdmissionID,
+		&e.Profile, &e.RiskOverride, &e.Status, &e.Extras, &e.StartedAt,
+		&e.ClosedAt, &e.CareEpisodeID, &e.CreatedAt, &e.CreatedBy,
+		&e.UpdatedAt, &e.UpdatedBy, &e.RowVersion, &ordinal)
+	if err != nil {
+		respondInternalError(c, err)
+		return nil, false
+	}
+	return episodeJSON(e, ordinal), true
+}
+
+// giziActiveCareEpisodeByKind reads the active care_episode of one kind for a
+// person inline (pola kebEpisodeByID; query kebidanan.sql :18 hardcodes
+// kind='kehamilan' sehingga kind 'gizi' butuh SQL inline — Files: Task 3
+// tidak memuat file query). RLS merchant tetap berlaku di tx ambient.
+func giziActiveCareEpisodeByKind(c *gin.Context, personID pgtype.UUID, kind string) (sqlcgen.OperationsCareEpisode, error) {
+	var ep sqlcgen.OperationsCareEpisode
+	ctx := c.Request.Context()
+	err := TxFromContext(c).QueryRow(ctx, `
+		SELECT id, company_id, merchant_id, person_id, kind, ordinal_no, status,
+		       started_at, closed_at, close_context, row_version, created_at, updated_at
+		FROM operations.care_episode
+		WHERE person_id = $1 AND kind = $2 AND status = 'active'`, personID, kind).Scan(
+		&ep.ID, &ep.CompanyID, &ep.MerchantID, &ep.PersonID, &ep.Kind, &ep.OrdinalNo,
+		&ep.Status, &ep.StartedAt, &ep.ClosedAt, &ep.CloseContext, &ep.RowVersion,
+		&ep.CreatedAt, &ep.UpdatedAt)
+	return ep, err
+}
+
+// giziEnsureCareCycle resolves the siklus anchor for an episode profile
+// (kontrak Task 3, spec §6.1): bumil → episode 'kehamilan' aktif / NULL
+// (TIDAK membuat siklus 'gizi'); profil lain → pastikan siklus 'gizi' aktif
+// (CreateCareEpisode ordinal = Count+1; 23505 race → re-fetch lalu pakai).
+func giziEnsureCareCycle(c *gin.Context, q *sqlcgen.Queries, companyID, merchantID, personID pgtype.UUID, profile string) (pgtype.UUID, bool) {
+	ctx := c.Request.Context()
+	if profile == "bumil" {
+		ep, err := q.GetActiveCareEpisodeByPerson(ctx, personID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return pgtype.UUID{}, true
+		}
+		if err != nil {
+			respondInternalError(c, err)
+			return pgtype.UUID{}, false
+		}
+		return ep.ID, true
+	}
+	ep, err := giziActiveCareEpisodeByKind(c, personID, "gizi")
+	if err == nil {
+		return ep.ID, true
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		respondInternalError(c, err)
+		return pgtype.UUID{}, false
+	}
+	count, err := q.CountCareEpisodePersonKind(ctx, sqlcgen.CountCareEpisodePersonKindParams{PersonID: personID, Kind: "gizi"})
+	if err != nil {
+		respondInternalError(c, err)
+		return pgtype.UUID{}, false
+	}
+	created, err := q.CreateCareEpisode(ctx, sqlcgen.CreateCareEpisodeParams{
+		CompanyID: companyID, MerchantID: merchantID, PersonID: personID,
+		Kind: "gizi", OrdinalNo: int32(count + 1),
+	})
+	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+			// Race: tx lain membuat siklus aktif person yang sama → re-fetch.
+			raced, errR := giziActiveCareEpisodeByKind(c, personID, "gizi")
+			if errR != nil {
+				respondInternalError(c, errR)
+				return pgtype.UUID{}, false
+			}
+			return raced.ID, true
+		}
+		respondInternalError(c, err)
+		return pgtype.UUID{}, false
+	}
+	return created.ID, true
+}
+
+// giziLinkCareEpisode writes nutrition_episode.care_episode_id (write kedua,
+// tx ambient — respons ≥400 auto-rollback). Zero UUID = NULL (bumil tanpa
+// episode kehamilan aktif). trg_touch_row menaikkan row_version baris.
+func giziLinkCareEpisode(c *gin.Context, episodeID, careID pgtype.UUID) bool {
+	if _, err := TxFromContext(c).Exec(c.Request.Context(),
+		`UPDATE clinical.nutrition_episode SET care_episode_id = $2 WHERE id = $1`,
+		episodeID, careID); err != nil {
+		respondInternalError(c, err)
+		return false
+	}
+	return true
 }
 
 func nsrJSON(r sqlcgen.ListLatestNutritionScreeningByAdmissionRow) gin.H {
@@ -1036,14 +1152,24 @@ func CreateGiziNutritionEpisodeHandler(c *gin.Context) {
 		respondInternalError(c, err)
 		return
 	}
-	c.JSON(http.StatusCreated, gin.H{"data": episodeJSON(sqlcgen.ClinicalNutritionEpisode{
-		ID: created.ID, CompanyID: created.CompanyID, MerchantID: created.MerchantID,
-		PersonID: created.PersonID, AdmissionID: created.AdmissionID, Profile: created.Profile,
-		RiskOverride: created.RiskOverride, Status: created.Status, Extras: created.Extras,
-		StartedAt: created.StartedAt, ClosedAt: created.ClosedAt, CreatedAt: created.CreatedAt,
-		CreatedBy: created.CreatedBy, UpdatedAt: created.UpdatedAt, UpdatedBy: created.UpdatedBy,
-		RowVersion: created.RowVersion,
-	}), "meta": gin.H{}})
+	// Siklus anchor (G1 Task 3, spec §6.1): write kedua dalam tx ambient yang
+	// sama — bumil menaut kehamilan aktif/NULL, lainnya pastikan siklus 'gizi'.
+	careID, okC := giziEnsureCareCycle(c, q, AuthCompanyID(c), merchantID, admission.PersonID, req.Profile)
+	if !okC {
+		return
+	}
+	if careID.Valid {
+		if !giziLinkCareEpisode(c, created.ID, careID) {
+			return
+		}
+	}
+	// Re-fetch: link UPDATE (trg_touch_row) menaikkan row_version di atas
+	// nilai RETURNING insert.
+	item, okJ := giziEpisodeJSONByID(c, created.ID)
+	if !okJ {
+		return
+	}
+	c.JSON(http.StatusCreated, gin.H{"data": item, "meta": gin.H{}})
 }
 
 // GetGiziNutritionEpisodeHandler godoc
@@ -1084,14 +1210,11 @@ func GetGiziNutritionEpisodeHandler(c *gin.Context) {
 		respondInternalError(c, err)
 		return
 	default:
-		resp["episode"] = episodeJSON(sqlcgen.ClinicalNutritionEpisode{
-			ID: episode.ID, CompanyID: episode.CompanyID, MerchantID: episode.MerchantID,
-			PersonID: episode.PersonID, AdmissionID: episode.AdmissionID, Profile: episode.Profile,
-			RiskOverride: episode.RiskOverride, Status: episode.Status, Extras: episode.Extras,
-			StartedAt: episode.StartedAt, ClosedAt: episode.ClosedAt, CreatedAt: episode.CreatedAt,
-			CreatedBy: episode.CreatedBy, UpdatedAt: episode.UpdatedAt, UpdatedBy: episode.UpdatedBy,
-			RowVersion: episode.RowVersion,
-		})
+		item, okJ := giziEpisodeJSONByID(c, episode.ID)
+		if !okJ {
+			return
+		}
+		resp["episode"] = item
 		// Rules engine D5 (spec §6): level engine + override tampil bersama.
 		risk, _, err := evaluateGiziRisk(c.Request.Context(), q, episode.PersonID, admissionID, episode.Profile)
 		if err != nil {
@@ -1271,14 +1394,25 @@ func UpdateGiziNutritionEpisodeHandler(c *gin.Context) {
 	if !refreshGiziRules(c, q, updated.CompanyID, updated.MerchantID, updated.PersonID, updated.AdmissionID, updated.ID) {
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"data": episodeJSON(sqlcgen.ClinicalNutritionEpisode{
-		ID: updated.ID, CompanyID: updated.CompanyID, MerchantID: updated.MerchantID,
-		PersonID: updated.PersonID, AdmissionID: updated.AdmissionID, Profile: updated.Profile,
-		RiskOverride: updated.RiskOverride, Status: updated.Status, Extras: updated.Extras,
-		StartedAt: updated.StartedAt, ClosedAt: updated.ClosedAt, CreatedAt: updated.CreatedAt,
-		CreatedBy: updated.CreatedBy, UpdatedAt: updated.UpdatedAt, UpdatedBy: updated.UpdatedBy,
-		RowVersion: updated.RowVersion,
-	}), "meta": gin.H{}})
+	// Re-link siklus lintas kategori (G1 Task 3, spec §6.1): bumil ↔ non-bumil
+	// menaut kind yang cocok profil baru (kehamilan aktif/NULL vs siklus
+	// 'gizi'). SETELAH PATCH sukses — link UPDATE (trg_touch_row) menaikkan
+	// row_version, sehingga UpdateNutritionEpisode optimistic lock tetap
+	// konsisten dengan row_version body klien.
+	if (episode.Profile == "bumil") != (updated.Profile == "bumil") {
+		careID, okC := giziEnsureCareCycle(c, q, updated.CompanyID, updated.MerchantID, updated.PersonID, updated.Profile)
+		if !okC {
+			return
+		}
+		if !giziLinkCareEpisode(c, updated.ID, careID) {
+			return
+		}
+	}
+	item, okJ := giziEpisodeJSONByID(c, updated.ID)
+	if !okJ {
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"data": item, "meta": gin.H{}})
 }
 
 // RevertGiziNutritionProfileHandler godoc
@@ -1338,14 +1472,11 @@ func RevertGiziNutritionProfileHandler(c *gin.Context) {
 		respondInternalError(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"data": episodeJSON(sqlcgen.ClinicalNutritionEpisode{
-		ID: updated.ID, CompanyID: updated.CompanyID, MerchantID: updated.MerchantID,
-		PersonID: updated.PersonID, AdmissionID: updated.AdmissionID, Profile: updated.Profile,
-		RiskOverride: updated.RiskOverride, Status: updated.Status, Extras: updated.Extras,
-		StartedAt: updated.StartedAt, ClosedAt: updated.ClosedAt, CreatedAt: updated.CreatedAt,
-		CreatedBy: updated.CreatedBy, UpdatedAt: updated.UpdatedAt, UpdatedBy: updated.UpdatedBy,
-		RowVersion: updated.RowVersion,
-	}), "reverted": true, "meta": gin.H{}})
+	item, okJ := giziEpisodeJSONByID(c, updated.ID)
+	if !okJ {
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"data": item, "reverted": true, "meta": gin.H{}})
 }
 
 // ListGiziNutritionEpisodesHandler godoc
@@ -1403,19 +1534,106 @@ func ListGiziNutritionEpisodesHandler(c *gin.Context) {
 				"reverted_at":     tsJSON(ch.RevertedAt),
 			})
 		}
-		item := episodeJSON(sqlcgen.ClinicalNutritionEpisode{
-			ID: e.ID, CompanyID: e.CompanyID, MerchantID: e.MerchantID,
-			PersonID: e.PersonID, AdmissionID: e.AdmissionID, Profile: e.Profile,
-			RiskOverride: e.RiskOverride, Status: e.Status, Extras: e.Extras,
-			StartedAt: e.StartedAt, ClosedAt: e.ClosedAt, CreatedAt: e.CreatedAt,
-			CreatedBy: e.CreatedBy, UpdatedAt: e.UpdatedAt, UpdatedBy: e.UpdatedBy,
-			RowVersion: e.RowVersion,
-		})
+		item, okJ := giziEpisodeJSONByID(c, e.ID)
+		if !okJ {
+			return
+		}
 		item["kunjungan_count"] = kunjungan
 		item["profile_changes"] = changeList
 		data = append(data, item)
 	}
 	c.JSON(http.StatusOK, gin.H{"data": data, "meta": gin.H{}})
+}
+
+type closeGiziCycleRequest struct {
+	Confirm *bool  `json:"confirm"`
+	Reason  string `json:"reason"`
+}
+
+var validGiziCloseReasons = map[string]bool{"capaian_target": true, "rujuk": true, "henti_followup": true}
+
+// CloseGiziNutritionCycleHandler godoc
+// @Summary Close a gizi care cycle (manual, with reason — spec §6.1 Q3)
+// @Tags clinical
+// @Accept json
+// @Produce json
+// @Security BearerAuth
+// @Param X-Merchant-ID header string true "Active merchant UUID"
+// @Param id path string true "Care episode (siklus gizi) UUID"
+// @Param request body closeGiziCycleRequest true "Close payload"
+// @Success 200 {object} apiResponse
+// @Failure 400 {object} apiErrorResponse
+// @Failure 404 {object} apiErrorResponse
+// @Router /clinical/nutrition-cycle/{id}/close [post]
+func CloseGiziNutritionCycleHandler(c *gin.Context) {
+	merchantID, ok := requireMerchantHeader(c)
+	if !ok {
+		return
+	}
+	if !RequirePermissionForMerchant(c, PermClinicalNutritionWrite, merchantID) {
+		return
+	}
+	cycleID, okID := parseUUID(c.Param("id"))
+	if !okID {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid episode id"})
+		return
+	}
+	var req closeGiziCycleRequest
+	if !bindJSONOrFields(c, &req) {
+		return
+	}
+	// Konfirmasi wajib (pola dua-langkah CloseKebidananEpisodeHandler —
+	// single-request: body sudah memuat confirm, tanpa step-2 state).
+	if req.Confirm == nil || !*req.Confirm {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "konfirmasi tutup siklus diperlukan"})
+		return
+	}
+	if !validGiziCloseReasons[req.Reason] {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid value for field 'reason'"})
+		return
+	}
+	// Lookup inline (pola kebEpisodeByID): id tak dikenal / merchant lain /
+	// bukan kind 'gizi' / sudah closed → 404 pesan kontrak.
+	var ep sqlcgen.OperationsCareEpisode
+	ctx := c.Request.Context()
+	err := TxFromContext(c).QueryRow(ctx, `
+		SELECT id, company_id, merchant_id, person_id, kind, ordinal_no, status,
+		       started_at, closed_at, close_context, row_version, created_at, updated_at
+		FROM operations.care_episode WHERE id = $1`, cycleID).Scan(
+		&ep.ID, &ep.CompanyID, &ep.MerchantID, &ep.PersonID, &ep.Kind, &ep.OrdinalNo,
+		&ep.Status, &ep.StartedAt, &ep.ClosedAt, &ep.CloseContext, &ep.RowVersion,
+		&ep.CreatedAt, &ep.UpdatedAt)
+	if errors.Is(err, pgx.ErrNoRows) || (err == nil && (ep.MerchantID != merchantID || ep.Kind != "gizi" || ep.Status != "active")) {
+		c.JSON(http.StatusNotFound, gin.H{"error": "siklus gizi tidak ditemukan"})
+		return
+	}
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	// Write-1 (satu-satunya): close + konteks {"confirm":true,"reason":...}.
+	// Episode gizi per-admission TIDAK ikut ditutup (lifecycle sendiri).
+	closeContext, err := json.Marshal(gin.H{"confirm": true, "reason": req.Reason})
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	closed, err := sqlcgen.New(TxFromContext(c)).CloseCareEpisode(ctx, sqlcgen.CloseCareEpisodeParams{
+		ID: ep.ID, Status: "closed", ClosedAt: pgtype.Timestamptz{Time: time.Now().UTC(), Valid: true},
+		CloseContext: closeContext, RowVersion: ep.RowVersion,
+	})
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"data": gin.H{
+		"id":            uuidJSON(closed.ID),
+		"person_id":     uuidJSON(closed.PersonID),
+		"ordinal_no":    int(closed.OrdinalNo),
+		"status":        closed.Status,
+		"closed_at":     tsJSON(closed.ClosedAt),
+		"close_context": rawJSONOrNil(closed.CloseContext),
+	}, "meta": gin.H{}})
 }
 
 // usiaKoreksiBulan menerjemahkan rumus koreksi usia prematur trigger Task 1
