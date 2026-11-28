@@ -204,10 +204,12 @@ SELECT count(*) FROM core.rate_component WHERE merchant_id = $1 AND deleted_at I
 SELECT count(*) FROM core.price_list WHERE merchant_id = $1 AND deleted_at IS NULL;
 
 -- name: CountDistinctPricedItemsInList :one
-SELECT count(DISTINCT service_item_id) FROM core.service_rate
-WHERE price_list_id = $1 AND merchant_id = $2 AND deleted_at IS NULL
-  AND effective_from <= sqlc.arg('on_date')::date
-  AND (effective_to IS NULL OR effective_to >= sqlc.arg('on_date')::date);
+SELECT count(DISTINCT service_rate.service_item_id) FROM core.service_rate
+JOIN core.service_item si ON si.id = service_rate.service_item_id
+WHERE service_rate.price_list_id = $1 AND service_rate.merchant_id = $2 AND service_rate.deleted_at IS NULL
+  AND service_rate.effective_from <= sqlc.arg('on_date')::date
+  AND (service_rate.effective_to IS NULL OR service_rate.effective_to >= sqlc.arg('on_date')::date)
+  AND si.is_active AND si.deleted_at IS NULL;
 
 -- name: GetMerchantDefaultPriceListID :one
 SELECT default_price_list_id FROM core.merchant WHERE id = $1;

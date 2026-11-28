@@ -51,6 +51,33 @@ func TestTariffSummary(t *testing.T) {
 		t.Fatalf("set default list = %d %v", status, out)
 	}
 
+	// Second active item priced: priced 2, missing 1 (SUM-B stays unpriced).
+	itemD := plCreateItem(t, env, "SUM-D", "procedure")
+	if status, out := plSetPrice(t, env, listID, itemD, plToday(env, 0), map[string]string{
+		sarana: "70000.00", medis: "30000.00",
+	}); status != http.StatusOK {
+		t.Fatalf("set price D = %d %v", status, out)
+	}
+	status, out = qeRequest(t, env, http.MethodGet, "/api/v1/merchants/"+env.merchantID+"/tariff-summary", nil)
+	if status != http.StatusOK {
+		t.Fatalf("summary two priced = %d: %v", status, out)
+	}
+	data = out["data"].(map[string]any)
+	if data["active_items"] != float64(3) || data["priced_in_default"] != float64(2) || data["missing_in_default"] != float64(1) {
+		t.Fatalf("two priced = %v, want active 3 priced 2 missing 1", data)
+	}
+
+	// Deactivate one PRICED item (keeps its rate rows): priced turun 1, missing naik 1, tidak negatif.
+	tfDeactivateItem(t, env, itemD)
+	status, out = qeRequest(t, env, http.MethodGet, "/api/v1/merchants/"+env.merchantID+"/tariff-summary", nil)
+	if status != http.StatusOK {
+		t.Fatalf("summary after deactivate = %d: %v", status, out)
+	}
+	data = out["data"].(map[string]any)
+	if data["priced_in_default"] != float64(1) || data["missing_in_default"] != float64(1) {
+		t.Fatalf("after deactivate priced item = %v, want priced 1 missing 1", data)
+	}
+
 	// 403 without core.tariff.manage (pola TestPriceList_RequiresPermission).
 	restrictedUserID := "7a7a7a7a-7a7a-7a7a-7a7a-7a7a7a7a7a7a"
 	roleID := "7b7b7b7b-7b7b-7b7b-7b7b-7b7b7b7b7b7b"
