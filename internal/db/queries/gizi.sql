@@ -325,6 +325,18 @@ SELECT d.admission_id, d.dx_role, d.primary_code, d.primary_display, a.admission
 -- name: GetConceptDisplayByID :one
 SELECT c.display FROM terminology.concept c WHERE c.id = $1;
 
+-- Admission TERAKHIR person (plan 2026-11-28-gizi-stunting-g1-review-fixes
+-- Task 1, temuan #2): penjamin sos-ek dibaca dari admission terakhir person
+-- (max admission_at, deleted_at IS NULL) — BUKAN admission baris-diagnosis
+-- teratas. Tanpa admission → 0 baris (ErrNoRows, penjamin null). Pola
+-- subquery kunjungan_terakhir :345-347.
+-- name: GetLatestAdmissionByPerson :one
+SELECT id, company_id, merchant_id, person_id, primary_payer_id
+FROM operations.admission
+WHERE person_id = $1 AND deleted_at IS NULL
+ORDER BY admission_at DESC
+LIMIT 1;
+
 -- Worklist follow-up gizi (plan 2026-11-27 Task 4, spec §6.2): SATU baris
 -- per person = episode gizi AKTIF terakhir (started_at terbesar) dengan
 -- membership: care_episode terkait masih aktif + kind cocok profil

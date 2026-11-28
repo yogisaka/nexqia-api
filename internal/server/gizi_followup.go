@@ -225,6 +225,7 @@ func giziResolveFollowupRow(ctx context.Context, c *gin.Context, q *sqlcgen.Quer
 		}
 		cycle = gin.H{
 			"id":              uuidJSON(r.CycleID),
+			"kind":            r.CycleKind.String,
 			"ordinal_no":      r.OrdinalNo,
 			"started_at":      r.CycleStartedAt.Time.In(loc).Format("2006-01-02"),
 			"kunjungan_count": count,
@@ -250,9 +251,12 @@ func giziResolveFollowupRow(ctx context.Context, c *gin.Context, q *sqlcgen.Quer
 			"label": "Infeksi riwayat"})
 	}
 	if r.Profile == "balita" || r.Profile == "anak" {
-		if flags.ImunisasiTertunda {
+		switch {
+		case flags.ImunisasiTertunda:
 			chips = append(chips, gin.H{"domain": "imunisasi", "status": "tertunda", "label": "Imunisasi tertunda"})
-		} else {
+		case flags.ImunisasiKosong: // temuan #3: riwayat kosong = belum diisi
+			chips = append(chips, gin.H{"domain": "imunisasi", "status": "belum_diisi", "label": "Imunisasi: belum diisi"})
+		default:
 			chips = append(chips, gin.H{"domain": "imunisasi", "status": "lengkap", "label": "Imunisasi lengkap"})
 		}
 	}
@@ -261,17 +265,22 @@ func giziResolveFollowupRow(ctx context.Context, c *gin.Context, q *sqlcgen.Quer
 	}
 	chips = append(chips, gin.H{"domain": "wash", "status": flags.WashStatus, "label": washLabels[flags.WashStatus]})
 
-	// Sos-ek: pendidikan = display konsep education person; penjamin =
-	// nama payer admission terakhir (NULL → 'umum' = rentan per Task 2).
+	// Sos-ek: pendidikan = display konsep education person; penjamin = nama
+	// payer admission TERAKHIR person (temuan #2 — bukan admission baris
+	// episode; NULL → 'umum' = rentan, tanpa admission → belum diisi).
 	pendidikan := ""
 	if r.EducationConceptID.Valid {
 		if disp, err := q.GetConceptDisplayByID(ctx, r.EducationConceptID); err == nil && disp != "" {
 			pendidikan = disp
 		}
 	}
-	payerName := ""
-	if r.PrimaryPayerID.Valid {
-		if payer, err := q.GetPayerByID(ctx, r.PrimaryPayerID); err == nil {
+	payerID, payerFound, errPayer := giziLatestAdmissionPayerID(ctx, q, r.PersonID)
+	if errPayer != nil {
+		return out, errPayer
+	}
+	var payerName string
+	if payerFound && payerID.Valid {
+		if payer, err := q.GetPayerByID(ctx, payerID); err == nil {
 			payerName = payer.Name
 		}
 	}
@@ -282,7 +291,7 @@ func giziResolveFollowupRow(ctx context.Context, c *gin.Context, q *sqlcgen.Quer
 		if pendidikan != "" {
 			sosLabel += " · " + pendidikan
 		}
-	case r.PrimaryPayerID.Valid:
+	case payerFound && payerID.Valid:
 		sosStatus, sosLabel = "tercatat", "Sos-ek: "+payerName
 		if pendidikan != "" {
 			sosLabel += " · " + pendidikan
@@ -557,15 +566,32 @@ func ListGiziNutritionDeterminantsHandler(c *gin.Context) {
 		break
 	}
 
-	// Imunisasi — dievaluasi bila birth_date ada (gate profil balita/anak
-	// sudah di dalam flags untuk pemicu; strip tetap tampil bila ada DOB).
+	// Imunisasi — gate profil (temuan #4): domain imunisasi HANYA bila episode
+	// gizi AKTIF terakhir person = balita/anak; bumil/dewasa → domain tidak
+	// muncul di strip. Riwayat kosong → belum_diisi "Belum diisi" (temuan #3).
+	imunProfile := ""
 	imunStatus, imunLabel := "belum_diisi", "Belum diisi"
-	if person.BirthDate.Valid {
+	epRows, err := q.ListNutritionEpisodesByPerson(ctx, personID)
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	for _, e := range epRows {
+		if e.Status == "active" {
+			imunProfile = e.Profile
+			break // started_at DESC (query existing)
+		}
+	}
+	if imunProfile == "balita" || imunProfile == "anak" {
 		usia := giziMonthsOn(person.BirthDate, txDay)
-		if flags.ImunisasiTertunda {
+		switch {
+		case flags.ImunisasiTertunda:
 			imunStatus = "tertunda"
 			imunLabel = fmt.Sprintf("Tertunda usia %v bln", usia)
-		} else {
+		case flags.ImunisasiKosong:
+			imunStatus = "belum_diisi"
+			imunLabel = "Belum diisi"
+		default:
 			imunStatus = "lengkap"
 			imunLabel = fmt.Sprintf("Lengkap usia %v bln", usia)
 		}
@@ -591,15 +617,17 @@ func ListGiziNutritionDeterminantsHandler(c *gin.Context) {
 	}
 
 	// Sos-ek — 3 field mentah (FE render chip), TANPA label gabungan.
+	// Penjamin dari admission TERAKHIR person (temuan #2) — bukan admission
+	// baris-diagnosis teratas; tanpa admission → penjamin null.
+	payerID, payerFound, errPayer := giziLatestAdmissionPayerID(ctx, q, personID)
+	if errPayer != nil {
+		respondInternalError(c, errPayer)
+		return
+	}
 	var penjamin any
-	if len(dxRows) > 0 {
-		adm, err := q.GetAdmissionByID(ctx, dxRows[0].AdmissionID)
-		if err != nil {
-			respondInternalError(c, err)
-			return
-		}
-		if adm.PrimaryPayerID.Valid {
-			if payer, errP := q.GetPayerByID(ctx, adm.PrimaryPayerID); errP == nil {
+	if payerFound {
+		if payerID.Valid {
+			if payer, errP := q.GetPayerByID(ctx, payerID); errP == nil {
 				penjamin = payer.Name
 			}
 		} else {
@@ -612,24 +640,35 @@ func ListGiziNutritionDeterminantsHandler(c *gin.Context) {
 			pendidikan = disp
 		}
 	}
-	c.JSON(http.StatusOK, gin.H{"data": gin.H{
+	// Pekerjaan (temuan #1): display konsep job person — mekanisme PERSIS
+	// pendidikan (GetConceptDisplayByID); tanpa job_concept_id → null.
+	var pekerjaan any
+	if person.JobConceptID.Valid {
+		if disp, errJ := q.GetConceptDisplayByID(ctx, person.JobConceptID); errJ == nil && disp != "" {
+			pekerjaan = disp
+		}
+	}
+	data := gin.H{
 		"infeksi": gin.H{
 			"status": infeksiStatus, "label": infeksiLabel,
 			"sumber": "riwayat diagnosis pasien (tanpa input baru)",
-		},
-		"imunisasi": gin.H{
-			"status": imunStatus, "label": imunLabel,
-			"sumber": "catatan imunisasi pasien",
 		},
 		"wash": gin.H{
 			"status": washStatus, "label": washLabel, "diisi_pada": diisiPada,
 			"sumber": "Buku KIA 2024 — Kesehatan Lingkungan",
 		},
 		"sos_ek": gin.H{
-			"penjamin": penjamin, "pendidikan": pendidikan, "pekerjaan": nil,
+			"penjamin": penjamin, "pendidikan": pendidikan, "pekerjaan": pekerjaan,
 			"sumber": "data administrasi pasien (tanpa input baru)",
 		},
-	}, "meta": gin.H{}})
+	}
+	if imunProfile == "balita" || imunProfile == "anak" { // gate profil #4
+		data["imunisasi"] = gin.H{
+			"status": imunStatus, "label": imunLabel,
+			"sumber": "catatan imunisasi pasien",
+		}
+	}
+	c.JSON(http.StatusOK, gin.H{"data": data, "meta": gin.H{}})
 }
 
 // createPersonEnvironmentContextRequest body WASH (field persis kolom

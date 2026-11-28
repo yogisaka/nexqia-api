@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/yogisaka/nexqia-api/internal/db/sqlcgen"
 )
@@ -26,6 +27,7 @@ type giziDeterminantResult struct {
 	InfeksiAktif      string
 	InfeksiRiwayat    bool
 	ImunisasiTertunda bool
+	ImunisasiKosong   bool
 	WashStatus        string
 	WashBurukTersedia bool
 	SosEkRentan       bool
@@ -38,13 +40,14 @@ type giziDeterminantResult struct {
 //     clinical.diagnosis tanpa person_id → sumber admission = query JOIN
 //     ListRecentDiagnosesByPerson (urut admission_at DESC).
 //   - imunisasi: reuse computeImunStatus (imunisasi_care.go, endpoint FE
-//     getImmunizationStatus) — tertunda = agregat 'telat'; gate profil
-//     balita/anak dilakukan PEMANGGIL (trigger), bukan di sini.
+//     getImmunizationStatus) — tertunda = agregat 'telat' dengan riwayat;
+//     riwayat kosong → belum_diisi (temuan #3); gate profil balita/anak
+//     dilakukan PEMANGGIL (trigger), bukan di sini.
 //   - WASH: definisi literal spec §6.6 (semua boolean NOT NULL, tanpa
 //     NULL-handling); tanpa baris context → belum_diisi.
-//   - sos-ek: penjamin admission terakhir person — admission terakhir dibaca
-//     dari baris diagnosis teratas (query per-person yang tersedia); admission
-//     tanpa diagnosis tidak terlihat di sumber ini (konsisten domain infeksi).
+//   - sos-ek: penjamin admission TERAKHIR person (temuan #2, query eksplisit
+//     max admission_at — BUKAN admission baris-diagnosis teratas); tanpa
+//     admission → penjamin null (tidak rentan).
 //     Rentan bila primary_payer_id IS NULL (seed payer bernama 'Pasien Umum',
 //     bukan 'Umum' — kriteria tambah lower(nama)='umum' tidak aktif).
 func giziDeterminantFlags(ctx context.Context, tx *sqlcgen.Queries, person sqlcgen.CorePerson, txDay time.Time) (giziDeterminantResult, error) {
@@ -71,43 +74,47 @@ func giziDeterminantFlags(ctx context.Context, tx *sqlcgen.Queries, person sqlcg
 		}
 		break // baris A/B terbaru (urut admission_at DESC) menentukan status
 	}
-	if len(dxRows) > 0 {
-		adm, err := tx.GetAdmissionByID(ctx, dxRows[0].AdmissionID)
-		if err != nil {
-			return flags, err
-		}
-		flags.SosEkRentan = !adm.PrimaryPayerID.Valid
+	// Sos-ek: penjamin dari admission TERAKHIR person (temuan #2) — query
+	// eksplisit GetLatestAdmissionByPerson, bukan admission baris-diagnosis
+	// teratas ListRecentDiagnosesByPerson (tetap untuk domain infeksi).
+	payerID, found, errPayer := giziLatestAdmissionPayerID(ctx, tx, person.ID)
+	if errPayer != nil {
+		return flags, errPayer
 	}
+	flags.SosEkRentan = found && !payerID.Valid
 
 	// Imunisasi A2 — reuse mesin status endpoint /clinical/immunization/status.
-	if person.BirthDate.Valid {
-		jadwal, err := tx.ListProgramImmunizationSchedule(ctx)
+	// Riwayat dikumpulkan TANPA syarat DOB agar ImunisasiKosong (temuan #3)
+	// berlaku juga untuk profil balita/anak tanpa birth_date terisi.
+	jadwal, err := tx.ListProgramImmunizationSchedule(ctx)
+	if err != nil {
+		return flags, err
+	}
+	seen := map[string]bool{}
+	var riwayat []sqlcgen.ClinicalPersonRiwayatVaksin
+	for _, j := range jadwal {
+		if seen[j.AntigenSlug] {
+			continue
+		}
+		seen[j.AntigenSlug] = true
+		rows, err := tx.ListPersonVaksin(ctx, sqlcgen.ListPersonVaksinParams{
+			PersonID: person.ID, AntigenSlug: j.AntigenSlug,
+		})
 		if err != nil {
 			return flags, err
 		}
-		seen := map[string]bool{}
-		var riwayat []sqlcgen.ClinicalPersonRiwayatVaksin
-		for _, j := range jadwal {
-			if seen[j.AntigenSlug] {
-				continue
-			}
-			seen[j.AntigenSlug] = true
-			rows, err := tx.ListPersonVaksin(ctx, sqlcgen.ListPersonVaksinParams{
-				PersonID: person.ID, AntigenSlug: j.AntigenSlug,
-			})
-			if err != nil {
-				return flags, err
-			}
-			riwayat = append(riwayat, rows...)
-		}
+		riwayat = append(riwayat, rows...)
+	}
+	flags.ImunisasiKosong = len(riwayat) == 0
+	if person.BirthDate.Valid {
 		gender := ""
 		if person.Gender.Valid {
 			gender = person.Gender.String
 		}
 		res := computeImunStatus(jadwal, riwayat, person.BirthDate, gender, txDay)
-		// Tertunda = agregat 'telat' DAN sudah ada catatan vaksinasi: tanpa
-		// satu pun riwayat, status imunisasi belum diisi (paralel dengan
-		// WASH belum_diisi — tanpa data bukan pemicu determinan).
+		// Tertunda = agregat 'telat' DAN sudah ada catatan vaksinasi; riwayat
+		// kosong → imunisasi belum diisi (temuan #3 — paralel WASH
+		// belum_diisi, tanpa data bukan pemicu determinan).
 		flags.ImunisasiTertunda = res.Agregat == "telat" && len(riwayat) > 0
 	}
 
@@ -141,4 +148,19 @@ func giziDeterminantFlags(ctx context.Context, tx *sqlcgen.Queries, person sqlcg
 		}
 	}
 	return flags, nil
+}
+
+// giziLatestAdmissionPayerID payer admission TERAKHIR person (temuan #2,
+// max admission_at + deleted_at IS NULL); found=false bila person tanpa
+// admission (penjamin sos-ek null). Dipakai trigger sos_ek_rentan, chip
+// worklist, dan strip determinan — satu sumber yang sama.
+func giziLatestAdmissionPayerID(ctx context.Context, tx *sqlcgen.Queries, personID pgtype.UUID) (pgtype.UUID, bool, error) {
+	adm, err := tx.GetLatestAdmissionByPerson(ctx, personID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return pgtype.UUID{}, false, nil
+	}
+	if err != nil {
+		return pgtype.UUID{}, false, err
+	}
+	return adm.PrimaryPayerID, true, nil
 }
