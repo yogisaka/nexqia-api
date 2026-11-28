@@ -17,13 +17,16 @@ import (
 	"github.com/yogisaka/nexqia-api/internal/db/sqlcgen"
 )
 
-// RegisterTariffRedesignRoutes wires the three read-only redesign endpoints.
-// Same permission convention as RegisterTariffRoutes: merchant-scoped reads
-// check PermTariffManage against the path merchant.
+// RegisterTariffRedesignRoutes wires the read-only redesign endpoints plus
+// the duplicate/preview-adjustment writes (spec §4.3/§4.4). Same permission
+// convention as RegisterTariffRoutes: merchant-scoped reads check
+// PermTariffManage against the path merchant.
 func RegisterTariffRedesignRoutes(rg *gin.RouterGroup) {
 	rg.GET("/merchants/:id/tariff-summary", TariffSummaryHandler)
 	rg.GET("/price-lists/:id/items/:item_id/history", PriceItemHistoryHandler)
 	rg.GET("/merchants/:id/tariff-comparison", TariffComparisonHandler)
+	rg.POST("/price-lists/:id/duplicate", DuplicatePriceListHandler)
+	rg.POST("/price-lists/:id/preview-adjustment", PreviewAdjustmentHandler)
 }
 
 // trDateJSON renders a pgtype.Date as YYYY-MM-DD, or nil when NULL.
