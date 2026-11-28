@@ -191,6 +191,13 @@ definitions:
     required:
     - status
     type: object
+  server.closeGiziCycleRequest:
+    properties:
+      confirm:
+        type: boolean
+      reason:
+        type: string
+    type: object
   server.closeKebidananEpisodeRequest:
     properties:
       confirm:
@@ -754,6 +761,51 @@ definitions:
     - method
     - text_version
     type: object
+  server.createPersonEnvironmentContextRequest:
+    properties:
+      ctps_air_mengalir:
+        type: boolean
+      ctps_sabun:
+        type: boolean
+      ctps_tempat:
+        type: boolean
+      jamban:
+        type: string
+      jamban_penampung:
+        type: string
+      kloset_anti_vektor:
+        type: boolean
+      limbah_saluran_kedap:
+        type: boolean
+      limbah_sumur_resapan:
+        type: boolean
+      limbah_tidak_genangan:
+        type: boolean
+      olah_air_endap_saring:
+        type: boolean
+      olah_air_rebus:
+        type: boolean
+      olah_air_wadah_aman:
+        type: boolean
+      person_id:
+        type: string
+      sampah_pilah:
+        type: boolean
+      sampah_tempat_tertutup:
+        type: boolean
+      sampah_tidak_bakar:
+        type: boolean
+      sampah_tidak_buang_sungai:
+        type: boolean
+      sampah_tidak_serakan:
+        type: boolean
+      source_ref:
+        type: string
+      sumber_air_minum:
+        type: string
+    required:
+    - person_id
+    type: object
   server.createPersonVaccinationRequest:
     properties:
       antigen_slug:
@@ -1150,6 +1202,23 @@ definitions:
         type: string
       person_b_id:
         type: string
+    type: object
+  server.duplicatePriceListRequest:
+    properties:
+      adjustment_percent:
+        type: string
+      code:
+        type: string
+      mode:
+        type: string
+      name:
+        type: string
+      rounding_unit:
+        type: string
+    required:
+    - code
+    - mode
+    - name
     type: object
   server.duplicateQueueFlowRequest:
     properties:
@@ -1775,6 +1844,13 @@ definitions:
     - code
     - enrollment_token
     - secret
+    type: object
+  server.previewAdjustmentRequest:
+    properties:
+      adjustment_percent:
+        type: string
+    required:
+    - adjustment_percent
     type: object
   server.priceComponentInput:
     properties:
@@ -6241,6 +6317,72 @@ paths:
       summary: Record one USG examination of a pregnancy episode
       tags:
       - clinical
+  /clinical/nutrition-cycle/{id}/close:
+    post:
+      consumes:
+      - application/json
+      parameters:
+      - description: Active merchant UUID
+        in: header
+        name: X-Merchant-ID
+        required: true
+        type: string
+      - description: Care episode (siklus gizi) UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Close payload
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/server.closeGiziCycleRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Close a gizi care cycle (manual, with reason — spec §6.1 Q3)
+      tags:
+      - clinical
+  /clinical/nutrition-determinants:
+    get:
+      parameters:
+      - description: Active merchant UUID
+        in: header
+        name: X-Merchant-ID
+        required: true
+        type: string
+      - description: Person UUID
+        in: query
+        name: person_id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+      security:
+      - BearerAuth: []
+      summary: Determinan strip per person (G1, spec §6.4)
+      tags:
+      - clinical
   /clinical/nutrition-episode:
     get:
       parameters:
@@ -6406,6 +6548,66 @@ paths:
       security:
       - BearerAuth: []
       summary: List a person's nutrition episodes + profile changes (FR-GZ-15)
+      tags:
+      - clinical
+  /clinical/nutrition-followup:
+    get:
+      parameters:
+      - description: Active merchant UUID
+        in: header
+        name: X-Merchant-ID
+        required: true
+        type: string
+      - description: Person UUID (fetch per-person badge)
+        in: query
+        name: person_id
+        type: string
+      - description: Nama / RM ilike
+        in: query
+        name: q
+        type: string
+      - description: Profil gizi
+        in: query
+        name: profile
+        type: string
+      - description: tinggi|sedang|rendah
+        in: query
+        name: risk
+        type: string
+      - description: semua|terlambat|late14|menunggu
+        in: query
+        name: late
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+      security:
+      - BearerAuth: []
+      summary: Worklist follow-up gizi lintas admission (G1, spec §6.2)
+      tags:
+      - clinical
+  /clinical/nutrition-followup/summary:
+    get:
+      parameters:
+      - description: Active merchant UUID
+        in: header
+        name: X-Merchant-ID
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+      security:
+      - BearerAuth: []
+      summary: Bell count follow-up gizi (G1, spec §6.3)
       tags:
       - clinical
   /clinical/nutrition-order-revisions:
@@ -6580,6 +6782,42 @@ paths:
       security:
       - BearerAuth: []
       summary: 'Composed patient summary (drawer #32)'
+      tags:
+      - clinical
+  /clinical/person-environment-context:
+    post:
+      consumes:
+      - application/json
+      parameters:
+      - description: Active merchant UUID
+        in: header
+        name: X-Merchant-ID
+        required: true
+        type: string
+      - description: Jawaban WASH
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/server.createPersonEnvironmentContextRequest'
+      produces:
+      - application/json
+      responses:
+        "201":
+          description: Created
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "409":
+          description: Conflict
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Input konteks lingkungan (WASH) sekali isi (G1, spec §6.5)
       tags:
       - clinical
   /clinical/person-forms:
@@ -12020,6 +12258,92 @@ paths:
       summary: List the suppliers visible to a merchant (company + its own)
       tags:
       - inventory
+  /merchants/{id}/tariff-comparison:
+    get:
+      parameters:
+      - description: Merchant UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Comma-separated price list UUIDs (2-6)
+        in: query
+        name: list_ids
+        required: true
+        type: string
+      - description: Baseline price list UUID (member of list_ids)
+        in: query
+        name: baseline_id
+        required: true
+        type: string
+      - description: Filter by item type
+        in: query
+        name: item_type
+        type: string
+      - description: Filter by code or name
+        in: query
+        name: q
+        type: string
+      - description: Date (YYYY-MM-DD), default today in merchant timezone
+        in: query
+        name: date
+        type: string
+      - description: Page size
+        in: query
+        name: limit
+        type: integer
+      - description: Page offset
+        in: query
+        name: offset
+        type: integer
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Compare prices of one merchant's items across 2-6 price lists
+      tags:
+      - tariff
+  /merchants/{id}/tariff-summary:
+    get:
+      parameters:
+      - description: Merchant UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Tariff setup completeness summary of a merchant
+      tags:
+      - tariff
   /merchants/{id}/visit-media:
     get:
       parameters:
@@ -14739,6 +15063,46 @@ paths:
       summary: Replace the category adjustments of a derived price list
       tags:
       - tariff
+  /price-lists/{id}/duplicate:
+    post:
+      consumes:
+      - application/json
+      parameters:
+      - description: Source price list UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Duplicate options
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/server.duplicatePriceListRequest'
+      produces:
+      - application/json
+      responses:
+        "201":
+          description: Created
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "409":
+          description: Conflict
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Duplicate a price list (manual copy or derived)
+      tags:
+      - tariff
   /price-lists/{id}/items:
     get:
       parameters:
@@ -14777,6 +15141,35 @@ paths:
       security:
       - BearerAuth: []
       summary: 'Price grid: resolve every item of a list on a date'
+      tags:
+      - tariff
+  /price-lists/{id}/items/{item_id}/history:
+    get:
+      parameters:
+      - description: Price list UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Service item UUID
+        in: path
+        name: item_id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Price version history of one item in one list
       tags:
       - tariff
   /price-lists/{id}/items/{item_id}/price:
@@ -14926,6 +15319,114 @@ paths:
       security:
       - BearerAuth: []
       summary: Fill the default margin rules (20%, oncology 2%) of a list
+      tags:
+      - tariff
+  /price-lists/{id}/preview-adjustment:
+    post:
+      consumes:
+      - application/json
+      parameters:
+      - description: Derived price list UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: New adjustment percent
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/server.previewAdjustmentRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "409":
+          description: Conflict
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Preview the impact of a new adjustment percent on a derived list
+      tags:
+      - tariff
+  /price-lists/{id}/prices-export.csv:
+    get:
+      parameters:
+      - description: Price list UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - text/csv
+      responses:
+        "200":
+          description: CSV
+          schema:
+            type: string
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Export the live prices of a price list as CSV
+      tags:
+      - tariff
+  /price-lists/{id}/prices-import:
+    post:
+      consumes:
+      - multipart/form-data
+      parameters:
+      - description: Price list UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: CSV file (kode;komponen;nominal, max 2 MB)
+        in: formData
+        name: file
+        required: true
+        type: file
+      - description: Effective date YYYY-MM-DD (>= today)
+        in: formData
+        name: effective_from
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "409":
+          description: Conflict
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Import manual prices of a price list from CSV (multipart)
       tags:
       - tariff
   /price-lists/{id}/resolve:
