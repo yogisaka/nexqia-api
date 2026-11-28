@@ -209,6 +209,7 @@ func ImportPricesHandler(c *gin.Context) {
 		cents  int64
 	}
 	byItem := map[string]map[string]target{} // itemID -> compCode -> target
+	seen := map[string]struct{}{}            // "code\x00compCode" pairs already seen in-file
 	var failed []piFailedLine
 	var valid int
 	for i, rec := range records[1:] {
@@ -222,6 +223,15 @@ func ImportPricesHandler(c *gin.Context) {
 				Reason: fmt.Sprintf("%d. Kolom kode kosong", line)})
 			continue
 		}
+		// Duplicate (kode, komponen) pair in-file: first occurrence stays
+		// valid, later ones land in failed (spec §4.8, review temuan A6).
+		dupKey := code + "\x00" + compCode
+		if _, dup := seen[dupKey]; dup {
+			failed = append(failed, piFailedLine{Line: line, Code: code,
+				Reason: "kode dan komponen duplikat di file"})
+			continue
+		}
+		seen[dupKey] = struct{}{}
 		item, errItem := q.GetServiceItemByMerchantCode(c.Request.Context(), sqlcgen.GetServiceItemByMerchantCodeParams{
 			MerchantID: list.MerchantID, Code: code,
 		})

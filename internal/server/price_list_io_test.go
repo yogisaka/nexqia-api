@@ -183,6 +183,47 @@ func TestImportPricesIdempotent(t *testing.T) {
 	}
 }
 
+// TestImportPricesDuplicateRows — a repeated (kode, komponen) pair in-file:
+// the first occurrence stays valid and is written once, later duplicates land
+// in failed with the exact reason (spec §4.8, review temuan A6).
+func TestImportPricesDuplicateRows(t *testing.T) {
+	env := plNewEnv(t, "impd")
+	listID, itemID, _, _ := plSeedPricedBase(t, env, "impd")
+	tomorrow := plToday(env, 1)
+	csv := []byte("kode;komponen;nominal\n" +
+		"impd-item;impd-SAR;62000.00\n" +
+		"impd-item;impd-SAR;62000.00\n" +
+		"impd-item;impd-SAR;63000.00\n")
+	status, out := ioImport(t, env, env.token, env.companyID, env.merchantID, listID, tomorrow, csv)
+	if status != http.StatusOK {
+		t.Fatalf("import = %d: %v", status, out)
+	}
+	data, _ := out["data"].(map[string]any)
+	if data == nil {
+		t.Fatalf("missing data: %v", out)
+	}
+	// 3 data lines: line 2 unique → valid; lines 3 and 4 duplicate it → failed.
+	if data["valid"] != float64(1) || data["applied"] != float64(1) {
+		t.Fatalf("counts = %v, want valid 1 applied 1 (duplicate written once)", data)
+	}
+	failed, _ := data["failed"].([]any)
+	if len(failed) != 2 {
+		t.Fatalf("failed = %v, want 2 entries", failed)
+	}
+	for idx, wantLine := range []float64{3, 4} {
+		f := failed[idx].(map[string]any)
+		if f["line"] != wantLine || f["code"] != "impd-item" ||
+			f["reason"] != "kode dan komponen duplikat di file" {
+			t.Fatalf("failed[%d] = %v, want line %v impd-item exact duplicate reason", idx, f, wantLine)
+		}
+	}
+	// Only the first occurrence was written: 62000.00, one write.
+	res := plResolveData(t, env, listID, itemID, tomorrow)
+	if res["source"] != "manual" || res["total"] != "62000.00" {
+		t.Fatalf("resolve at %s = %v, want manual 62000.00", tomorrow, res)
+	}
+}
+
 // TestImportPricesValidation — 2 MB cap, exact header, no past effective_from,
 // and 403 without core.tariff.manage.
 func TestImportPricesValidation(t *testing.T) {
