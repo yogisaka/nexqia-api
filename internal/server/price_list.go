@@ -987,6 +987,13 @@ func ListPriceListItemsHandler(c *gin.Context) {
 		respondInternalError(c, err)
 		return
 	}
+	total, err := q.CountServiceItemsForGrid(c.Request.Context(), sqlcgen.CountServiceItemsForGridParams{
+		MerchantID: list.MerchantID, ItemType: itemType, Q: search,
+	})
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
 	data := make([]gin.H, 0, len(items))
 	for _, item := range items {
 		res, err := resolvePrice(item.ItemType, rule, ownByItem[item.ID.String()], baseByItem[item.ID.String()])
@@ -1004,7 +1011,7 @@ func ListPriceListItemsHandler(c *gin.Context) {
 		}
 		data = append(data, priceResultJSON(item, capAtHET(res, hetCents)))
 	}
-	c.JSON(http.StatusOK, gin.H{"data": data, "meta": gin.H{"limit": limit, "offset": offset}})
+	c.JSON(http.StatusOK, gin.H{"data": data, "meta": gin.H{"limit": limit, "offset": offset, "total": total}})
 }
 
 var defaultRateComponents = []struct {

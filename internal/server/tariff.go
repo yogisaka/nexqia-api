@@ -176,15 +176,37 @@ func ListServiceItemsHandler(c *gin.Context) {
 		return
 	}
 	limit, offset := paginationParams(c)
+	var itemType, search pgtype.Text
+	var isActive pgtype.Bool
+	if v := c.Query("item_type"); v != "" {
+		itemType = pgtype.Text{String: v, Valid: true}
+	}
+	if v := c.Query("q"); v != "" {
+		search = pgtype.Text{String: v, Valid: true}
+	}
+	if v := c.Query("is_active"); v != "" {
+		if v != "true" && v != "false" {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "is_active harus true atau false"})
+			return
+		}
+		isActive = pgtype.Bool{Bool: v == "true", Valid: true}
+	}
 	q := sqlcgen.New(TxFromContext(c))
-	items, err := q.ListServiceItemsByMerchant(c.Request.Context(), sqlcgen.ListServiceItemsByMerchantParams{
-		MerchantID: merchantID, Limit: limit, Offset: offset,
+	items, err := q.ListServiceItemsPaged(c.Request.Context(), sqlcgen.ListServiceItemsPagedParams{
+		MerchantID: merchantID, Limit: limit, Offset: offset, ItemType: itemType, Q: search, IsActive: isActive,
 	})
 	if err != nil {
 		respondInternalError(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"data": items, "meta": gin.H{"limit": limit, "offset": offset}})
+	total, err := q.CountServiceItems(c.Request.Context(), sqlcgen.CountServiceItemsParams{
+		MerchantID: merchantID, ItemType: itemType, Q: search, IsActive: isActive,
+	})
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"data": items, "meta": gin.H{"limit": limit, "offset": offset, "total": total}})
 }
 
 // GetServiceItemHandler godoc
