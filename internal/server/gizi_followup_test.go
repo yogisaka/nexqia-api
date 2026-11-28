@@ -750,3 +750,68 @@ func TestGiziFollowupImunLabelLengkap(t *testing.T) {
 		t.Fatalf("imunisasi p2 = %v, want tertunda %q", imun, wantTertunda)
 	}
 }
+
+// TestGiziFollowupImunLabelNilDOB — temuan review iterasi-3: balita TANPA
+// birth_date (NULL) dengan riwayat vaksin ada → cabang guard nil-DOB
+// gizi_followup.go:696-697 membalas status "belum_diisi" label "Belum diisi"
+// (BUKAN "Lengkap usia <nil> bln"). Ekspektasi dari DEFINISI guard: usia ==
+// nil (giziMonthsOn !birth.Valid → nil) mengambil alih SEMUA cabang flag.
+func TestGiziFollowupImunLabelNilDOB(t *testing.T) {
+	ctx := context.Background()
+	pool := newTestPostgresPool(t, ctx)
+	router := gzNewRouter(t, ctx, pool)
+	companyID, merchantID, _, token := gzSeedEnv(t, ctx, pool, router, "flbln")
+
+	// gzSeedBalita wajib DOB → NULL-kan langsung di test (kontrak: UPDATE).
+	personID, admissionID := gzSeedBalita(t, ctx, pool, router, token, companyID, merchantID, "flbln1")
+	if _, err := pool.Exec(ctx,
+		"UPDATE core.person SET birth_date = NULL WHERE id = $1", personID); err != nil {
+		t.Fatalf("null birth_date: %v", err)
+	}
+
+	// Episode aktif profile balita (sumber imunProfile, pola iterasi-2).
+	rec, _ := cfDo(t, router, http.MethodPost, "/api/v1/clinical/nutrition-episode", token, companyID, merchantID, map[string]any{
+		"admission_id": admissionID, "profile": "balita",
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("episode = %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// Riwayat vaksin ada: satu baris per jadwal (given_date bebas —
+	// imunisasi seed tidak mensyaratkan tanggal, pola iterasi-2).
+	rows, err := pool.Query(ctx, `SELECT antigen_slug, dosis_ke FROM ref.immunization_schedule`)
+	if err != nil {
+		t.Fatalf("jadwal: %v", err)
+	}
+	defer rows.Close()
+	var rs []struct {
+		antigen string
+		dosis   int
+		given   string
+	}
+	for rows.Next() {
+		var antigen string
+		var dosis int32
+		if err := rows.Scan(&antigen, &dosis); err != nil {
+			t.Fatalf("scan jadwal: %v", err)
+		}
+		rs = append(rs, struct {
+			antigen string
+			dosis   int
+			given   string
+		}{antigen, int(dosis), "2026-01-01"})
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("iterasi jadwal: %v", err)
+	}
+	imSeedRiwayat(t, ctx, pool, companyID, merchantID, personID, rs)
+
+	rec, resp := cfDo(t, router, http.MethodGet, "/api/v1/clinical/nutrition-determinants?person_id="+personID, token, companyID, merchantID, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("determinants = %d: %s", rec.Code, rec.Body.String())
+	}
+	imun := resp["data"].(map[string]any)["imunisasi"].(map[string]any)
+	if imun["status"] != "belum_diisi" || imun["label"] != "Belum diisi" {
+		t.Fatalf("imunisasi nil-DOB = %v, want belum_diisi/Belum diisi", imun)
+	}
+}
