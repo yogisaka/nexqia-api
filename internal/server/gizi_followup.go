@@ -693,6 +693,8 @@ func ListGiziNutritionDeterminantsHandler(c *gin.Context) {
 	if imunProfile == "balita" || imunProfile == "anak" {
 		usia := giziMonthsOn(person.BirthDate, txDay)
 		switch {
+		case usia == nil: // guard nil: tanpa DOB valid → Belum diisi, bukan "<nil> bln"
+			imunStatus, imunLabel = "belum_diisi", "Belum diisi"
 		case flags.ImunisasiTertunda:
 			imunStatus = "tertunda"
 			imunLabel = fmt.Sprintf("Tertunda usia %v bln", usia)

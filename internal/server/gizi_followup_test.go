@@ -4,6 +4,8 @@ package server_test
 
 import (
 	"context"
+	"fmt"
+	"math"
 	"net/http"
 	"strings"
 	"testing"
@@ -651,5 +653,100 @@ func TestPersonEnvironmentContext(t *testing.T) {
 	rec, _ = cfDo(t, router, http.MethodPost, "/api/v1/clinical/person-environment-context", noPerm, companyID, merchantID, body)
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("no perm = %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+// TestGiziFollowupImunLabelLengkap — temuan review iterasi-2: balita DENGAN
+// riwayat vaksin menampilkan label LITERAL "Lengkap usia N bln" (cabang
+// default gizi_followup.go) — cakupan yang hilang saat label kosong direvisi
+// ke "Belum diisi". Sekalian cabang tertunda: opv-4 tidak diberikan
+// (usia > min 4 ≤ maks 59 → telat, riwayat ada) → "Tertunda usia N bln".
+// Ekspektasi usia dari DEFINISI giziMonthsOn: floor(hari/30.4375), hari =
+// txDay(localDayStart zona merchant) − birth_date (today−548, gzSeedBalita).
+func TestGiziFollowupImunLabelLengkap(t *testing.T) {
+	ctx := context.Background()
+	pool := newTestPostgresPool(t, ctx)
+	router := gzNewRouter(t, ctx, pool)
+	companyID, merchantID, _, token := gzSeedEnv(t, ctx, pool, router, "flbl")
+
+	birth, err := time.Parse("2006-01-02", time.Now().AddDate(0, 0, -548).Format("2006-01-02"))
+	if err != nil {
+		t.Fatalf("parse birth: %v", err)
+	}
+	days := int(gzLocalDay().Sub(birth).Hours() / 24)
+	usia := int(math.Floor(float64(days) / 30.4375))
+
+	// seedSemuaDosis: satu baris riwayat vaksin per baris jadwal (status
+	// "diberikan" tidak mensyaratkan tanggal — given_date = birth). skip*
+	// untuk menyelamatkan satu dosis demi cabang tertunda.
+	seedSemuaDosis := func(personID, skipAntigen string, skipDosis int) {
+		t.Helper()
+		rows, err := pool.Query(ctx, `SELECT antigen_slug, dosis_ke FROM ref.immunization_schedule`)
+		if err != nil {
+			t.Fatalf("jadwal: %v", err)
+		}
+		defer rows.Close()
+		var rs []struct {
+			antigen string
+			dosis   int
+			given   string
+		}
+		for rows.Next() {
+			var antigen string
+			var dosis int32
+			if err := rows.Scan(&antigen, &dosis); err != nil {
+				t.Fatalf("scan jadwal: %v", err)
+			}
+			if antigen == skipAntigen && int(dosis) == skipDosis {
+				continue
+			}
+			rs = append(rs, struct {
+				antigen string
+				dosis   int
+				given   string
+			}{antigen, int(dosis), birth.Format("2006-01-02")})
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatalf("iterasi jadwal: %v", err)
+		}
+		imSeedRiwayat(t, ctx, pool, companyID, merchantID, personID, rs)
+	}
+	buatEpisode := func(personID, admissionID string) {
+		t.Helper()
+		rec, _ := cfDo(t, router, http.MethodPost, "/api/v1/clinical/nutrition-episode", token, companyID, merchantID, map[string]any{
+			"admission_id": admissionID, "profile": "balita",
+		})
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("episode = %d: %s", rec.Code, rec.Body.String())
+		}
+	}
+
+	// P1: SEMUA dosis jadwal diberikan → cabang default "Lengkap usia N bln".
+	p1, adm1 := gzSeedBalita(t, ctx, pool, router, token, companyID, merchantID, "flbl1")
+	buatEpisode(p1, adm1)
+	seedSemuaDosis(p1, "", 0)
+	rec, resp := cfDo(t, router, http.MethodGet, "/api/v1/clinical/nutrition-determinants?person_id="+p1, token, companyID, merchantID, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("determinants p1 = %d: %s", rec.Code, rec.Body.String())
+	}
+	imun := resp["data"].(map[string]any)["imunisasi"].(map[string]any)
+	wantLengkap := fmt.Sprintf("Lengkap usia %d bln", usia)
+	if imun["status"] != "lengkap" || imun["label"] != wantLengkap {
+		t.Fatalf("imunisasi p1 = %v, want lengkap %q", imun, wantLengkap)
+	}
+
+	// P2: opv-4 tidak diberikan → telat (riwayat ada) → cabang tertunda
+	// "Tertunda usia N bln".
+	p2, adm2 := gzSeedBalita(t, ctx, pool, router, token, companyID, merchantID, "flbl2")
+	buatEpisode(p2, adm2)
+	seedSemuaDosis(p2, "opv", 4)
+	rec, resp = cfDo(t, router, http.MethodGet, "/api/v1/clinical/nutrition-determinants?person_id="+p2, token, companyID, merchantID, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("determinants p2 = %d: %s", rec.Code, rec.Body.String())
+	}
+	imun = resp["data"].(map[string]any)["imunisasi"].(map[string]any)
+	wantTertunda := fmt.Sprintf("Tertunda usia %d bln", usia)
+	if imun["status"] != "tertunda" || imun["label"] != wantTertunda {
+		t.Fatalf("imunisasi p2 = %v, want tertunda %q", imun, wantTertunda)
 	}
 }
