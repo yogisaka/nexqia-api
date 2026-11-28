@@ -172,3 +172,49 @@ SELECT * FROM core.service_item WHERE merchant_id = $1 AND code = $2 AND deleted
 INSERT INTO core.template_application
     (company_id, template_id, template_version, applied_by, roles_created, roles_skipped)
 VALUES ($1, $2, $3, $4, $5, $6);
+
+-- name: CountServiceItemsForGrid :one
+SELECT count(*) FROM core.service_item
+WHERE merchant_id = $1 AND deleted_at IS NULL AND is_active
+  AND (sqlc.narg('item_type')::text IS NULL OR item_type = sqlc.narg('item_type')::text)
+  AND (sqlc.narg('q')::text IS NULL OR code ILIKE '%' || sqlc.narg('q')::text || '%' OR name ILIKE '%' || sqlc.narg('q')::text || '%');
+
+-- name: CountServiceItems :one
+SELECT count(*) FROM core.service_item
+WHERE merchant_id = $1 AND deleted_at IS NULL
+  AND (sqlc.narg('item_type')::text IS NULL OR item_type = sqlc.narg('item_type')::text)
+  AND (sqlc.narg('q')::text IS NULL OR code ILIKE '%' || sqlc.narg('q')::text || '%' OR name ILIKE '%' || sqlc.narg('q')::text || '%')
+  AND (sqlc.narg('is_active')::boolean IS NULL OR is_active = sqlc.narg('is_active')::boolean);
+
+-- name: ListServiceItemsPaged :many
+SELECT * FROM core.service_item
+WHERE merchant_id = $1 AND deleted_at IS NULL
+  AND (sqlc.narg('item_type')::text IS NULL OR item_type = sqlc.narg('item_type')::text)
+  AND (sqlc.narg('q')::text IS NULL OR code ILIKE '%' || sqlc.narg('q')::text || '%' OR name ILIKE '%' || sqlc.narg('q')::text || '%')
+  AND (sqlc.narg('is_active')::boolean IS NULL OR is_active = sqlc.narg('is_active')::boolean)
+ORDER BY name LIMIT $2 OFFSET $3;
+
+-- name: CountActiveServiceItems :one
+SELECT count(*) FROM core.service_item WHERE merchant_id = $1 AND deleted_at IS NULL AND is_active;
+
+-- name: CountRateComponentsByMerchant :one
+SELECT count(*) FROM core.rate_component WHERE merchant_id = $1 AND deleted_at IS NULL;
+
+-- name: CountPriceListsByMerchant :one
+SELECT count(*) FROM core.price_list WHERE merchant_id = $1 AND deleted_at IS NULL;
+
+-- name: CountDistinctPricedItemsInList :one
+SELECT count(DISTINCT service_item_id) FROM core.service_rate
+WHERE price_list_id = $1 AND merchant_id = $2 AND deleted_at IS NULL
+  AND effective_from <= sqlc.arg('on_date')::date
+  AND (effective_to IS NULL OR effective_to >= sqlc.arg('on_date')::date);
+
+-- name: GetMerchantDefaultPriceListID :one
+SELECT default_price_list_id FROM core.merchant WHERE id = $1;
+
+-- name: ListRateVersionsByItemAndList :many
+SELECT r.effective_from, r.effective_to, r.rate_component_id, rc.code, rc.name, r.amount
+FROM core.service_rate r
+JOIN core.rate_component rc ON rc.id = r.rate_component_id
+WHERE r.price_list_id = $1 AND r.service_item_id = $2 AND r.deleted_at IS NULL
+ORDER BY r.effective_from DESC, rc.code;
