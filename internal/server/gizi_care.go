@@ -32,6 +32,11 @@ func RegisterGiziCareRoutes(rg *gin.RouterGroup) {
 	rg.GET("/clinical/nutrition-episodes", ListGiziNutritionEpisodesHandler)
 	rg.POST("/clinical/nutrition-cycle/:id/close", CloseGiziNutritionCycleHandler)
 	rg.POST("/clinical/person-growth-context", CreateGiziGrowthContextHandler)
+	// G1 (plan 2026-11-27 Task 4): worklist follow-up + bell + determinan + WASH.
+	rg.GET("/clinical/nutrition-followup", ListGiziNutritionFollowupHandler)
+	rg.GET("/clinical/nutrition-followup/summary", GetGiziNutritionFollowupSummaryHandler)
+	rg.GET("/clinical/nutrition-determinants", ListGiziNutritionDeterminantsHandler)
+	rg.POST("/clinical/person-environment-context", CreatePersonEnvironmentContextHandler)
 }
 
 var validGiziProfiles = map[string]bool{"dewasa": true, "lansia": true, "bumil": true, "menyusui": true, "balita": true, "anak": true}

@@ -318,3 +318,43 @@ WHERE company_id = $1 AND person_id = $2;
 -- clinical.diagnosis tanpa person_id → JOIN operations.admission).
 -- name: ListRecentDiagnosesByPerson :many
 SELECT d.admission_id, d.dx_role, d.primary_code, d.primary_display, a.admission_at, a.admission_type, a.discharge_at FROM clinical.diagnosis d JOIN operations.admission a ON a.id = d.admission_id WHERE a.person_id = $1 AND a.deleted_at IS NULL ORDER BY a.admission_at DESC;
+
+-- Display konsep terminologi by id (plan 2026-11-27 Task 2, spec §6.6/§6.2:
+-- label trigger "Sos-ek: umum · {pendidikan}" — belum ada lookup konsep
+-- by-id sebelumnya; pola JOIN konsep per-query ada di physician.sql/fee.sql).
+-- name: GetConceptDisplayByID :one
+SELECT c.display FROM terminology.concept c WHERE c.id = $1;
+
+-- Worklist follow-up gizi (plan 2026-11-27 Task 4, spec §6.2): SATU baris
+-- per person = episode gizi AKTIF terakhir (started_at terbesar) dengan
+-- membership: care_episode terkait masih aktif + kind cocok profil
+-- (bumil→'kehamilan', lainnya→'gizi'), ATAU tanpa siklus (pra-G1) — episode
+-- yang menaut siklus CLOSED tidak tampil. Filter risk/late DITERAPKAN di Go
+-- (level dihitung risk engine per-person, bukan kolom SQL); $1 person_id
+-- (NULL = semua), $2 q nama/RM ilike, $3 profile ('' = semua). Resolver
+-- jatuh tempo 3 anchor (anc/me_reassessment/interval) di gizi_followup.go.
+-- name: ListGiziFollowupRows :many
+SELECT DISTINCT ON (e.person_id)
+       e.id, e.person_id, e.profile, e.risk_override, e.started_at,
+       e.admission_id,
+       p.full_name, p.medical_record_no, p.birth_date, p.gender,
+       p.education_concept_id, p.company_id AS person_company_id,
+       ce.id AS cycle_id, ce.kind AS cycle_kind, ce.ordinal_no,
+       ce.started_at AS cycle_started_at,
+       a.admission_at, a.admission_type, a.discharge_at, a.primary_payer_id,
+       (SELECT max(a2.admission_at)::timestamptz FROM operations.admission a2
+         WHERE a2.person_id = e.person_id AND a2.deleted_at IS NULL)
+       AS kunjungan_terakhir
+FROM clinical.nutrition_episode e
+JOIN core.person p ON p.id = e.person_id
+JOIN operations.admission a ON a.id = e.admission_id
+LEFT JOIN operations.care_episode ce ON ce.id = e.care_episode_id
+WHERE e.status = 'active'
+  AND (e.care_episode_id IS NULL OR ce.status = 'active')
+  AND ((e.profile = 'bumil' AND (e.care_episode_id IS NULL OR ce.kind = 'kehamilan'))
+    OR (e.profile <> 'bumil' AND (e.care_episode_id IS NULL OR ce.kind = 'gizi')))
+  AND ($1::uuid IS NULL OR e.person_id = $1)
+  AND ($2::text = '' OR p.full_name ILIKE '%' || $2 || '%'
+       OR p.medical_record_no ILIKE '%' || $2 || '%')
+  AND ($3::text = '' OR e.profile = $3)
+ORDER BY e.person_id, e.started_at DESC, e.created_at DESC;

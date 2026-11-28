@@ -1,0 +1,508 @@
+//go:build integration
+
+package server_test
+
+import (
+	"context"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+// G1 worklist follow-up + summary + determinan + WASH (plan
+// 2026-11-27-gizi-stunting-g1-api Task 4, spec §6.2-§6.5). Fixture reuse
+// helper shared (newTestPostgresPool, gzSeedEnv, gzSeedBalita,
+// gzSeedKehamilanCycle, cfSeedAdmission, seedAuditPersonAdmission,
+// gziSeedDiagnosis/gziSeedWash). Nilai ekspektasi dihitung dari DEFINISI
+// kontrak (rule interval migration 000111 + resolver §6.2), bukan output
+// handler: admission_at di-set date_trunc('day', now()) − N hari supaya
+// hari_terlambat = N − interval_days persis (tanpa pecahan jam).
+
+// gzFupEpisode buat person+admission+episode gizi (pola newEpisode).
+func gzFupEpisode(t *testing.T, ctx context.Context, pool *pgxpool.Pool, router *gin.Engine, token, companyID, merchantID, label, profile string) (string, string, string) {
+	t.Helper()
+	personID, admissionID := cfSeedAdmission(t, ctx, pool, router, token, companyID, merchantID, label)
+	rec, resp := cfDo(t, router, http.MethodPost, "/api/v1/clinical/nutrition-episode", token, companyID, merchantID, map[string]any{
+		"admission_id": admissionID, "profile": profile,
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("episode %s = %d: %s", label, rec.Code, rec.Body.String())
+	}
+	return personID, admissionID, resp["data"].(map[string]any)["id"].(string)
+}
+
+// gzPersonOfAdmission baca person_id dari admission.
+func gzPersonOfAdmission(t *testing.T, ctx context.Context, pool *pgxpool.Pool, admissionID string) string {
+	t.Helper()
+	var id string
+	if err := pool.QueryRow(ctx,
+		`SELECT person_id::text FROM operations.admission WHERE id = $1::uuid`, admissionID).Scan(&id); err != nil {
+		t.Fatalf("person of admission %s: %v", admissionID, err)
+	}
+	return id
+}
+
+// gzJakarta lokasi merchant test (core.merchant.timezone default Asia/Jakarta)
+// untuk menghitung ekspektasi tanggal dari definisi kontrak.
+var gzJakarta, gzJakartaErr = time.LoadLocation("Asia/Jakarta")
+
+// gzLocalDay hari-ini (midnight) zona merchant — anchor ekspektasi tanggal.
+func gzLocalDay() time.Time {
+	if gzJakartaErr != nil {
+		panic(gzJakartaErr)
+	}
+	return localMidnight(gzJakarta)
+}
+
+func localMidnight(loc *time.Location) time.Time {
+	y, m, d := time.Now().In(loc).Date()
+	return time.Date(y, m, d, 0, 0, 0, 0, loc)
+}
+
+// TestGiziFollowupResolver — worklist membership + resolver 3 anchor +
+// status/hari_terlambat + urutan + filter + pagination meta (spec §6.2).
+func TestGiziFollowupResolver(t *testing.T) {
+	ctx := context.Background()
+	pool := newTestPostgresPool(t, ctx)
+	router := gzNewRouter(t, ctx, pool)
+	companyID, merchantID, userID, token := gzSeedEnv(t, ctx, pool, router, "fup")
+
+	// P1 balita terlambat interval (rendah → 28 hari): admission_at
+	// d0−45 → due d0−17 → hari 17 terlambat.
+	p1, adm1, _ := gzFupEpisode(t, ctx, pool, router, token, companyID, merchantID, "fup1", "balita")
+	if _, err := pool.Exec(ctx, `UPDATE operations.admission SET admission_at = date_trunc('day', now()) - interval '45 days' WHERE id = $1::uuid`, adm1); err != nil {
+		t.Fatalf("set admission lama: %v", err)
+	}
+
+	// P2 balita menunggu (due depan, hari 0).
+	_, _, _ = gzFupEpisode(t, ctx, pool, router, token, companyID, merchantID, "fup2", "balita")
+
+	// P3 bumil ikut_anc: siklus kehamilan aktif dibuat SEBELUM episode →
+	// create episode bumil auto-link (Task 3), lalu ANC visit d0+5 →
+	// cycle "Episode kehamilan #1" + kunjungan_count = 1 ANC visit.
+	_, adm3, _ := gzFupEpisode(t, ctx, pool, router, token, companyID, merchantID, "fup3", "dewasa")
+	p3 := gzPersonOfAdmission(t, ctx, pool, adm3)
+	if _, err := pool.Exec(ctx, `UPDATE clinical.nutrition_episode SET profile = 'bumil' WHERE admission_id = $1::uuid`, adm3); err != nil {
+		t.Fatalf("set bumil: %v", err)
+	}
+	cycle3 := gzSeedKehamilanCycle(t, ctx, pool, companyID, merchantID, p3)
+	if _, err := pool.Exec(ctx, `UPDATE clinical.nutrition_episode SET care_episode_id = $2::uuid WHERE admission_id = $1::uuid`, adm3, cycle3); err != nil {
+		t.Fatalf("link kehamilan: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO clinical.midwifery_anc_visit
+		  (company_id, merchant_id, care_episode_id, admission_id, visited_at, next_visit_date)
+		VALUES ($1::uuid, $2::uuid, $3::uuid, $4::uuid, now(), current_date + 5)`,
+		companyID, merchantID, cycle3, adm3); err != nil {
+		t.Fatalf("seed anc visit: %v", err)
+	}
+
+	// P4 bumil tanpa siklus (pra-G1 / tanpa episode kehamilan aktif):
+	// episode langsung SQL care_episode_id NULL → tampil cycle null +
+	// belum_dijadwalkan (anchor anc tanpa jadwal).
+	p4, adm4 := cfSeedAdmission(t, ctx, pool, router, token, companyID, merchantID, "fup4")
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO clinical.nutrition_episode
+		  (company_id, merchant_id, person_id, admission_id, profile, status, started_at, created_by)
+		VALUES ($1::uuid, $2::uuid, $3::uuid, $4::uuid, 'bumil', 'active', now(), $5::uuid)`,
+		companyID, merchantID, p4, adm4, userID); err != nil {
+		t.Fatalf("seed episode bumil pra-G1: %v", err)
+	}
+
+	// P5 episode lama pra-G1 (care_episode_id NULL, dewasa, interval) +
+	// payer di-NULL-kan → chip sos_ek "Sos-ek: —".
+	p5, adm5, _ := gzFupEpisode(t, ctx, pool, router, token, companyID, merchantID, "fup5", "dewasa")
+	if _, err := pool.Exec(ctx, `
+		UPDATE clinical.nutrition_episode SET care_episode_id = NULL
+		WHERE person_id = $1::uuid`, p5); err != nil {
+		t.Fatalf("null siklus p5: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE operations.admission SET primary_payer_id = NULL WHERE id = $1::uuid`, adm5); err != nil {
+		t.Fatalf("null payer p5: %v", err)
+	}
+
+	// P6 inpatient ranap_h3: admission_at d0−10 → due d0−7 → hari 7 terlambat.
+	// Form asuhan_gizi di-seed SQL langsung: POST /clinical/forms menolak
+	// admission inpatient (gate "cppt fase 1 hanya rawat jalan").
+	_, adm6, _ := gzFupEpisode(t, ctx, pool, router, token, companyID, merchantID, "fup6", "dewasa")
+	if _, err := pool.Exec(ctx, `UPDATE operations.admission SET admission_type = 'inpatient', admission_at = date_trunc('day', now()) - interval '10 days' WHERE id = $1::uuid`, adm6); err != nil {
+		t.Fatalf("set inpatient p6: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO clinical_form.form_instance
+		  (company_id, merchant_id, admission_id, form_type, template_id, template_version,
+		   form_data, status, filled_by)
+		SELECT $1::uuid, $2::uuid, $3::uuid, 'asuhan_gizi', f.template_id, t.version,
+		       '{"sections":{"me_reassessment":["ranap_h3"]}}'::jsonb, 'draft', $4::uuid
+		FROM core.template_clinical_form f
+		JOIN core.template t ON t.id = f.template_id
+		WHERE f.form_type = 'asuhan_gizi' AND t.is_active
+		  AND t.company_id IS NULL AND t.merchant_id IS NULL
+		LIMIT 1`, companyID, merchantID, adm6, userID); err != nil {
+		t.Fatalf("seed form asuhan_gizi p6: %v", err)
+	}
+
+	// P7 inpatient TANPA form me_reassessment → menunggu (due null).
+	_, adm7, _ := gzFupEpisode(t, ctx, pool, router, token, companyID, merchantID, "fup7", "dewasa")
+	if _, err := pool.Exec(ctx, `UPDATE operations.admission SET admission_type = 'inpatient' WHERE id = $1::uuid`, adm7); err != nil {
+		t.Fatalf("set inpatient p7: %v", err)
+	}
+
+	// P8 episode menaut siklus CLOSED → TIDAK tampil.
+	p8, adm8, _ := gzFupEpisode(t, ctx, pool, router, token, companyID, merchantID, "fup8", "balita")
+	_ = p8
+	rec, resp := cfDo(t, router, http.MethodGet, "/api/v1/clinical/nutrition-episode?admission_id="+adm8, token, companyID, merchantID, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("get p8 = %d", rec.Code)
+	}
+	cycle8 := resp["episode"].(map[string]any)["care_episode_id"].(string)
+	rec, resp = cfDo(t, router, http.MethodPost, "/api/v1/clinical/nutrition-cycle/"+cycle8+"/close", token, companyID, merchantID, map[string]any{
+		"confirm": true, "reason": "rujuk",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("close cycle p8 = %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// GET tanpa filter: 7 baris (P1..P7; P8 hidden), urutan hari DESC.
+	rec, resp = cfDo(t, router, http.MethodGet, "/api/v1/clinical/nutrition-followup", token, companyID, merchantID, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("worklist = %d: %s", rec.Code, rec.Body.String())
+	}
+	items := resp["data"].([]any)
+	meta := resp["meta"].(map[string]any)
+	if meta["total"].(float64) != 7 || len(items) != 7 {
+		t.Fatalf("meta = %v, len = %d, want 7", meta, len(items))
+	}
+	first := items[0].(map[string]any)
+	second := items[1].(map[string]any)
+	// Ekspektasi dari DEFINISI §6.2: admission_at = date_trunc('day', now())
+	// sesi DB UTC → hari-WIB = tanggal UTC hari ini (07:00 WIB); jatuh_tempo
+	// = hari-WIB dari (admission_at + interval rule); hari_terlambat =
+	// hari-WIB ini − jatuh_tempo (45−28 dan 10−3 relatif hari UTC).
+	txDayJkt := gzLocalDay()
+	dueDay := func(offset, interval int) time.Time {
+		d := time.Now().UTC().Truncate(24*time.Hour).AddDate(0, 0, -offset+interval).In(gzJakarta)
+		y, m, dd := d.Date()
+		return time.Date(y, m, dd, 0, 0, 0, 0, gzJakarta)
+	}
+	hariAt := func(due time.Time) int { return int(txDayJkt.Sub(due).Hours() / 24) }
+	hariP1 := hariAt(dueDay(45, 28))
+	jatuhP1 := dueDay(45, 28).Format("2006-01-02")
+	hariP6 := hariAt(dueDay(10, 3))
+	if first["person_id"] != p1 || first["status"] != "terlambat" ||
+		first["hari_terlambat"].(float64) != float64(hariP1) || first["jatuh_tempo"] != jatuhP1 {
+		t.Fatalf("baris 1 = %v, want P1 terlambat %d jatuh_tempo %s", first, hariP1, jatuhP1)
+	}
+	if second["status"] != "terlambat" || second["hari_terlambat"].(float64) != float64(hariP6) ||
+		second["anchor"] != "me_reassessment" ||
+		second["jatuh_tempo"] != dueDay(10, 3).Format("2006-01-02") {
+		t.Fatalf("baris 2 = %v, want P6 terlambat %d ranap_h3", second, hariP6)
+	}
+	if first["episode_admission_id"] == nil || first["risk"].(map[string]any)["level"] != "rendah" {
+		t.Fatalf("baris 1 field = %v", first)
+	}
+	// Determinan chip P1: wash placeholder tampil, sos_ek tercatat (payer seed).
+	wantWash := false
+	var sosLabel string
+	for _, raw := range first["determinan"].([]any) {
+		chip := raw.(map[string]any)
+		if chip["domain"] == "wash" {
+			wantWash = chip["status"] == "belum_diisi" && chip["label"] == "WASH belum diisi"
+		}
+		if chip["domain"] == "sos_ek" {
+			sosLabel = chip["label"].(string)
+		}
+	}
+	if !wantWash || !strings.HasPrefix(sosLabel, "Sos-ek: APSP-cf-fup1") {
+		t.Fatalf("chip P1 wash=%v sos_ek=%q", wantWash, sosLabel)
+	}
+	// P5 (payer NULL) chip sos_ek "Sos-ek: —" + cycle null.
+	var p5Item map[string]any
+	for _, raw := range items {
+		if it := raw.(map[string]any); it["person_id"] == p5 {
+			p5Item = it
+		}
+	}
+	if p5Item == nil || p5Item["cycle"] != nil || p5Item["status"] != "menunggu" {
+		t.Fatalf("P5 = %v, want cycle null + menunggu", p5Item)
+	}
+	sosOK := false
+	for _, raw := range p5Item["determinan"].([]any) {
+		if chip := raw.(map[string]any); chip["domain"] == "sos_ek" && chip["label"] == "Sos-ek: —" {
+			sosOK = true
+		}
+	}
+	if !sosOK {
+		t.Fatalf("chip sos_ek P5 = %v, want 'Sos-ek: —'", p5Item["determinan"])
+	}
+
+	// P3 bumil menaut kehamilan: cycle ordinal 1 + ikut_anc (due d0+5).
+	rec, resp = cfDo(t, router, http.MethodGet, "/api/v1/clinical/nutrition-followup?person_id="+p3, token, companyID, merchantID, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("worklist person_id = %d", rec.Code)
+	}
+	items = resp["data"].([]any)
+	if len(items) != 1 {
+		t.Fatalf("person_id filter = %d baris", len(items))
+	}
+	p3Item := items[0].(map[string]any)
+	if p3Item["status"] != "ikut_anc" || p3Item["anchor"] != "anc" {
+		t.Fatalf("P3 = %v, want ikut_anc/anc", p3Item)
+	}
+	cyc := p3Item["cycle"].(map[string]any)
+	if cyc["ordinal_no"].(float64) != 1 || cyc["kunjungan_count"].(float64) != 1 || cyc["started_at"] == nil {
+		t.Fatalf("cycle P3 = %v, want Episode kehamilan #1 dengan 1 ANC", cyc)
+	}
+
+	// P4 bumil tanpa siklus → belum_dijadwalkan, cycle null.
+	rec, resp = cfDo(t, router, http.MethodGet, "/api/v1/clinical/nutrition-followup?person_id="+p4, token, companyID, merchantID, nil)
+	items = resp["data"].([]any)
+	if len(items) != 1 {
+		t.Fatalf("P4 baris = %d", len(items))
+	}
+	p4Item := items[0].(map[string]any)
+	if p4Item["cycle"] != nil || p4Item["status"] != "belum_dijadwalkan" || p4Item["hari_terlambat"] != nil {
+		t.Fatalf("P4 = %v, want belum_dijadwalkan/cycle null/hari null", p4Item)
+	}
+
+	// Filter late + profile + q.
+	rec, resp = cfDo(t, router, http.MethodGet, "/api/v1/clinical/nutrition-followup?late=terlambat", token, companyID, merchantID, nil)
+	if n := len(resp["data"].([]any)); n != 2 {
+		t.Fatalf("late=terlambat = %d, want 2", n)
+	}
+	rec, resp = cfDo(t, router, http.MethodGet, "/api/v1/clinical/nutrition-followup?late=late14", token, companyID, merchantID, nil)
+	items = resp["data"].([]any)
+	if len(items) != 1 || items[0].(map[string]any)["person_id"] != p1 {
+		t.Fatalf("late=late14 = %v", items)
+	}
+	rec, resp = cfDo(t, router, http.MethodGet, "/api/v1/clinical/nutrition-followup?late=menunggu", token, companyID, merchantID, nil)
+	if n := len(resp["data"].([]any)); n != 3 { // P2, P5, P7
+		t.Fatalf("late=menunggu = %d, want 3", n)
+	}
+	rec, resp = cfDo(t, router, http.MethodGet, "/api/v1/clinical/nutrition-followup?risk=tinggi", token, companyID, merchantID, nil)
+	if n := len(resp["data"].([]any)); n != 0 {
+		t.Fatalf("risk=tinggi = %d, want 0 (semua rendah)", n)
+	}
+	rec, resp = cfDo(t, router, http.MethodGet, "/api/v1/clinical/nutrition-followup?q=fup1", token, companyID, merchantID, nil)
+	if items = resp["data"].([]any); len(items) != 1 || items[0].(map[string]any)["person_id"] != p1 {
+		t.Fatalf("q=fup1 = %d baris", len(items))
+	}
+	rec, resp = cfDo(t, router, http.MethodGet, "/api/v1/clinical/nutrition-followup?profile=bumil", token, companyID, merchantID, nil)
+	if n := len(resp["data"].([]any)); n != 2 {
+		t.Fatalf("profile=bumil = %d, want 2 (P3+P4)", n)
+	}
+
+	// Pagination meta: limit/offset.
+	rec, resp = cfDo(t, router, http.MethodGet, "/api/v1/clinical/nutrition-followup?limit=3&offset=0", token, companyID, merchantID, nil)
+	meta = resp["meta"].(map[string]any)
+	if meta["limit"].(float64) != 3 || meta["offset"].(float64) != 0 || meta["total"].(float64) != 7 || len(resp["data"].([]any)) != 3 {
+		t.Fatalf("meta pagination = %v", meta)
+	}
+	rec, resp = cfDo(t, router, http.MethodGet, "/api/v1/clinical/nutrition-followup?limit=3&offset=6", token, companyID, merchantID, nil)
+	if n := len(resp["data"].([]any)); n != 1 || resp["meta"].(map[string]any)["offset"].(float64) != 6 {
+		t.Fatalf("offset 6 = %d baris %v", n, resp["meta"])
+	}
+}
+
+// TestGiziFollowupSummary — bell total/late_14plus (spec §6.3).
+func TestGiziFollowupSummary(t *testing.T) {
+	ctx := context.Background()
+	pool := newTestPostgresPool(t, ctx)
+	router := gzNewRouter(t, ctx, pool)
+	companyID, merchantID, _, token := gzSeedEnv(t, ctx, pool, router, "fupsum")
+
+	// Kosong → 0/0.
+	rec, resp := cfDo(t, router, http.MethodGet, "/api/v1/clinical/nutrition-followup/summary", token, companyID, merchantID, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("summary kosong = %d: %s", rec.Code, rec.Body.String())
+	}
+	sum := resp["data"].(map[string]any)
+	if sum["total"].(float64) != 0 || sum["late_14plus"].(float64) != 0 {
+		t.Fatalf("summary kosong = %v, want 0/0", sum)
+	}
+
+	// 2 person: satu terlambat 17 hari (≥14), satu menunggu.
+	_, admA, _ := gzFupEpisode(t, ctx, pool, router, token, companyID, merchantID, "fsum-a", "balita")
+	if _, err := pool.Exec(ctx, `UPDATE operations.admission SET admission_at = date_trunc('day', now()) - interval '45 days' WHERE id = $1::uuid`, admA); err != nil {
+		t.Fatalf("set admission lama: %v", err)
+	}
+	gzFupEpisode(t, ctx, pool, router, token, companyID, merchantID, "fsum-b", "balita")
+
+	rec, resp = cfDo(t, router, http.MethodGet, "/api/v1/clinical/nutrition-followup/summary", token, companyID, merchantID, nil)
+	sum = resp["data"].(map[string]any)
+	if sum["total"].(float64) != 2 || sum["late_14plus"].(float64) != 1 {
+		t.Fatalf("summary = %v, want total 2 late_14plus 1", sum)
+	}
+}
+
+// TestGiziDeterminantsEndpoint — strip determinan per person (spec §6.4):
+// 4 domain selalu ada, wash belum diisi TETAP tampil, label STRIP literal,
+// nilai sumber literal.
+func TestGiziDeterminantsEndpoint(t *testing.T) {
+	ctx := context.Background()
+	pool := newTestPostgresPool(t, ctx)
+	router := gzNewRouter(t, ctx, pool)
+	companyID, merchantID, userID, token := gzSeedEnv(t, ctx, pool, router, "fdet")
+	gziSeedConcepts(t, ctx, pool)
+
+	// Person 1: balita 548 hari (usia 18 bln), dx A09 hari ini (aktif),
+	// pendidikan S1, payer seed (tercatat), WASH belum diisi.
+	p1, adm1 := gzSeedBalita(t, ctx, pool, router, token, companyID, merchantID, "fdet1")
+	if _, err := pool.Exec(ctx, `UPDATE core.person SET education_concept_id = $2::uuid WHERE id = $1::uuid`, p1, gziConceptEdu); err != nil {
+		t.Fatalf("set pendidikan: %v", err)
+	}
+	gziSeedDiagnosis(t, ctx, pool, companyID, merchantID, userID, adm1, gziConceptDx, "A09", "Diare")
+
+	rec, resp := cfDo(t, router, http.MethodGet, "/api/v1/clinical/nutrition-determinants?person_id="+p1, token, companyID, merchantID, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("determinants = %d: %s", rec.Code, rec.Body.String())
+	}
+	data := resp["data"].(map[string]any)
+	inf := data["infeksi"].(map[string]any)
+	if inf["status"] != "aktif" || inf["label"] != "Aktif: Diare" ||
+		inf["sumber"] != "riwayat diagnosis pasien (tanpa input baru)" {
+		t.Fatalf("infeksi = %v", inf)
+	}
+	imun := data["imunisasi"].(map[string]any)
+	// Definisi usia_bulan = floor((txDay − birth_date) / 30.4375): birth =
+	// d0−548 pada UTC midnight; txDay = midnight WIB (= UTC d0−1 17:00) →
+	// selisih = 547 hari 17 jam → 547 hari penuh → floor(547/30.4375) = 17.
+	if imun["status"] != "lengkap" || imun["label"] != "Lengkap usia 17 bln" ||
+		imun["sumber"] != "catatan imunisasi pasien" {
+		t.Fatalf("imunisasi = %v", imun)
+	}
+	wash := data["wash"].(map[string]any)
+	if wash["status"] != "belum_diisi" || wash["label"] != "Belum diisi" || wash["diisi_pada"] != nil ||
+		wash["sumber"] != "Buku KIA 2024 — Kesehatan Lingkungan" {
+		t.Fatalf("wash = %v, want belum diisi + sumber KIA", wash)
+	}
+	sos := data["sos_ek"].(map[string]any)
+	if sos["penjamin"] != "APSP-gzb-fdet1" || sos["pendidikan"] != "S1" || sos["pekerjaan"] != nil ||
+		sos["sumber"] != "data administrasi pasien (tanpa input baru)" {
+		t.Fatalf("sos_ek = %v", sos)
+	}
+
+	// WASH diisi (buruk — jamban sembarangan) → strip berubah + diisi_pada.
+	gziSeedWash(t, ctx, pool, companyID, p1, map[string]any{"jamban": "sembarangan", "jamban_penampung": nil})
+	rec, resp = cfDo(t, router, http.MethodGet, "/api/v1/clinical/nutrition-determinants?person_id="+p1, token, companyID, merchantID, nil)
+	wash = resp["data"].(map[string]any)["wash"].(map[string]any)
+	if wash["status"] != "buruk" || !strings.HasPrefix(wash["label"].(string), "Buruk · diisi ") {
+		t.Fatalf("wash terisi = %v", wash)
+	}
+	var recordedAt time.Time
+	if err := pool.QueryRow(ctx,
+		`SELECT recorded_at FROM clinical.person_environment_context WHERE person_id = $1::uuid`, p1).
+		Scan(&recordedAt); err != nil || wash["diisi_pada"] != recordedAt.In(gzJakarta).Format("2006-01-02") {
+		t.Fatalf("diisi_pada = %v, want %s (%v)", wash["diisi_pada"], recordedAt.In(gzJakarta).Format("2006-01-02"), err)
+	}
+
+	// Person 2: infeksi RIWAYAT — admission_at d0−200 (dalam 1 tahun) dengan
+	// dx B01 → "Riwayat Tifoid ({MMM yyyy})".
+	p2, adm2 := gzSeedBalita(t, ctx, pool, router, token, companyID, merchantID, "fdet2")
+	if _, err := pool.Exec(ctx, `UPDATE operations.admission SET admission_at = date_trunc('day', now()) - interval '200 days' WHERE id = $1::uuid`, adm2); err != nil {
+		t.Fatalf("set admission lama p2: %v", err)
+	}
+	gziSeedDiagnosis(t, ctx, pool, companyID, merchantID, userID, adm2, gziConceptDx, "B01", "Tifoid")
+	riwayatBulan := time.Now().In(gzJakarta).AddDate(0, 0, -200).Format("Jan 2006")
+	rec, resp = cfDo(t, router, http.MethodGet, "/api/v1/clinical/nutrition-determinants?person_id="+p2, token, companyID, merchantID, nil)
+	inf = resp["data"].(map[string]any)["infeksi"].(map[string]any)
+	if inf["status"] != "riwayat" || inf["label"] != "Riwayat Tifoid ("+riwayatBulan+")" {
+		t.Fatalf("infeksi riwayat = %v, want Riwayat Tifoid (%s)", inf, riwayatBulan)
+	}
+
+	// Person 3: tanpa diagnosis A/B → "tidak ada diagnosis infeksi tercatat".
+	p3, _ := gzSeedBalita(t, ctx, pool, router, token, companyID, merchantID, "fdet3")
+	rec, resp = cfDo(t, router, http.MethodGet, "/api/v1/clinical/nutrition-determinants?person_id="+p3, token, companyID, merchantID, nil)
+	inf = resp["data"].(map[string]any)["infeksi"].(map[string]any)
+	if inf["status"] != "belum_diisi" || inf["label"] != "tidak ada diagnosis infeksi tercatat" {
+		t.Fatalf("infeksi kosong = %v", inf)
+	}
+
+	// invalid person_id → 400.
+	rec, _ = cfDo(t, router, http.MethodGet, "/api/v1/clinical/nutrition-determinants?person_id=xyz", token, companyID, merchantID, nil)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("person_id invalid = %d", rec.Code)
+	}
+}
+
+// TestPersonEnvironmentContext — input WASH sekali isi (spec §6.5):
+// 201 valid, 409 duplikat, 400 penampung, 400 field invalid/hilang.
+func TestPersonEnvironmentContext(t *testing.T) {
+	ctx := context.Background()
+	pool := newTestPostgresPool(t, ctx)
+	router := gzNewRouter(t, ctx, pool)
+	companyID, merchantID, _, token := gzSeedEnv(t, ctx, pool, router, "fwash")
+
+	valid := map[string]any{
+		"sumber_air_minum": "pipa", "jamban": "jamban_sendiri", "jamban_penampung": "tangki_septik",
+		"kloset_anti_vektor": true, "olah_air_rebus": true, "olah_air_endap_saring": false,
+		"olah_air_wadah_aman": true, "ctps_tempat": true, "ctps_air_mengalir": true, "ctps_sabun": true,
+		"sampah_tidak_serakan": true, "sampah_tempat_tertutup": true, "sampah_pilah": false,
+		"sampah_tidak_bakar": true, "sampah_tidak_buang_sungai": true,
+		"limbah_tidak_genangan": true, "limbah_saluran_kedap": true, "limbah_sumur_resapan": true,
+	}
+
+	// 201 valid.
+	p1, _ := gzSeedBalita(t, ctx, pool, router, token, companyID, merchantID, "fwash1")
+	body := map[string]any{"person_id": p1}
+	for k, v := range valid {
+		body[k] = v
+	}
+	rec, resp := cfDo(t, router, http.MethodPost, "/api/v1/clinical/person-environment-context", token, companyID, merchantID, body)
+	if rec.Code != http.StatusCreated || resp["data"].(map[string]any)["person_id"] != p1 {
+		t.Fatalf("create = %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 409 duplikat (sekali isi — D-G1-03).
+	rec, resp = cfDo(t, router, http.MethodPost, "/api/v1/clinical/person-environment-context", token, companyID, merchantID, body)
+	if rec.Code != http.StatusConflict || resp["error"] != "kondisi lingkungan sudah tercatat" {
+		t.Fatalf("duplikat = %d %v", rec.Code, resp)
+	}
+
+	// 400 jamban_sendiri tanpa penampung.
+	p2, _ := gzSeedBalita(t, ctx, pool, router, token, companyID, merchantID, "fwash2")
+	body2 := map[string]any{"person_id": p2}
+	for k, v := range valid {
+		body2[k] = v
+	}
+	body2["jamban_penampung"] = nil
+	rec, resp = cfDo(t, router, http.MethodPost, "/api/v1/clinical/person-environment-context", token, companyID, merchantID, body2)
+	if rec.Code != http.StatusBadRequest || resp["error"] != "invalid value for field 'jamban_penampung'" {
+		t.Fatalf("penampung = %d %v", rec.Code, resp)
+	}
+
+	// 400 value di luar CHECK (sumber_air_minum).
+	p3, _ := gzSeedBalita(t, ctx, pool, router, token, companyID, merchantID, "fwash3")
+	body3 := map[string]any{"person_id": p3}
+	for k, v := range valid {
+		body3[k] = v
+	}
+	body3["sumber_air_minum"] = "danau"
+	rec, resp = cfDo(t, router, http.MethodPost, "/api/v1/clinical/person-environment-context", token, companyID, merchantID, body3)
+	if rec.Code != http.StatusBadRequest || resp["error"] != "invalid value for field 'sumber_air_minum'" {
+		t.Fatalf("sumber invalid = %d %v", rec.Code, resp)
+	}
+
+	// 400 field boolean hilang.
+	p4, _ := gzSeedBalita(t, ctx, pool, router, token, companyID, merchantID, "fwash4")
+	body4 := map[string]any{"person_id": p4}
+	for k, v := range valid {
+		body4[k] = v
+	}
+	delete(body4, "ctps_sabun")
+	rec, resp = cfDo(t, router, http.MethodPost, "/api/v1/clinical/person-environment-context", token, companyID, merchantID, body4)
+	if rec.Code != http.StatusBadRequest || resp["error"] != "invalid value for field 'ctps_sabun'" {
+		t.Fatalf("field hilang = %d %v", rec.Code, resp)
+	}
+
+	// Tanpa izin → 403.
+	noPerm := cfSeedUserWithPerms(t, ctx, pool, router, companyID, merchantID, "fwash-noperm")
+	rec, _ = cfDo(t, router, http.MethodPost, "/api/v1/clinical/person-environment-context", noPerm, companyID, merchantID, body)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("no perm = %d: %s", rec.Code, rec.Body.String())
+	}
+}
