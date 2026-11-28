@@ -27,6 +27,8 @@ func RegisterTariffRedesignRoutes(rg *gin.RouterGroup) {
 	rg.GET("/merchants/:id/tariff-comparison", TariffComparisonHandler)
 	rg.POST("/price-lists/:id/duplicate", DuplicatePriceListHandler)
 	rg.POST("/price-lists/:id/preview-adjustment", PreviewAdjustmentHandler)
+	rg.GET("/price-lists/:id/prices-export.csv", AccessLog("price_list", "export_csv", "id"), ExportPricesHandler)
+	rg.POST("/price-lists/:id/prices-import", ImportPricesHandler)
 }
 
 // trDateJSON renders a pgtype.Date as YYYY-MM-DD, or nil when NULL.
