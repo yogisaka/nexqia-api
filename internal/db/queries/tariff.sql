@@ -144,11 +144,29 @@ WHERE r.price_list_id = sqlc.arg('price_list_id')::uuid AND r.service_item_id = 
                             AND r2.deleted_at IS NULL);
 
 -- name: ListServiceItemsForGrid :many
-SELECT * FROM core.service_item
-WHERE merchant_id = $1 AND deleted_at IS NULL AND is_active
-  AND (sqlc.narg('item_type')::text IS NULL OR item_type = sqlc.narg('item_type')::text)
-  AND (sqlc.narg('q')::text IS NULL OR code ILIKE '%' || sqlc.narg('q')::text || '%' OR name ILIKE '%' || sqlc.narg('q')::text || '%')
-ORDER BY name
+-- Optional `source` filter (plan 2026-11-28-tariff-redesign-review-fixes T3):
+-- priced/missing = presence of a live rate on the selected list, matching
+-- CountDistinctPricedItemsInList semantics; NULL/'all' keeps every item.
+SELECT si.* FROM core.service_item si
+WHERE si.merchant_id = $1 AND si.deleted_at IS NULL AND si.is_active
+  AND (sqlc.narg('item_type')::text IS NULL OR si.item_type = sqlc.narg('item_type')::text)
+  AND (sqlc.narg('q')::text IS NULL OR si.code ILIKE '%' || sqlc.narg('q')::text || '%' OR si.name ILIKE '%' || sqlc.narg('q')::text || '%')
+  AND (
+    sqlc.narg('source')::text IS NULL OR sqlc.narg('source')::text = 'all'
+    OR (sqlc.narg('source')::text = 'priced' AND EXISTS (
+        SELECT 1 FROM core.service_rate sr
+        WHERE sr.price_list_id = sqlc.arg('price_list_id')::uuid
+          AND sr.service_item_id = si.id AND sr.deleted_at IS NULL
+          AND sr.effective_from <= sqlc.arg('on_date')::date
+          AND (sr.effective_to IS NULL OR sr.effective_to >= sqlc.arg('on_date')::date)))
+    OR (sqlc.narg('source')::text = 'missing' AND NOT EXISTS (
+        SELECT 1 FROM core.service_rate sr
+        WHERE sr.price_list_id = sqlc.arg('price_list_id')::uuid
+          AND sr.service_item_id = si.id AND sr.deleted_at IS NULL
+          AND sr.effective_from <= sqlc.arg('on_date')::date
+          AND (sr.effective_to IS NULL OR sr.effective_to >= sqlc.arg('on_date')::date)))
+  )
+ORDER BY si.name
 LIMIT $2 OFFSET $3;
 
 -- name: CreateRateComponentIfMissing :execrows
@@ -174,10 +192,36 @@ INSERT INTO core.template_application
 VALUES ($1, $2, $3, $4, $5, $6);
 
 -- name: CountServiceItemsForGrid :one
-SELECT count(*) FROM core.service_item
-WHERE merchant_id = $1 AND deleted_at IS NULL AND is_active
-  AND (sqlc.narg('item_type')::text IS NULL OR item_type = sqlc.narg('item_type')::text)
-  AND (sqlc.narg('q')::text IS NULL OR code ILIKE '%' || sqlc.narg('q')::text || '%' OR name ILIKE '%' || sqlc.narg('q')::text || '%');
+-- Same `source` filter as ListServiceItemsForGrid → meta.total parity.
+SELECT count(*) FROM core.service_item si
+WHERE si.merchant_id = $1 AND si.deleted_at IS NULL AND si.is_active
+  AND (sqlc.narg('item_type')::text IS NULL OR si.item_type = sqlc.narg('item_type')::text)
+  AND (sqlc.narg('q')::text IS NULL OR si.code ILIKE '%' || sqlc.narg('q')::text || '%' OR si.name ILIKE '%' || sqlc.narg('q')::text || '%')
+  AND (
+    sqlc.narg('source')::text IS NULL OR sqlc.narg('source')::text = 'all'
+    OR (sqlc.narg('source')::text = 'priced' AND EXISTS (
+        SELECT 1 FROM core.service_rate sr
+        WHERE sr.price_list_id = sqlc.arg('price_list_id')::uuid
+          AND sr.service_item_id = si.id AND sr.deleted_at IS NULL
+          AND sr.effective_from <= sqlc.arg('on_date')::date
+          AND (sr.effective_to IS NULL OR sr.effective_to >= sqlc.arg('on_date')::date)))
+    OR (sqlc.narg('source')::text = 'missing' AND NOT EXISTS (
+        SELECT 1 FROM core.service_rate sr
+        WHERE sr.price_list_id = sqlc.arg('price_list_id')::uuid
+          AND sr.service_item_id = si.id AND sr.deleted_at IS NULL
+          AND sr.effective_from <= sqlc.arg('on_date')::date
+          AND (sr.effective_to IS NULL OR sr.effective_to >= sqlc.arg('on_date')::date)))
+  );
+
+-- name: ListEffectiveFromForGridItems :many
+-- Newest live effective_from per item on a list (for the grid's
+-- effective_from field; items absent from the result have no live price).
+SELECT DISTINCT ON (r.service_item_id) r.service_item_id, r.effective_from::date AS effective_from
+FROM core.service_rate r
+WHERE r.price_list_id = $1 AND r.deleted_at IS NULL
+  AND r.effective_from <= sqlc.arg('on_date')::date
+  AND (r.effective_to IS NULL OR r.effective_to >= sqlc.arg('on_date')::date)
+ORDER BY r.service_item_id, r.effective_from DESC;
 
 -- name: CountServiceItems :one
 SELECT count(*) FROM core.service_item

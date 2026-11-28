@@ -925,6 +925,7 @@ func ResolvePriceListHandler(c *gin.Context) {
 // @Param date query string false "Date (YYYY-MM-DD), default today"
 // @Param item_type query string false "Filter by item type"
 // @Param q query string false "Filter by code or name"
+// @Param source query string false "all | priced | missing (price presence on this list)"
 // @Param limit query int false "Page size"
 // @Param offset query int false "Page offset"
 // @Success 200 {object} apiResponse
@@ -974,14 +975,25 @@ func ListPriceListItemsHandler(c *gin.Context) {
 	}
 	limit, offset := paginationParams(c)
 	var itemType, search pgtype.Text
+	var source pgtype.Text
 	if v := c.Query("item_type"); v != "" {
 		itemType = pgtype.Text{String: v, Valid: true}
 	}
 	if v := c.Query("q"); v != "" {
 		search = pgtype.Text{String: v, Valid: true}
 	}
+	switch v := c.Query("source"); v {
+	case "", "all", "priced", "missing":
+		if v == "priced" || v == "missing" {
+			source = pgtype.Text{String: v, Valid: true}
+		}
+	default:
+		c.JSON(http.StatusBadRequest, gin.H{"error": "source harus all, priced, atau missing"})
+		return
+	}
 	items, err := q.ListServiceItemsForGrid(c.Request.Context(), sqlcgen.ListServiceItemsForGridParams{
 		MerchantID: list.MerchantID, Limit: limit, Offset: offset, ItemType: itemType, Q: search,
+		PriceListID: list.ID, OnDate: onDate, Source: source,
 	})
 	if err != nil {
 		respondInternalError(c, err)
@@ -989,16 +1001,30 @@ func ListPriceListItemsHandler(c *gin.Context) {
 	}
 	total, err := q.CountServiceItemsForGrid(c.Request.Context(), sqlcgen.CountServiceItemsForGridParams{
 		MerchantID: list.MerchantID, ItemType: itemType, Q: search,
+		PriceListID: list.ID, OnDate: onDate, Source: source,
 	})
 	if err != nil {
 		respondInternalError(c, err)
 		return
 	}
+	// effective_from of the newest live version per item (nil when never
+	// priced on this list) — additive field of plan 2026-11-28 T3.
+	effFrom := map[string]pgtype.Date{}
+	effRows, err := q.ListEffectiveFromForGridItems(c.Request.Context(), sqlcgen.ListEffectiveFromForGridItemsParams{
+		PriceListID: list.ID, OnDate: onDate,
+	})
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	for _, r := range effRows {
+		effFrom[r.ServiceItemID.String()] = r.EffectiveFrom
+	}
 	data := make([]gin.H, 0, len(items))
 	for _, item := range items {
 		res, err := resolvePrice(item.ItemType, rule, ownByItem[item.ID.String()], baseByItem[item.ID.String()])
 		if errors.Is(err, errPriceMissing) {
-			data = append(data, missingPriceResultJSON(item))
+			data = append(data, withEffectiveFrom(missingPriceResultJSON(item), effFrom[item.ID.String()]))
 			continue
 		}
 		if err != nil {
@@ -1009,9 +1035,20 @@ func ListPriceListItemsHandler(c *gin.Context) {
 		if !okHET {
 			return
 		}
-		data = append(data, priceResultJSON(item, capAtHET(res, hetCents)))
+		data = append(data, withEffectiveFrom(priceResultJSON(item, capAtHET(res, hetCents)), effFrom[item.ID.String()]))
 	}
 	c.JSON(http.StatusOK, gin.H{"data": data, "meta": gin.H{"limit": limit, "offset": offset, "total": total}})
+}
+
+// withEffectiveFrom adds the additive effective_from field (ISO YYYY-MM-DD or
+// nil) to a grid row.
+func withEffectiveFrom(row gin.H, date pgtype.Date) gin.H {
+	if date.Valid {
+		row["effective_from"] = date.Time.Format("2006-01-02")
+	} else {
+		row["effective_from"] = nil
+	}
+	return row
 }
 
 var defaultRateComponents = []struct {

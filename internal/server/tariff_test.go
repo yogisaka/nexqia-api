@@ -144,3 +144,81 @@ func TestListPriceListItemsTotal(t *testing.T) {
 		t.Fatalf("unfiltered total = %d, want 3: %v", total, out)
 	}
 }
+
+// TestServiceItemsGridSourceFilter covers plan 2026-11-28-tariff-redesign-
+// review-fixes T3 (spec §4.1): optional source=priced|missing filter on the
+// price grid with meta.total parity, the additive effective_from field
+// (ISO date of the newest live version, null when never priced), and the
+// exact 400 message for an invalid value.
+func TestServiceItemsGridSourceFilter(t *testing.T) {
+	env := plNewEnv(t, "src")
+	pricedID := tfCreateItem(t, env, "SRC-A", "consultation")  // will be priced
+	missingID := tfCreateItem(t, env, "SRC-B", "consultation") // never priced
+	listID := plCreateList(t, env, "SRC", "", "", "")
+	comp := plCreateComponent(t, env, "SRC-COMP")
+	today := plToday(env, 0)
+	if status, out := plSetPrice(t, env, listID, pricedID, today, map[string]string{comp: "10000.00"}); status != http.StatusOK {
+		t.Fatalf("set price status = %d, want 200: %v", status, out)
+	}
+
+	grid := func(query string) (int, map[string]any) {
+		return qeRequest(t, env, http.MethodGet, fmt.Sprintf("/api/v1/price-lists/%s/items%s", listID, query), nil)
+	}
+	gridRows := func(out map[string]any) []map[string]any {
+		raw, _ := out["data"].([]any)
+		rows := make([]map[string]any, 0, len(raw))
+		for _, r := range raw {
+			row, _ := r.(map[string]any)
+			rows = append(rows, row)
+		}
+		return rows
+	}
+	wantEF := func(row map[string]any, want any, label string) {
+		t.Helper()
+		if ef, ok := row["effective_from"]; !ok || ef != want {
+			t.Fatalf("%s effective_from = %v (present=%v), want %v", label, ef, ok, want)
+		}
+	}
+
+	// source=missing → only the unpriced item; total = rows = 1; effective_from null.
+	status, out := grid("?source=missing")
+	total := tfMetaTotal(t, status, out, http.StatusOK)
+	rows := gridRows(out)
+	if total != 1 || len(rows) != 1 {
+		t.Fatalf("source=missing total=%d rows=%d, want 1: %v", total, len(rows), out)
+	}
+	if rows[0]["item_id"] != missingID {
+		t.Fatalf("source=missing returned %v, want item %s", rows[0]["item_id"], missingID)
+	}
+	wantEF(rows[0], nil, "missing")
+
+	// source=priced → the complement (parity: 1 + 1 = unfiltered 2); effective_from = set date.
+	status, out = grid("?source=priced")
+	total = tfMetaTotal(t, status, out, http.StatusOK)
+	rows = gridRows(out)
+	if total != 1 || len(rows) != 1 {
+		t.Fatalf("source=priced total=%d rows=%d, want 1: %v", total, len(rows), out)
+	}
+	if rows[0]["item_id"] != pricedID {
+		t.Fatalf("source=priced returned %v, want item %s", rows[0]["item_id"], pricedID)
+	}
+	wantEF(rows[0], today, "priced")
+
+	// Parity: missing + priced totals cover the unfiltered set exactly, and
+	// source=all equals the default (no param).
+	status, out = grid("")
+	allTotal := tfMetaTotal(t, status, out, http.StatusOK)
+	status, out = grid("?source=all")
+	if got := tfMetaTotal(t, status, out, http.StatusOK); got != allTotal {
+		t.Fatalf("source=all total = %d, want %d (parity with unfiltered)", got, allTotal)
+	}
+	if allTotal != 2 { // priced(1) + missing(1)
+		t.Fatalf("unfiltered total = %d, want 2", allTotal)
+	}
+
+	// Invalid source → 400 with the exact contract message.
+	status, out = grid("?source=ngaco")
+	if status != http.StatusBadRequest || plErrorMsg(out) != "source harus all, priced, atau missing" {
+		t.Fatalf("source=ngaco status = %d, out = %v", status, out)
+	}
+}
