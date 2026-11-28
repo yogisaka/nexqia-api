@@ -11,6 +11,8 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/yogisaka/nexqia-api/internal/server"
 )
 
 // G1 worklist follow-up + summary + determinan + WASH (plan
@@ -327,6 +329,77 @@ func TestGiziFollowupResolver(t *testing.T) {
 	rec, resp = cfDo(t, router, http.MethodGet, "/api/v1/clinical/nutrition-followup?limit=3&offset=6", token, companyID, merchantID, nil)
 	if n := len(resp["data"].([]any)); n != 1 || resp["meta"].(map[string]any)["offset"].(float64) != 6 {
 		t.Fatalf("offset 6 = %d baris %v", n, resp["meta"])
+	}
+}
+
+// TestGiziFollowupCache — cache resolve worklist/summary per merchant (plan
+// 2026-11-28-gizi-stunting-g1-review-fixes Task 2 revisi, kontrak disetujui
+// user): (a) dua panggilan summary berturut-turut hasil identik (cache hit);
+// (b) data baru terlihat (fingerprint membatalkan walau dalam TTL);
+// (c) setelah reset cache jalur test hasil tetap identik; (d) worklist dan
+// summary dari SATU sumber — meta.total sama.
+func TestGiziFollowupCache(t *testing.T) {
+	ctx := context.Background()
+	pool := newTestPostgresPool(t, ctx)
+	router := gzNewRouter(t, ctx, pool)
+	companyID, merchantID, _, token := gzSeedEnv(t, ctx, pool, router, "fcache")
+	server.ResetGiziFollowupCacheForTest()
+	defer server.ResetGiziFollowupCacheForTest()
+
+	summary := func(t *testing.T) (float64, float64) {
+		t.Helper()
+		rec, resp := cfDo(t, router, http.MethodGet, "/api/v1/clinical/nutrition-followup/summary", token, companyID, merchantID, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("summary = %d: %s", rec.Code, rec.Body.String())
+		}
+		sum := resp["data"].(map[string]any)
+		return sum["total"].(float64), sum["late_14plus"].(float64)
+	}
+
+	// Seed 1 person terlambat (balita rendah interval 28 hari; admission_at
+	// d0−45 → due d0−17 → hari 17 ≥ 14).
+	_, admA, _ := gzFupEpisode(t, ctx, pool, router, token, companyID, merchantID, "fcache-a", "balita")
+	if _, err := pool.Exec(ctx, `UPDATE operations.admission SET admission_at = date_trunc('day', now()) - interval '45 days' WHERE id = $1::uuid`, admA); err != nil {
+		t.Fatalf("set admission lama: %v", err)
+	}
+
+	// (a) cache hit: dua panggilan berturut-turut identik.
+	t1, l1 := summary(t)
+	t2, l2 := summary(t)
+	if t1 != 1 || l1 != 1 || t2 != t1 || l2 != l1 {
+		t.Fatalf("summary = %v/%v lalu %v/%v, want 1/1 identik (cache)", t1, l1, t2, l2)
+	}
+
+	// (b) data baru terlihat tanpa reset (fingerprint baris berubah).
+	gzFupEpisode(t, ctx, pool, router, token, companyID, merchantID, "fcache-b", "balita")
+	t3, l3 := summary(t)
+	if t3 != 2 || l3 != 1 {
+		t.Fatalf("summary setelah data baru = %v/%v, want 2/1", t3, l3)
+	}
+
+	// (c) reset cache jalur test → hasil tetap identik.
+	server.ResetGiziFollowupCacheForTest()
+	t4, l4 := summary(t)
+	if t4 != 2 || l4 != 1 || t4 != t3 || l4 != l3 {
+		t.Fatalf("summary pasca reset = %v/%v, want identik 2/1", t4, l4)
+	}
+
+	// (d) worklist satu sumber dengan summary: total sama, dua panggilan
+	// identik (cache; tanpa mutasi slice ter-cache antar request).
+	worklistTotal := func(t *testing.T) int {
+		t.Helper()
+		rec, resp := cfDo(t, router, http.MethodGet, "/api/v1/clinical/nutrition-followup", token, companyID, merchantID, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("worklist = %d: %s", rec.Code, rec.Body.String())
+		}
+		if resp["meta"].(map[string]any)["total"].(float64) != float64(len(resp["data"].([]any))) {
+			t.Fatalf("meta.total != len(data): %v", resp["meta"])
+		}
+		return len(resp["data"].([]any))
+	}
+	w1, w2 := worklistTotal(t), worklistTotal(t)
+	if w1 != 2 || w2 != w1 || float64(w1) != t3 {
+		t.Fatalf("worklist = %d lalu %d, want 2 identik dengan summary %v", w1, w2, t3)
 	}
 }
 

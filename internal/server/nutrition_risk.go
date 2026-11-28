@@ -64,15 +64,34 @@ const (
 	giziAnakMaxAgeMonths = 228
 )
 
-// evaluateGiziRisk menghitung rules fase 1 spec §6 untuk episode dengan
+// evaluateGiziRisk jalur lama untuk caller TANPA txDay eksplisit (mis.
+// gizi_care.go GET risk): txDay dihitung di sini = hari ini zona merchant
+// admission konteks (helper merchant yang sama), lalu meneruskan ke
+// evaluateGiziRiskTx. Caller yang sudah punya txDay (giziFollowupDayStarts)
+// memanggil evaluateGiziRiskTx langsung (plan 2026-11-28-gizi-stunting-g1-
+// review-fixes Task 2, RENDAH #9 — waktu transaksi, bukan time.Now() mentah).
+func evaluateGiziRisk(ctx context.Context, q *sqlcgen.Queries, personID, admissionID pgtype.UUID, profile string) (gin.H, []gin.H, error) {
+	admissionRow, err := q.GetAdmissionByID(ctx, admissionID)
+	if err != nil {
+		return nil, nil, err
+	}
+	loc, err := merchantLocation(ctx, q, admissionRow.MerchantID)
+	if err != nil {
+		return nil, nil, err
+	}
+	return evaluateGiziRiskTx(ctx, q, personID, admissionID, profile, localDayStart(time.Now(), loc))
+}
+
+// evaluateGiziRiskTx menghitung rules fase 1 spec §6 untuk episode dengan
 // profil `profile`: (a) seri antropometri admission (bb/imt, extras lila,
 // band status), (b) hasil skrining mst/mnasf terbaru, (c) Hb + warna tinja
 // dari form asuhan_gizi terbaru (sections.biokimia/tinja, item terakhir
 // menang). Gate zscore_anak: HANYA dievaluasi bila profile == 'balita'
 // (review fix #1 — dewasa/lansia/bumil/menyusui TIDAK PERNAH dipicu rules
-// anak). riskJSON berisi {level, triggers, reason}; handler GET menambahkan
-// "override" dari episode.risk_override.
-func evaluateGiziRisk(ctx context.Context, q *sqlcgen.Queries, personID, admissionID pgtype.UUID, profile string) (gin.H, []gin.H, error) {
+// anak). txDay = hari transaksi zona merchant (dari caller). riskJSON berisi
+// {level, triggers, reason}; handler GET menambahkan "override" dari
+// episode.risk_override.
+func evaluateGiziRiskTx(ctx context.Context, q *sqlcgen.Queries, personID, admissionID pgtype.UUID, profile string, txDay time.Time) (gin.H, []gin.H, error) {
 	screen, err := q.ListLatestNutritionScreeningByAdmission(ctx, admissionID)
 	if err != nil {
 		return nil, nil, err
@@ -197,20 +216,12 @@ func evaluateGiziRisk(ctx context.Context, q *sqlcgen.Queries, personID, admissi
 
 	// Determinan non-gizi per-person (plan 2026-11-27-gizi-stunting-g1-api
 	// Task 2, spec §6.6): infeksi/WASH/imunisasi/sos-ek. txDay = hari
-	// transaksi zona merchant admission konteks (jendela 30 hari infeksi).
-	admissionRow, err := q.GetAdmissionByID(ctx, admissionID)
-	if err != nil {
-		return nil, nil, err
-	}
+	// transaksi zona merchant admission konteks (jendela 30 hari infeksi),
+	// diterima sebagai parameter dari caller (RENDAH #9).
 	person, err := q.GetPersonByID(ctx, personID)
 	if err != nil {
 		return nil, nil, err
 	}
-	loc, err := merchantLocation(ctx, q, admissionRow.MerchantID)
-	if err != nil {
-		return nil, nil, err
-	}
-	txDay := localDayStart(time.Now(), loc)
 	flags, err := giziDeterminantFlags(ctx, q, person, txDay)
 	if err != nil {
 		return nil, nil, err

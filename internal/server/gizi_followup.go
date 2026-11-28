@@ -12,9 +12,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"math"
 	"net/http"
 	"sort"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -86,7 +89,9 @@ func giziMonthsOn(birth pgtype.Date, txDay time.Time) any {
 func giziResolveFollowupRow(ctx context.Context, c *gin.Context, q *sqlcgen.Queries, loc *time.Location, txDay time.Time, r sqlcgen.ListGiziFollowupRowsRow) (giziFollowupComputed, error) {
 	var out giziFollowupComputed
 
-	risk, _, err := evaluateGiziRisk(ctx, q, r.PersonID, r.AdmissionID, r.Profile)
+	// Level dari risk engine dengan txDay hari transaksi worklist (RENDAH #9
+	// — sama dengan txDay resolver, bukan time.Now() engine).
+	risk, _, err := evaluateGiziRiskTx(ctx, q, r.PersonID, r.AdmissionID, r.Profile, txDay)
 	if err != nil {
 		return out, err
 	}
@@ -346,6 +351,105 @@ func giziFollowupDayStarts(ctx context.Context, q *sqlcgen.Queries, merchantID p
 	return loc, txDay, nil
 }
 
+// Cache resolve worklist per merchant (plan 2026-11-28-gizi-stunting-g1-
+// review-fixes Task 2 revisi — kontrak disetujui user 2026-11-28): array
+// resolve PENUH (pra-filter/paginasi) di-cache TTL 60 detik in-process,
+// SATU sumber untuk handler worklist + summary. LRU sederhana ±32 merchant,
+// guard mutex (handler gin concurrent). Entri stale ≤60s diterima kontrak;
+// perubahan baris mentah ListGiziFollowupRows membatalkan lebih awal via
+// fingerprint (count + admission + started_at + admission_at + discharge_at
+// + admission_type + risk_override).
+type giziFollowupCacheEntry struct {
+	fingerprint uint64
+	computed    []giziFollowupComputed
+	at          time.Time
+}
+
+const (
+	giziFollowupCacheTTL = 60 * time.Second
+	giziFollowupCacheMax = 32
+)
+
+var (
+	giziFollowupCacheMu    sync.Mutex
+	giziFollowupCacheData  = map[pgtype.UUID]*giziFollowupCacheEntry{}
+	giziFollowupCacheOrder []pgtype.UUID // LRU: ujung akhir = paling baru
+)
+
+// ResetGiziFollowupCacheForTest kosongkan cache — jalur test integration
+// (diekspor: dipanggil dari package server_test; test existing tidak perlu
+// memanggilnya karena merchant unik per test + fingerprint membatalkan saat
+// baris berubah).
+func ResetGiziFollowupCacheForTest() {
+	giziFollowupCacheMu.Lock()
+	giziFollowupCacheData = map[pgtype.UUID]*giziFollowupCacheEntry{}
+	giziFollowupCacheOrder = nil
+	giziFollowupCacheMu.Unlock()
+}
+
+// giziFollowupFingerprint sidik jari murah baris mentah (tanpa resolve).
+func giziFollowupFingerprint(rows []sqlcgen.ListGiziFollowupRowsRow) uint64 {
+	h := fnv.New64a()
+	fmt.Fprintf(h, "n=%d;", len(rows))
+	for _, r := range rows {
+		fmt.Fprintf(h, "%s|%d|%d|%d|%s|%s;",
+			r.AdmissionID, r.StartedAt.Time.Unix(), r.AdmissionAt.Time.Unix(),
+			r.DischargeAt.Time.Unix(), r.AdmissionType, r.RiskOverride.String)
+	}
+	return h.Sum64()
+}
+
+// giziFollowupComputedAll resolve penuh array worklist merchant (query TANPA
+// filter SQL) dengan cache per merchantID. Slice hasil DIBAGIKAN antar
+// request — pemanggil DILARANG memutasi elemennya (filter/paginasi pakai
+// slice baru). Resolve memakai txDay hari transaksi pemanggil (RENDAH #9).
+func giziFollowupComputedAll(ctx context.Context, c *gin.Context, q *sqlcgen.Queries, loc *time.Location, txDay time.Time, merchantID pgtype.UUID) ([]giziFollowupComputed, error) {
+	rows, err := q.ListGiziFollowupRows(ctx, sqlcgen.ListGiziFollowupRowsParams{})
+	if err != nil {
+		return nil, err
+	}
+	fp := giziFollowupFingerprint(rows)
+	now := time.Now()
+	giziFollowupCacheMu.Lock()
+	if e, ok := giziFollowupCacheData[merchantID]; ok && e.fingerprint == fp && now.Sub(e.at) < giziFollowupCacheTTL {
+		out := e.computed
+		for i, id := range giziFollowupCacheOrder {
+			if id == merchantID {
+				giziFollowupCacheOrder = append(giziFollowupCacheOrder[:i], giziFollowupCacheOrder[i+1:]...)
+				break
+			}
+		}
+		giziFollowupCacheOrder = append(giziFollowupCacheOrder, merchantID)
+		giziFollowupCacheMu.Unlock()
+		return out, nil
+	}
+	giziFollowupCacheMu.Unlock()
+	computed := make([]giziFollowupComputed, 0, len(rows))
+	for _, r := range rows {
+		item, err := giziResolveFollowupRow(ctx, c, q, loc, txDay, r)
+		if err != nil {
+			return nil, err
+		}
+		computed = append(computed, item)
+	}
+	giziFollowupCacheMu.Lock()
+	giziFollowupCacheData[merchantID] = &giziFollowupCacheEntry{fingerprint: fp, computed: computed, at: now}
+	for i, id := range giziFollowupCacheOrder {
+		if id == merchantID {
+			giziFollowupCacheOrder = append(giziFollowupCacheOrder[:i], giziFollowupCacheOrder[i+1:]...)
+			break
+		}
+	}
+	giziFollowupCacheOrder = append(giziFollowupCacheOrder, merchantID)
+	for len(giziFollowupCacheOrder) > giziFollowupCacheMax {
+		evict := giziFollowupCacheOrder[0]
+		giziFollowupCacheOrder = giziFollowupCacheOrder[1:]
+		delete(giziFollowupCacheData, evict)
+	}
+	giziFollowupCacheMu.Unlock()
+	return computed, nil
+}
+
 // ListGiziNutritionFollowupHandler godoc
 // @Summary Worklist follow-up gizi lintas admission (G1, spec §6.2)
 // @Tags clinical
@@ -384,25 +488,33 @@ func ListGiziNutritionFollowupHandler(c *gin.Context) {
 		return
 	}
 	limit, offset := paginationParamsDefault(c, 20)
-	rows, err := q.ListGiziFollowupRows(ctx, sqlcgen.ListGiziFollowupRowsParams{
-		Column1: personID, Column2: c.Query("q"), Column3: c.Query("profile"),
-	})
+	// Resolve penuh via cache per merchant (kontrak revisi Task 2): SATU
+	// sumber worklist + summary; filter person_id/q/profile lama-SQL kini
+	// dievaluasi di Go atas array ter-cache (hasil identik).
+	computed, err := giziFollowupComputedAll(ctx, c, q, loc, txDay, merchantID)
 	if err != nil {
 		respondInternalError(c, err)
 		return
 	}
-	computed := make([]giziFollowupComputed, 0, len(rows))
-	for _, r := range rows {
-		item, err := giziResolveFollowupRow(ctx, c, q, loc, txDay, r)
-		if err != nil {
-			respondInternalError(c, err)
-			return
-		}
-		computed = append(computed, item)
-	}
-	// Filter level risiko + keterlambatan (terkomputasi, bukan kolom SQL).
-	filtered := computed[:0]
+	// Filter SQL-lama (person_id/q/profile) + terkomputasi (late/risk).
+	// Slice BARU — computed dibagikan antar request, jangan mutasi.
+	qf := strings.ToLower(c.Query("q"))
+	pf := c.Query("profile")
+	filtered := make([]giziFollowupComputed, 0, len(computed))
 	for _, it := range computed {
+		if personID.Valid && it.item["person_id"] != personID.String() {
+			continue
+		}
+		if qf != "" {
+			name, _ := it.item["person_name"].(string)
+			rm, _ := it.item["rm"].(string)
+			if !strings.Contains(strings.ToLower(name), qf) && !strings.Contains(strings.ToLower(rm), qf) {
+				continue
+			}
+		}
+		if pf != "" && it.item["profile"] != pf {
+			continue
+		}
 		status, _ := it.item["status"].(string)
 		switch c.Query("late") {
 		case "terlambat":
@@ -476,24 +588,20 @@ func GetGiziNutritionFollowupSummaryHandler(c *gin.Context) {
 		respondInternalError(c, err)
 		return
 	}
-	rows, err := q.ListGiziFollowupRows(ctx, sqlcgen.ListGiziFollowupRowsParams{})
+	// Resolve penuh via cache per merchant — SATU sumber dengan worklist.
+	computed, err := giziFollowupComputedAll(ctx, c, q, loc, txDay, merchantID)
 	if err != nil {
 		respondInternalError(c, err)
 		return
 	}
 	late14 := 0
-	for _, r := range rows {
-		item, err := giziResolveFollowupRow(ctx, c, q, loc, txDay, r)
-		if err != nil {
-			respondInternalError(c, err)
-			return
-		}
-		if item.hari != nil && *item.hari >= 14 {
+	for _, it := range computed {
+		if it.hari != nil && *it.hari >= 14 {
 			late14++
 		}
 	}
 	c.JSON(http.StatusOK, gin.H{"data": gin.H{
-		"total": len(rows), "late_14plus": late14,
+		"total": len(computed), "late_14plus": late14,
 	}, "meta": gin.H{}})
 }
 
