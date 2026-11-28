@@ -48,6 +48,17 @@ func TestGiziRiskRules(t *testing.T) {
 		risk, _ := resp["risk"].(map[string]any)
 		return risk
 	}
+	// epRowVersion membaca row_version AKTUAL episode dari respons GET —
+	// create 2-write (link via trg_touch_row) menaikkan di atas 1, jadi
+	// PATCH optimistic-lock tidak boleh hard-code 1.
+	epRowVersion := func(t *testing.T, admissionID string) float64 {
+		t.Helper()
+		rec, resp := cfDo(t, router, http.MethodGet, "/api/v1/clinical/nutrition-episode?admission_id="+admissionID, token, companyID, merchantID, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("get episode = %d: %s", rec.Code, rec.Body.String())
+		}
+		return resp["episode"].(map[string]any)["row_version"].(float64)
+	}
 	hasTrigger := func(t *testing.T, risk map[string]any, code string) bool {
 		t.Helper()
 		for _, raw := range risk["triggers"].([]any) {
@@ -198,7 +209,7 @@ func TestGiziRiskRules(t *testing.T) {
 			t.Fatalf("(h) awal = %v, want rendah tanpa override", risk)
 		}
 		rec, _ := cfDo(t, router, http.MethodPatch, "/api/v1/clinical/nutrition-episode/"+episodeID, token, companyID, merchantID, map[string]any{
-			"row_version": 1, "risk_override": "tinggi",
+			"row_version": epRowVersion(t, admissionID), "risk_override": "tinggi",
 		})
 		if rec.Code != http.StatusOK {
 			t.Fatalf("patch override = %d: %s", rec.Code, rec.Body.String())
@@ -234,7 +245,7 @@ func TestGiziRiskRules(t *testing.T) {
 		}
 		// Episode sama, profil balita → trigger aktif.
 		rec, _ := cfDo(t, router, http.MethodPatch, "/api/v1/clinical/nutrition-episode/"+episodeID, token, companyID, merchantID, map[string]any{
-			"row_version": 1, "profile": "balita",
+			"row_version": epRowVersion(t, admissionID), "profile": "balita",
 		})
 		if rec.Code != http.StatusOK {
 			t.Fatalf("patch profil = %d: %s", rec.Code, rec.Body.String())

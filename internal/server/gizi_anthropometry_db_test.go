@@ -455,9 +455,13 @@ func TestGiziAnthropometrySnapshot(t *testing.T) {
 		if rec.Code != http.StatusCreated {
 			t.Fatalf("POST episode anak = %d: %s", rec.Code, rec.Body.String())
 		}
-		epID := resp["data"].(map[string]any)["id"].(string)
+		data := resp["data"].(map[string]any)
+		epID := data["id"].(string)
+		// row_version AKTUAL dari respons create (link siklus via trg_touch_row
+		// menaikkan di atas 1 — jangan hard-code).
+		rv := data["row_version"].(float64)
 		rec, resp = cfDo(t, router, http.MethodPatch, "/api/v1/clinical/nutrition-episode/"+epID, token, envCompany, envMerchant, map[string]any{
-			"row_version": 1, "profile": "dewasa",
+			"row_version": rv, "profile": "dewasa",
 		})
 		if rec.Code != http.StatusOK || resp["data"].(map[string]any)["profile"] != "dewasa" {
 			t.Fatalf("PATCH anak→dewasa = %d: %s", rec.Code, rec.Body.String())
