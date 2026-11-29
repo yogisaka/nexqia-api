@@ -234,3 +234,89 @@ func TestFoodItemsForbiddenTanpaIzin(t *testing.T) {
 		t.Fatalf("detail no-perm = %d, want 403", rec.Code)
 	}
 }
+
+// TestFoodPriceUpsertRoundtrip — PUT AR001 (konflik dengan baris seed 18500/
+// 1000) harus update: harga baru 12000/500 → price_per_100g = 12000/500×100
+// = 2400; PUT AR002 (belum ada baris) insert: 50000/1000 → 5000. Nilai DB
+// dicek langsung dari pool.
+func TestFoodPriceUpsertRoundtrip(t *testing.T) {
+	ctx := context.Background()
+	pool := newTestPostgresPool(t, ctx)
+	router := newTestRouter(t, ctx, pool)
+	companyID, merchantID, token := seedFoodCatalogFixture(t, ctx, pool, router, "price")
+
+	rec, resp := cfDo(t, router, http.MethodPut, "/api/v1/clinical/food-items/AR001/price", token, companyID, merchantID,
+		map[string]any{"price": 12000.00, "gram_per_unit": 500.00})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("update price = %d: %s", rec.Code, rec.Body.String())
+	}
+	if resp["price"].(float64) != 12000 || resp["gram_per_unit"].(float64) != 500 || resp["price_per_100g"].(float64) != 2400 {
+		t.Fatalf("update resp = %v, want 2400 per 100g", resp)
+	}
+	var price, gram string
+	if err := pool.QueryRow(ctx, `SELECT price::text, gram_per_unit::text FROM clinical.merchant_food_price
+		WHERE merchant_id = $1 AND food_item_id = 'a1000000-0000-0000-0000-000000000001'`,
+		merchantID).Scan(&price, &gram); err != nil {
+		t.Fatalf("read updated row: %v", err)
+	}
+	if price != "12000.00" || gram != "500.00" {
+		t.Fatalf("row = %s/%s, want 12000.00/500.00", price, gram)
+	}
+
+	// Insert baru (AR002 belum punya baris harga).
+	rec, resp = cfDo(t, router, http.MethodPut, "/api/v1/clinical/food-items/AR002/price", token, companyID, merchantID,
+		map[string]any{"price": 50000.00, "gram_per_unit": 1000.00})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("insert price = %d: %s", rec.Code, rec.Body.String())
+	}
+	if resp["price_per_100g"].(float64) != 5000 {
+		t.Fatalf("insert resp = %v, want 5000 per 100g", resp)
+	}
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM clinical.merchant_food_price
+		WHERE merchant_id = $1 AND food_item_id = 'a1000000-0000-0000-0000-000000000002'`,
+		merchantID).Scan(&price); err != nil {
+		t.Fatalf("count AR002: %v", err)
+	}
+	if price != "1" {
+		t.Fatalf("AR002 rows = %s, want 1", price)
+	}
+}
+
+// TestFoodPriceValidation400 — price/gram kosong atau nol → 400 flat dengan
+// pesan kontrak.
+func TestFoodPriceValidation400(t *testing.T) {
+	ctx := context.Background()
+	pool := newTestPostgresPool(t, ctx)
+	router := newTestRouter(t, ctx, pool)
+	companyID, merchantID, token := seedFoodCatalogFixture(t, ctx, pool, router, "val400")
+
+	cases := []map[string]any{
+		{},
+		{"price": 18500.00},
+		{"gram_per_unit": 1000.00},
+		{"price": 0, "gram_per_unit": 1000.00},
+		{"price": 18500.00, "gram_per_unit": 0},
+	}
+	for i, body := range cases {
+		rec, resp := cfDo(t, router, http.MethodPut, "/api/v1/clinical/food-items/AR001/price", token, companyID, merchantID, body)
+		if rec.Code != http.StatusBadRequest || resp["error"] != "Harga dan berat per satuan wajib lebih dari 0" {
+			t.Fatalf("case %d = %d %v, want 400 flat", i, rec.Code, resp)
+		}
+	}
+}
+
+// TestFoodPriceForbidden — user dengan master.food_catalog.view TAPI tanpa
+// master.food_price.manage → 403 (review focus #5).
+func TestFoodPriceForbidden(t *testing.T) {
+	ctx := context.Background()
+	pool := newTestPostgresPool(t, ctx)
+	router := newTestRouter(t, ctx, pool)
+	companyID, merchantID, _ := seedFoodCatalogFixture(t, ctx, pool, router, "priceforb")
+	viewOnly := cfSeedUserWithPerms(t, ctx, pool, router, companyID, merchantID, "gz.price.viewonly", "master.food_catalog.view")
+
+	rec, _ := cfDo(t, router, http.MethodPut, "/api/v1/clinical/food-items/AR001/price", viewOnly, companyID, merchantID,
+		map[string]any{"price": 18500.00, "gram_per_unit": 1000.00})
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("price view-only = %d, want 403", rec.Code)
+	}
+}

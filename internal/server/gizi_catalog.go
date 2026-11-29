@@ -23,6 +23,7 @@ import (
 func RegisterGiziCatalogRoutes(rg *gin.RouterGroup) {
 	rg.GET("/clinical/food-items", AccessLog("food_catalog", "list", ""), ListFoodItemsHandler)
 	rg.GET("/clinical/food-items/:code", AccessLog("food_catalog", "view", "code"), GetFoodItemHandler)
+	rg.PUT("/clinical/food-items/:code/price", AccessLog("food_catalog", "manage", "code"), PutFoodItemPriceHandler)
 }
 
 // numericFloatAny renders an optional numeric as a JSON number (nil when
@@ -209,4 +210,74 @@ func GetFoodItemHandler(c *gin.Context) {
 		"price":          price,
 	}
 	c.JSON(http.StatusOK, gin.H{"data": data})
+}
+
+// PermMasterFoodPriceManage — migration 000112 (gizi G2 Task 3; grant role
+// Owner). Tulis harga pangan per tenant.
+const PermMasterFoodPriceManage = "master.food_price.manage"
+
+// numeric2 builds an exact numeric with 2 fraction digits from a float
+// (price numeric(12,2), gram_per_unit numeric(8,2)).
+func numeric2(f float64) pgtype.Numeric {
+	return pgtype.Numeric{Int: big.NewInt(int64(math.Round(f * 100))), Exp: -2, Valid: true}
+}
+
+// PutFoodItemPriceHandler godoc
+// @Summary Upsert merchant food price (per tenant)
+// @Tags clinical
+// @Produce json
+// @Security BearerAuth
+// @Param X-Merchant-ID header string true "Active merchant UUID"
+// @Param code path string true "Food item code"
+// @Param body body object true "{\"price\":18500.00,\"gram_per_unit\":1000.00}"
+// @Success 200 {object} apiResponse
+// @Failure 400 {object} apiErrorResponse
+// @Failure 404 {object} apiErrorResponse
+// @Router /clinical/food-items/{code}/price [put]
+func PutFoodItemPriceHandler(c *gin.Context) {
+	merchantID, ok := requireMerchantHeader(c)
+	if !ok {
+		return
+	}
+	if !RequirePermissionForMerchant(c, PermMasterFoodPriceManage, merchantID) {
+		return
+	}
+	var req struct {
+		Price       *float64 `json:"price"`
+		GramPerUnit *float64 `json:"gram_per_unit"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil || req.Price == nil || req.GramPerUnit == nil ||
+		*req.Price <= 0 || *req.GramPerUnit <= 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Harga dan berat per satuan wajib lebih dari 0"})
+		return
+	}
+	q := sqlcgen.New(TxFromContext(c))
+	item, err := q.GetFoodItemByCode(c.Request.Context(), c.Param("code"))
+	if errors.Is(err, pgx.ErrNoRows) {
+		c.JSON(http.StatusNotFound, gin.H{"error": "Item katalog tidak ditemukan"})
+		return
+	}
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	if err := q.UpsertMerchantFoodPrice(c.Request.Context(), sqlcgen.UpsertMerchantFoodPriceParams{
+		CompanyId:   AuthCompanyID(c),
+		MerchantId:  merchantID,
+		FoodItemId:  item.ID,
+		Price:       numeric2(*req.Price),
+		GramPerUnit: numeric2(*req.GramPerUnit),
+		UpdatedBy:   AuthUserID(c),
+	}); err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	// Konversi server: harga_per_100g = price/gram_per_unit×100 (spec §5.10),
+	// dibulatkan ke 2 desimal (pola detail handler).
+	per100 := math.Round(*req.Price / *req.GramPerUnit * 100 * 100) / 100
+	c.JSON(http.StatusOK, gin.H{
+		"price":          *req.Price,
+		"gram_per_unit":  *req.GramPerUnit,
+		"price_per_100g": per100,
+	})
 }

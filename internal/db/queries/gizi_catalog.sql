@@ -42,3 +42,12 @@ ORDER BY (SELECT sort_order FROM ref.nutrient n WHERE n.code = v.nutrient_code);
 -- name: GetMerchantFoodPrice :one
 SELECT price, gram_per_unit FROM clinical.merchant_food_price
 WHERE merchant_id = sqlc.arg('merchantId') AND food_item_id = sqlc.arg('foodItemId');
+
+-- name: UpsertMerchantFoodPrice :exec
+INSERT INTO clinical.merchant_food_price
+    (company_id, merchant_id, food_item_id, price, gram_per_unit, updated_by)
+VALUES (sqlc.arg('companyId'), sqlc.arg('merchantId'), sqlc.arg('foodItemId'),
+        sqlc.arg('price'), sqlc.arg('gramPerUnit'), sqlc.arg('updatedBy'))
+ON CONFLICT (merchant_id, food_item_id) DO UPDATE
+SET price = EXCLUDED.price, gram_per_unit = EXCLUDED.gram_per_unit,
+    updated_by = EXCLUDED.updated_by;
