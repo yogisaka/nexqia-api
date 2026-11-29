@@ -1,0 +1,6 @@
+code,nama,kelompok,kind,bdd,source_ref,name_latin,name_en,glossary,mpasi_group
+AR001,Beras giling mentah,serealia,R,100.0,KZGMI-2001,,,,pokok
+AR002,Beras merah,serealia,R,100.0,KZGMI-2002,Oryza sativa,red rice,,pokok
+B1011,Kangkung,sayuran,P,77.0,KZSAY-0110,Ipomoea reptans,water spinach,,
+F1012,Pisang ambon,buah,P,57.0,KZBUA-0112,Musa paradisiaca,banana,,
+D1001,Telur ayam,telur,P,0.0,KZTLR-0001,,,,
