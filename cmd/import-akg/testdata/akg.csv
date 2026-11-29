@@ -1,0 +1,7 @@
+group_key,nutrient_code,value,condition_key
+p_19_29,energi,2250,
+p_19_29,protein,55,
+l_19_29,energi,2650,
+p_19_29,energi,300,hamil_t2
+p_19_29,energi,330,hamil_t3
+p_19_29,energi,340,menyusui_0_6
