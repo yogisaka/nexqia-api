@@ -4,6 +4,7 @@ package server_test
 
 import (
 	"context"
+	"math"
 	"net/http"
 	"testing"
 
@@ -318,5 +319,255 @@ func TestFoodPriceForbidden(t *testing.T) {
 		map[string]any{"price": 18500.00, "gram_per_unit": 1000.00})
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("price view-only = %d, want 403", rec.Code)
+	}
+}
+
+// --- Preskripsi multi-paket + override G2 Task 6 (spec §5.2 #11-13) ---
+
+// gzWant membandingkan angka JSON (gzNum) dengan ekspektasi kontrak
+// (toleransi 1e-6; nilai numeric(10,3) dirender float).
+func gzWant(t *testing.T, v any, want float64, label string) {
+	t.Helper()
+	if f := gzNum(t, v); math.Abs(f-want) > 1e-6 {
+		t.Fatalf("%s = %v, want %v", label, f, want)
+	}
+}
+
+// gzSeedOrder menyiapkan tenant + admission + order aktif (fixture bersama
+// Task 6). Returns order id.
+func gzSeedOrder(t *testing.T, ctx context.Context, pool *pgxpool.Pool, router *gin.Engine, token, companyID, merchantID, label string) string {
+	t.Helper()
+	_, admissionID := cfSeedAdmission(t, ctx, pool, router, token, companyID, merchantID, label)
+	dietID := noSeedDiet(t, ctx, pool, companyID, merchantID, "GZ-"+label+"-DIET", true)
+	rec, resp := cfDo(t, router, http.MethodPost, "/api/v1/clinical/nutrition-orders", token, companyID, merchantID, map[string]any{
+		"admission_id": admissionID, "diet_type_id": dietID, "route": "oral",
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("seed order = %d: %s", rec.Code, rec.Body.String())
+	}
+	return resp["data"].(map[string]any)["id"].(string)
+}
+
+// gzSeedPackage membuat paket via API (Task 5 endpoint) dan mengembalikan id.
+func gzSeedPackage(t *testing.T, router *gin.Engine, token, companyID, merchantID, name, kind string, items any) string {
+	t.Helper()
+	rec, resp := cfDo(t, router, http.MethodPost, "/api/v1/clinical/nutrition-packages", token, companyID, merchantID,
+		map[string]any{"name": name, "kind": kind, "items": items})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("seed package %s = %d: %s", name, rec.Code, rec.Body.String())
+	}
+	return resp["data"].(map[string]any)["id"].(string)
+}
+
+// TestNutritionOrderPackagesSnapshot — 2 paket → grand_totals = Σ snapshot;
+// snapshot beku (ubah katalog SETELAH insert tidak mengubah angka — review
+// focus #2); hapus baris → snapshot cascade + grand_totals turun.
+//
+// Hitungan dari fixture (per 100 g BDD): paket A = AR001 100 g + AR002 200 g
+// → energi/portion = 357×1 + 355×2 = 1067, protein = 8.4 + 7.5×2 = 23.4;
+// servings 2 → snapshot energi 2134.000, protein 46.800. Paket B = BU001
+// 100 g → energi 99, protein 1; servings 1. Grand = energi 2233, protein 47.8.
+func TestNutritionOrderPackagesSnapshot(t *testing.T) {
+	ctx := context.Background()
+	pool := newTestPostgresPool(t, ctx)
+	router := newTestRouter(t, ctx, pool)
+	companyID, merchantID, token := seedFoodCatalogFixture(t, ctx, pool, router, "snap")
+	orderID := gzSeedOrder(t, ctx, pool, router, token, companyID, merchantID, "snap")
+
+	pkgA := gzSeedPackage(t, router, token, companyID, merchantID, "PMT A", "pmt", []map[string]any{
+		{"code": "AR001", "grams": 100.0}, {"code": "AR002", "grams": 200.0},
+	})
+	pkgB := gzSeedPackage(t, router, token, companyID, merchantID, "BU Snack", "mpasi", []map[string]any{
+		{"code": "BU001", "grams": 100.0},
+	})
+
+	rec, resp := cfDo(t, router, http.MethodPost, "/api/v1/clinical/nutrition-orders/"+orderID+"/packages", token, companyID, merchantID,
+		map[string]any{"package_id": pkgA, "servings_per_day": 2.0})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("attach A = %d: %s", rec.Code, rec.Body.String())
+	}
+	added := resp["data"].(map[string]any)
+	rowA := added["id"].(string)
+	if added["package_name"] != "PMT A" || added["kind"] != "pmt" {
+		t.Fatalf("attach A echo = %v", added)
+	}
+	gzWant(t, added["servings_per_day"], 2, "servings_per_day")
+
+	if rec, _ = cfDo(t, router, http.MethodPost, "/api/v1/clinical/nutrition-orders/"+orderID+"/packages", token, companyID, merchantID,
+		map[string]any{"package_id": pkgB, "servings_per_day": 1.0}); rec.Code != http.StatusCreated {
+		t.Fatalf("attach B = %d: %s", rec.Code, rec.Body.String())
+	}
+
+	rec, resp = cfDo(t, router, http.MethodGet, "/api/v1/clinical/nutrition-orders/"+orderID, token, companyID, merchantID, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("get order = %d: %s", rec.Code, rec.Body.String())
+	}
+	data := resp["data"].(map[string]any)
+	packages := data["packages"].([]any)
+	if len(packages) != 2 {
+		t.Fatalf("packages = %d rows, want 2", len(packages))
+	}
+	pA := packages[0].(map[string]any)
+	if pA["package_id"] != pkgA || pA["package_name"] != "PMT A" {
+		t.Fatalf("package row A = %v", pA)
+	}
+	nutrients := pA["nutrients"].([]any)
+	if len(nutrients) != 2 {
+		t.Fatalf("A nutrients = %d, want 2 (energi+protein)", len(nutrients))
+	}
+	n0 := nutrients[0].(map[string]any) // energi sort pertama
+	if n0["nutrient_code"] != "energi" {
+		t.Fatalf("A nutrient[0] = %v", n0)
+	}
+	gzWant(t, n0["value_per_day"], 2134, "A energi_per_day")
+
+	grand := data["grand_totals"].([]any)
+	if len(grand) != 2 {
+		t.Fatalf("grand_totals = %d, want 2", len(grand))
+	}
+	g0 := grand[0].(map[string]any)
+	if g0["nutrient_code"] != "energi" {
+		t.Fatalf("grand[0] = %v", g0)
+	}
+	gzWant(t, g0["value_per_day"], 2233, "grand energi")
+
+	// Snapshot beku: naikkan nilai katalog AR001 energi 357 → 999 SETELAH
+	// insert; snapshot + grand_totals tidak boleh berubah (spec §5.2 #12).
+	if _, err := pool.Exec(ctx, `UPDATE ref.food_nutrient_value SET value = '999.0000'
+		WHERE food_item_id = 'a1000000-0000-0000-0000-000000000001' AND nutrient_code = 'energi'`); err != nil {
+		t.Fatalf("bump catalog: %v", err)
+	}
+	rec, resp = cfDo(t, router, http.MethodGet, "/api/v1/clinical/nutrition-orders/"+orderID, token, companyID, merchantID, nil)
+	g0 = resp["data"].(map[string]any)["grand_totals"].([]any)[0].(map[string]any)
+	gzWant(t, g0["value_per_day"], 2233, "grand energi after catalog bump")
+
+	// DELETE baris A → 204; snapshot cascade; grand_totals hanya paket B.
+	if rec, _ = cfDo(t, router, http.MethodDelete, "/api/v1/clinical/nutrition-orders/"+orderID+"/packages/"+rowA, token, companyID, merchantID, nil); rec.Code != http.StatusNoContent {
+		t.Fatalf("delete row A = %d: %s", rec.Code, rec.Body.String())
+	}
+	rec, resp = cfDo(t, router, http.MethodGet, "/api/v1/clinical/nutrition-orders/"+orderID, token, companyID, merchantID, nil)
+	data = resp["data"].(map[string]any)
+	if len(data["packages"].([]any)) != 1 {
+		t.Fatalf("packages after delete = %d, want 1", len(data["packages"].([]any)))
+	}
+	g0 = data["grand_totals"].([]any)[0].(map[string]any)
+	gzWant(t, g0["value_per_day"], 99, "grand energi after delete")
+}
+
+// TestNutritionOrderPackagesInactiveOrder400 — order completed → attach paket
+// 400 {"error":"Order tidak aktif"} (kontrak Task 6).
+func TestNutritionOrderPackagesInactiveOrder400(t *testing.T) {
+	ctx := context.Background()
+	pool := newTestPostgresPool(t, ctx)
+	router := newTestRouter(t, ctx, pool)
+	companyID, merchantID, token := seedFoodCatalogFixture(t, ctx, pool, router, "inact")
+	orderID := gzSeedOrder(t, ctx, pool, router, token, companyID, merchantID, "inact")
+	if rec, _ := cfDo(t, router, http.MethodPatch, "/api/v1/clinical/nutrition-orders/"+orderID, token, companyID, merchantID,
+		map[string]any{"status": "completed", "row_version": 1}); rec.Code != http.StatusOK {
+		t.Fatalf("complete = %d: %s", rec.Code, rec.Body.String())
+	}
+	pkgA := gzSeedPackage(t, router, token, companyID, merchantID, "PMT OFF", "pmt", []map[string]any{
+		{"code": "AR001", "grams": 100.0},
+	})
+	rec, resp := cfDo(t, router, http.MethodPost, "/api/v1/clinical/nutrition-orders/"+orderID+"/packages", token, companyID, merchantID,
+		map[string]any{"package_id": pkgA, "servings_per_day": 2.0})
+	if rec.Code != http.StatusBadRequest || resp["error"] != "Order tidak aktif" {
+		t.Fatalf("inactive order = %d %v, want 400 flat", rec.Code, resp)
+	}
+	// servings_per_day <= 0 → 400.
+	activeOrder := gzSeedOrder(t, ctx, pool, router, token, companyID, merchantID, "inact2")
+	rec, resp = cfDo(t, router, http.MethodPost, "/api/v1/clinical/nutrition-orders/"+activeOrder+"/packages", token, companyID, merchantID,
+		map[string]any{"package_id": pkgA, "servings_per_day": 0})
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("servings 0 = %d %v, want 400", rec.Code, resp)
+	}
+}
+
+// TestNutritionOrderTargetOverrideReasonRequired400 — reason kosong → 400
+// "Alasan wajib diisi" (D-G2-01/02).
+func TestNutritionOrderTargetOverrideReasonRequired400(t *testing.T) {
+	ctx := context.Background()
+	pool := newTestPostgresPool(t, ctx)
+	router := newTestRouter(t, ctx, pool)
+	companyID, merchantID, token := seedFoodCatalogFixture(t, ctx, pool, router, "ovr400")
+	orderID := gzSeedOrder(t, ctx, pool, router, token, companyID, merchantID, "ovr400")
+
+	for _, body := range []map[string]any{
+		{"nutrient_code": "energi", "value": 1485.000, "reason": "   ", "kind": "override"},
+		{"nutrient_code": "energi", "value": 1485.000, "kind": "override"},
+	} {
+		rec, resp := cfDo(t, router, http.MethodPost, "/api/v1/clinical/nutrition-orders/"+orderID+"/target-overrides", token, companyID, merchantID, body)
+		if rec.Code != http.StatusBadRequest || resp["error"] != "Alasan wajib diisi" {
+			t.Fatalf("reason blank = %d %v, want 400 flat", rec.Code, resp)
+		}
+	}
+}
+
+// TestNutritionOrderTargetOverrideListed — override valid → 201 + tampil di
+// GET order (target.overrides, audit created_by/created_at); duplikat
+// (order, nutrient, kind) → 409 (UNIQUE 000112 §11); DELETE → 204.
+func TestNutritionOrderTargetOverrideListed(t *testing.T) {
+	ctx := context.Background()
+	pool := newTestPostgresPool(t, ctx)
+	router := newTestRouter(t, ctx, pool)
+	companyID, merchantID, token := seedFoodCatalogFixture(t, ctx, pool, router, "ovr")
+	orderID := gzSeedOrder(t, ctx, pool, router, token, companyID, merchantID, "ovr")
+
+	body := map[string]any{
+		"nutrient_code": "energi", "value": 1485.000,
+		"reason": "BBTB kurang — target dinaikkan +10%", "kind": "override",
+	}
+	rec, resp := cfDo(t, router, http.MethodPost, "/api/v1/clinical/nutrition-orders/"+orderID+"/target-overrides", token, companyID, merchantID, body)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create override = %d: %s", rec.Code, rec.Body.String())
+	}
+	ovr := resp["data"].(map[string]any)
+	if ovr["nutrient_code"] != "energi" || ovr["kind"] != "override" || ovr["reason"] != body["reason"] {
+		t.Fatalf("override echo = %v", ovr)
+	}
+	overrideID := ovr["id"].(string)
+	if _, okBy := ovr["created_by"].(string); !okBy {
+		t.Fatalf("created_by = %v, want uuid string", ovr["created_by"])
+	}
+
+	// Duplikat (order, nutrient, kind) → 409 flat.
+	rec, resp = cfDo(t, router, http.MethodPost, "/api/v1/clinical/nutrition-orders/"+orderID+"/target-overrides", token, companyID, merchantID, body)
+	if rec.Code != http.StatusConflict || resp["error"] != "Override untuk zat gizi itu sudah ada" {
+		t.Fatalf("duplicate override = %d %v", rec.Code, resp)
+	}
+
+	// Exception berbeda kind → boleh (UNIQUE menyertakan kind).
+	exc := map[string]any{"nutrient_code": "energi", "value": 2000.000, "reason": "kondisi khusus", "kind": "exception"}
+	if rec, _ = cfDo(t, router, http.MethodPost, "/api/v1/clinical/nutrition-orders/"+orderID+"/target-overrides", token, companyID, merchantID, exc); rec.Code != http.StatusCreated {
+		t.Fatalf("exception create = %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// GET order: grand_totals ada + overrides/exceptions terpisah sesuai kind.
+	rec, resp = cfDo(t, router, http.MethodGet, "/api/v1/clinical/nutrition-orders/"+orderID, token, companyID, merchantID, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("get order = %d: %s", rec.Code, rec.Body.String())
+	}
+	target := resp["data"].(map[string]any)["target"].(map[string]any)
+	overrides := target["overrides"].([]any)
+	exceptions := target["exceptions"].([]any)
+	if len(overrides) != 1 || len(exceptions) != 1 {
+		t.Fatalf("overrides = %d, exceptions = %d, want 1/1", len(overrides), len(exceptions))
+	}
+	got := overrides[0].(map[string]any)
+	if got["value"].(float64) != 1485 || got["kind"] != "override" {
+		t.Fatalf("listed override = %v", got)
+	}
+	if _, okTS := got["created_at"].(string); !okTS {
+		t.Fatalf("created_at = %v, want RFC3339 string", got["created_at"])
+	}
+
+	// DELETE override → 204, GET tidak menampilkannya lagi.
+	if rec, _ = cfDo(t, router, http.MethodDelete, "/api/v1/clinical/nutrition-orders/"+orderID+"/target-overrides/"+overrideID, token, companyID, merchantID, nil); rec.Code != http.StatusNoContent {
+		t.Fatalf("delete override = %d: %s", rec.Code, rec.Body.String())
+	}
+	rec, resp = cfDo(t, router, http.MethodGet, "/api/v1/clinical/nutrition-orders/"+orderID, token, companyID, merchantID, nil)
+	target = resp["data"].(map[string]any)["target"].(map[string]any)
+	if len(target["overrides"].([]any)) != 0 {
+		t.Fatalf("overrides after delete = %v", target["overrides"])
 	}
 }

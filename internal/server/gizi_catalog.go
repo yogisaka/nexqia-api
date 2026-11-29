@@ -14,9 +14,11 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/yogisaka/nexqia-api/internal/db/sqlcgen"
@@ -39,6 +41,14 @@ func RegisterGiziCatalogRoutes(rg *gin.RouterGroup) {
 	rg.PATCH("/clinical/nutrition-packages/:id", AccessLog("nutrition_package", "manage", "id"), PatchNutritionPackageHandler)
 	rg.DELETE("/clinical/nutrition-packages/:id", AccessLog("nutrition_package", "manage", "id"), DeleteNutritionPackageHandler)
 	rg.POST("/clinical/nutrition-packages/:id/compute", AccessLog("nutrition_package", "compute", "id"), ComputeNutritionPackageHandler)
+	// Preskripsi multi-paket + override G2 Task 6 (izin clinical.nutrition.write
+	// — kontrak). GET /clinical/nutrition-orders/:id didelegasikan ke handler
+	// di clinical_nutrition.go (file GET order).
+	rg.GET("/clinical/nutrition-orders/:id", AccessLog("nutrition_order", "view", "id"), GetNutritionOrderHandler)
+	rg.POST("/clinical/nutrition-orders/:id/packages", AccessLog("nutrition_order", "manage", "id"), AddNutritionOrderPackageHandler)
+	rg.DELETE("/clinical/nutrition-orders/:id/packages/:rowId", AccessLog("nutrition_order", "manage", "id"), DeleteNutritionOrderPackageHandler)
+	rg.POST("/clinical/nutrition-orders/:id/target-overrides", AccessLog("nutrition_order", "manage", "id"), CreateNutritionOrderTargetOverrideHandler)
+	rg.DELETE("/clinical/nutrition-orders/:id/target-overrides/:overrideId", AccessLog("nutrition_order", "manage", "id"), DeleteNutritionOrderTargetOverrideHandler)
 }
 
 // numericFloatAny renders an optional numeric as a JSON number (nil when
@@ -906,7 +916,7 @@ func PatchNutritionPackageHandler(c *gin.Context) {
 // @Security BearerAuth
 // @Param X-Merchant-ID header string true "Active merchant UUID"
 // @Param id path string true "Package UUID"
-// @Success 204 string "No Content"
+// @Success 204 "No Content"
 // @Router /clinical/nutrition-packages/{id} [delete]
 func DeleteNutritionPackageHandler(c *gin.Context) {
 	merchantID, ok := requireMerchantHeader(c)
@@ -1086,4 +1096,418 @@ func ComputeNutritionPackageHandler(c *gin.Context) {
 		"mpasi":        mpasiOut,
 		"cost":         costOut,
 	})
+}
+
+// --- Preskripsi multi-paket + override G2 Task 6 (spec §5.2 #11-13, §6;
+// plan 2026-11-28-gizi-stunting-g2-api Task 6) ---
+
+// getOrderOr404 fetches a nutrition order (with diet join) and enforces
+// tenant isolation — 404 flat untuk order milik merchant lain.
+func getOrderOr404(c *gin.Context, q *sqlcgen.Queries, merchantID pgtype.UUID, id pgtype.UUID) (sqlcgen.GetNutritionOrderWithDietRow, bool) {
+	o, err := q.GetNutritionOrderWithDiet(c.Request.Context(), id)
+	if errors.Is(err, pgx.ErrNoRows) || (err == nil && o.MerchantID != merchantID) {
+		c.JSON(http.StatusNotFound, gin.H{"error": "order diet tidak ditemukan"})
+		return sqlcgen.GetNutritionOrderWithDietRow{}, false
+	}
+	if err != nil {
+		respondInternalError(c, err)
+		return sqlcgen.GetNutritionOrderWithDietRow{}, false
+	}
+	return o, true
+}
+
+// addOrderPackageRequest — POST .../packages body.
+type addOrderPackageRequest struct {
+	PackageID      string   `json:"package_id"`
+	ServingsPerDay *float64 `json:"servings_per_day"`
+}
+
+// AddNutritionOrderPackageHandler godoc
+// @Summary Attach a nutrition package to an order (snapshot name/kind/nutrients)
+// @Tags clinical
+// @Accept json
+// @Produce json
+// @Security BearerAuth
+// @Param X-Merchant-ID header string true "Active merchant UUID"
+// @Param id path string true "Nutrition order UUID"
+// @Param request body addOrderPackageRequest true "Package + servings per day"
+// @Success 201 {object} apiResponse
+// @Failure 400 {object} apiErrorResponse
+// @Failure 404 {object} apiErrorResponse
+// @Router /clinical/nutrition-orders/{id}/packages [post]
+func AddNutritionOrderPackageHandler(c *gin.Context) {
+	merchantID, ok := requireMerchantHeader(c)
+	if !ok {
+		return
+	}
+	if !RequirePermissionForMerchant(c, PermClinicalNutritionWrite, merchantID) {
+		return
+	}
+	id, okID := parseUUID(c.Param("id"))
+	if !okID {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid id"})
+		return
+	}
+	var req addOrderPackageRequest
+	if !bindJSONOrFields(c, &req) {
+		return
+	}
+	if req.ServingsPerDay == nil || *req.ServingsPerDay <= 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "servings_per_day wajib lebih dari 0"})
+		return
+	}
+	packageID, okPkg := parseUUID(req.PackageID)
+	if !okPkg {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid package_id"})
+		return
+	}
+	q := sqlcgen.New(TxFromContext(c))
+	ctx := c.Request.Context()
+	o, okO := getOrderOr404(c, q, merchantID, id)
+	if !okO {
+		return
+	}
+	if o.Status != "active" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Order tidak aktif"})
+		return
+	}
+	pkg, err := q.GetNutritionPackage(ctx, packageID)
+	if errors.Is(err, pgx.ErrNoRows) || (err == nil && pkg.MerchantID != merchantID) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Paket bukan milik tenant ini"})
+		return
+	}
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	if err := q.AddPackageToNutritionOrder(ctx, sqlcgen.AddPackageToNutritionOrderParams{
+		CompanyId: AuthCompanyID(c), MerchantId: merchantID, OrderId: id,
+		PackageId: pkg.ID, PackageName: pkg.Name, Kind: pkg.Kind,
+		ServingsPerDay: numeric2(*req.ServingsPerDay),
+	}); err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	// :exec tanpa RETURNING — ambil ulang baris terakhir order dalam tx yang sama.
+	row, err := q.GetLatestOrderPackageForOrder(ctx, id)
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	// Snapshot nutrient (spec §5.2 #12): value_per_day = total_per_portion ×
+	// servings_per_day per nutrient — compute Task 5 dipakai ulang dalam tx
+	// yang sama; angka beku (katalog boleh berubah setelahnya).
+	rows, err := q.ComputePackageItems(ctx, pkg.ID)
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	nutrients := make([]sqlcgen.InsertOrderPackageNutrientParams, 0, len(rows))
+	for _, r := range rows {
+		if !r.NutrientCode.Valid || !r.TotalPerPortion.Valid {
+			continue
+		}
+		v := math.Round(targetNumericFloat(r.TotalPerPortion)**req.ServingsPerDay*1000) / 1000
+		nutrients = append(nutrients, sqlcgen.InsertOrderPackageNutrientParams{
+			OrderPackageId: row.ID, NutrientCode: r.NutrientCode.String,
+			ValuePerDay: numericFromFloat(&v),
+		})
+	}
+	if len(nutrients) > 0 {
+		if _, err := q.InsertOrderPackageNutrient(ctx, nutrients); err != nil {
+			respondInternalError(c, err)
+			return
+		}
+	}
+	c.JSON(http.StatusCreated, gin.H{"data": gin.H{
+		"id":               uuidJSON(row.ID),
+		"package_id":       uuidJSON(row.PackageID),
+		"package_name":     row.PackageName,
+		"kind":             row.Kind,
+		"servings_per_day": targetNumericFloat(row.ServingsPerDay),
+	}, "meta": gin.H{}})
+}
+
+// DeleteNutritionOrderPackageHandler godoc
+// @Summary Remove a package row from an order (snapshot cascade-deleted)
+// @Tags clinical
+// @Security BearerAuth
+// @Param X-Merchant-ID header string true "Active merchant UUID"
+// @Param id path string true "Nutrition order UUID"
+// @Param rowId path string true "Order package row UUID"
+// @Success 204 "No Content"
+// @Router /clinical/nutrition-orders/{id}/packages/{rowId} [delete]
+func DeleteNutritionOrderPackageHandler(c *gin.Context) {
+	merchantID, ok := requireMerchantHeader(c)
+	if !ok {
+		return
+	}
+	if !RequirePermissionForMerchant(c, PermClinicalNutritionWrite, merchantID) {
+		return
+	}
+	rowID, okID := parseUUID(c.Param("rowId"))
+	if !okID {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid rowId"})
+		return
+	}
+	// 204 SELALU (pola DeleteNutritionPackageHandler): FK nutrient CASCADE
+	// menghapus snapshot bersama barisnya (DDL 000112 §10).
+	if err := sqlcgen.New(TxFromContext(c)).DeleteOrderPackage(c.Request.Context(), rowID); err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	c.Status(http.StatusNoContent)
+}
+
+// createOrderTargetOverrideRequest — POST .../target-overrides body.
+type createOrderTargetOverrideRequest struct {
+	NutrientCode string   `json:"nutrient_code"`
+	Value        *float64 `json:"value"`
+	Reason       *string  `json:"reason"`
+	Kind         string   `json:"kind"`
+}
+
+var validOrderTargetOverrideKinds = map[string]bool{"override": true, "exception": true}
+
+// CreateNutritionOrderTargetOverrideHandler godoc
+// @Summary Create a target override/exception for an order (reason mandatory)
+// @Tags clinical
+// @Accept json
+// @Produce json
+// @Security BearerAuth
+// @Param X-Merchant-ID header string true "Active merchant UUID"
+// @Param id path string true "Nutrition order UUID"
+// @Param request body createOrderTargetOverrideRequest true "Override data"
+// @Success 201 {object} apiResponse
+// @Failure 400 {object} apiErrorResponse
+// @Failure 404 {object} apiErrorResponse
+// @Failure 409 {object} apiErrorResponse
+// @Router /clinical/nutrition-orders/{id}/target-overrides [post]
+func CreateNutritionOrderTargetOverrideHandler(c *gin.Context) {
+	merchantID, ok := requireMerchantHeader(c)
+	if !ok {
+		return
+	}
+	if !RequirePermissionForMerchant(c, PermClinicalNutritionWrite, merchantID) {
+		return
+	}
+	id, okID := parseUUID(c.Param("id"))
+	if !okID {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid id"})
+		return
+	}
+	var req createOrderTargetOverrideRequest
+	if !bindJSONOrFields(c, &req) {
+		return
+	}
+	if req.Reason == nil || strings.TrimSpace(*req.Reason) == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Alasan wajib diisi"})
+		return
+	}
+	if !validOrderTargetOverrideKinds[req.Kind] {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Jenis override tidak valid"})
+		return
+	}
+	if req.Value == nil || *req.Value <= 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Nilai target wajib lebih dari 0"})
+		return
+	}
+	q := sqlcgen.New(TxFromContext(c))
+	row, err := q.CreateOrderTargetOverride(c.Request.Context(), sqlcgen.CreateOrderTargetOverrideParams{
+		CompanyId: AuthCompanyID(c), MerchantId: merchantID, OrderId: id,
+		NutrientCode: req.NutrientCode, Value: numericFromFloat(req.Value),
+		Reason: strings.TrimSpace(*req.Reason), Kind: req.Kind, CreatedBy: AuthUserID(c),
+	})
+	if isUniqueViolation(err) {
+		c.JSON(http.StatusConflict, gin.H{"error": "Override untuk zat gizi itu sudah ada"})
+		return
+	}
+	// nutrient_code FK (ref.nutrient) → kode tidak dikenal 400 flat, bukan 500.
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == "23503" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Zat gizi tidak dikenal"})
+		return
+	}
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	c.JSON(http.StatusCreated, gin.H{"data": gin.H{
+		"id":            uuidJSON(row.ID),
+		"nutrient_code": row.NutrientCode,
+		"value":         targetNumericFloat(row.Value),
+		"reason":        row.Reason,
+		"kind":          row.Kind,
+		"created_by":    uuidJSON(row.CreatedBy),
+		"created_at":    tsJSON(row.CreatedAt),
+	}, "meta": gin.H{}})
+}
+
+// DeleteNutritionOrderTargetOverrideHandler godoc
+// @Summary Remove a target override/exception from an order
+// @Tags clinical
+// @Security BearerAuth
+// @Param X-Merchant-ID header string true "Active merchant UUID"
+// @Param id path string true "Nutrition order UUID"
+// @Param overrideId path string true "Override UUID"
+// @Success 204 "No Content"
+// @Router /clinical/nutrition-orders/{id}/target-overrides/{overrideId} [delete]
+func DeleteNutritionOrderTargetOverrideHandler(c *gin.Context) {
+	merchantID, ok := requireMerchantHeader(c)
+	if !ok {
+		return
+	}
+	if !RequirePermissionForMerchant(c, PermClinicalNutritionWrite, merchantID) {
+		return
+	}
+	overrideID, okID := parseUUID(c.Param("overrideId"))
+	if !okID {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid overrideId"})
+		return
+	}
+	// 204 SELALU (pola delete kontrak Task 6).
+	if err := sqlcgen.New(TxFromContext(c)).DeleteOrderTargetOverride(c.Request.Context(), overrideID); err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	c.Status(http.StatusNoContent)
+}
+
+// orderPackagesJSON lists snapshot package rows (+nutrient snapshot) of an
+// order and their Σ grand totals — package_name/kind dibaca dari KOLOM
+// SNAPSHOT (bukan JOIN paket; package_id NULL bila paket sudah dihapus).
+func orderPackagesJSON(c *gin.Context, q *sqlcgen.Queries, orderID pgtype.UUID) ([]gin.H, []gin.H, bool) {
+	ops, err := q.ListOrderPackages(c.Request.Context(), orderID)
+	if err != nil {
+		respondInternalError(c, err)
+		return nil, nil, false
+	}
+	opn, err := q.ListOrderPackageNutrients(c.Request.Context(), orderID)
+	if err != nil {
+		respondInternalError(c, err)
+		return nil, nil, false
+	}
+	byPkg := map[pgtype.UUID][]gin.H{}
+	grand := map[string]float64{}
+	for _, n := range opn {
+		v := targetNumericFloat(n.ValuePerDay)
+		grand[n.NutrientCode] += v
+		byPkg[n.OrderPackageID] = append(byPkg[n.OrderPackageID], gin.H{
+			"nutrient_code": n.NutrientCode,
+			"value_per_day": math.Round(v*1000) / 1000,
+		})
+	}
+	packages := make([]gin.H, 0, len(ops))
+	for _, p := range ops {
+		nutrients := byPkg[p.ID]
+		if nutrients == nil {
+			nutrients = []gin.H{}
+		}
+		packages = append(packages, gin.H{
+			"id":               uuidJSON(p.ID),
+			"package_id":       uuidJSON(p.PackageID),
+			"package_name":     p.PackageName,
+			"kind":             p.Kind,
+			"servings_per_day": targetNumericFloat(p.ServingsPerDay),
+			"nutrients":        nutrients,
+		})
+	}
+	codes := make([]string, 0, len(grand))
+	for code := range grand {
+		codes = append(codes, code)
+	}
+	sort.Strings(codes)
+	grandTotals := make([]gin.H, 0, len(codes))
+	for _, code := range codes {
+		grandTotals = append(grandTotals, gin.H{
+			"nutrient_code": code,
+			"value_per_day": math.Round(grand[code]*1000) / 1000,
+		})
+	}
+	return packages, grandTotals, true
+}
+
+// orderTargetJSON resolves the patient target from the order's active gizi
+// episode (profile via episode; usia via giziAgeDays pola gizi_care.go:925-940;
+// gender dari core.person) + overrides/exceptions ter-audit. Tanpa episode
+// aktif → group_key null dan resolved kosong (bukan error).
+func orderTargetJSON(c *gin.Context, q *sqlcgen.Queries, merchantID, admissionID, orderID pgtype.UUID) (gin.H, bool) {
+	// Overrides/exceptions ter-audit selalu ikut (terlepas dari ada/tidaknya
+	// episode aktif — override adalah data preskripsi, bukan target).
+	overrides, err := q.ListOrderTargetOverrides(c.Request.Context(), orderID)
+	if err != nil {
+		respondInternalError(c, err)
+		return nil, false
+	}
+	all := make([]gin.H, 0, len(overrides))
+	for _, r := range overrides {
+		all = append(all, gin.H{
+			"nutrient_code": r.NutrientCode,
+			"value":         targetNumericFloat(r.Value),
+			"reason":        r.Reason,
+			"kind":          r.Kind,
+			"created_by":    uuidJSON(r.CreatedBy),
+			"created_at":    tsJSON(r.CreatedAt),
+		})
+	}
+	out := gin.H{
+		"group_key":  nil,
+		"resolved":   []gin.H{},
+		"overrides":  filterOverrideKind(all, "override"),
+		"exceptions": filterOverrideKind(all, "exception"),
+	}
+	episode, err := q.GetActiveNutritionEpisodeByAdmission(c.Request.Context(), admissionID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return out, true
+	}
+	if err != nil {
+		respondInternalError(c, err)
+		return nil, false
+	}
+	adm, okA := giziAdmission(c, q, merchantID, admissionID)
+	if !okA {
+		return nil, false
+	}
+	gender := "u"
+	switch adm.Gender.String {
+	case "male":
+		gender = "m"
+	case "female":
+		gender = "f"
+	}
+	// Usia = age_days terakhir ke bulan (floor/30.4375, pola gizi_care.go:435);
+	// birth_date NULL → 0 bulan.
+	ageMonths := 0
+	ageDays, okAge := giziAgeDays(c, q, merchantID, adm.BirthDate, time.Now())
+	if !okAge {
+		return nil, false
+	}
+	if ageDays.Valid {
+		ageMonths = int(math.Floor(float64(ageDays.Int32) / 30.4375))
+	}
+	group, targets, _, okT := resolveTarget(c, q, episode.Profile, ageMonths, gender, "")
+	if !okT {
+		return nil, false
+	}
+	resolved := make([]gin.H, 0, len(targets))
+	for _, t := range targets {
+		resolved = append(resolved, gin.H{
+			"nutrient_code": t["nutrient_code"],
+			"total":         t["total"],
+		})
+	}
+	out["group_key"] = group["group_key"]
+	out["resolved"] = resolved
+	return out, true
+}
+
+// filterOverrideKind memilah baris override/exception untuk field terpisah.
+func filterOverrideKind(rows []gin.H, kind string) []gin.H {
+	out := []gin.H{}
+	for _, r := range rows {
+		if r["kind"] == kind {
+			out = append(out, r)
+		}
+	}
+	return out
 }

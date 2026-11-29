@@ -519,6 +519,49 @@ func UpdateNutritionOrderHandler(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"data": nutritionOrderJSON(sqlcgen.ListNutritionOrdersByAdmissionWithDietRow(withDiet)), "meta": gin.H{}})
 }
 
+// GetNutritionOrderHandler godoc
+// @Summary Get a nutrition order with snapshot packages, grand totals and target
+// @Tags clinical
+// @Produce json
+// @Security BearerAuth
+// @Param X-Merchant-ID header string true "Active merchant UUID"
+// @Param id path string true "Nutrition order UUID"
+// @Success 200 {object} apiResponse
+// @Failure 404 {object} apiErrorResponse
+// @Router /clinical/nutrition-orders/{id} [get]
+func GetNutritionOrderHandler(c *gin.Context) {
+	merchantID, ok := requireMerchantHeader(c)
+	if !ok {
+		return
+	}
+	if !RequirePermissionForMerchant(c, PermClinicalNutritionWrite, merchantID) {
+		return
+	}
+	id, okID := parseUUID(c.Param("id"))
+	if !okID {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid id"})
+		return
+	}
+	q := sqlcgen.New(TxFromContext(c))
+	o, okO := getOrderOr404(c, q, merchantID, id)
+	if !okO {
+		return
+	}
+	data := nutritionOrderJSON(sqlcgen.ListNutritionOrdersByAdmissionWithDietRow(o))
+	packages, grandTotals, okP := orderPackagesJSON(c, q, id)
+	if !okP {
+		return
+	}
+	target, okT := orderTargetJSON(c, q, merchantID, o.AdmissionID, id)
+	if !okT {
+		return
+	}
+	data["packages"] = packages
+	data["grand_totals"] = grandTotals
+	data["target"] = target
+	c.JSON(http.StatusOK, gin.H{"data": data, "meta": gin.H{}})
+}
+
 // ListNutritionOrderRevisionsHandler godoc
 // @Summary List revision history rows of the nutrition orders of an admission
 // @Tags clinical

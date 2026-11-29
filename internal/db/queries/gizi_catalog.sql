@@ -162,3 +162,60 @@ FROM clinical.nutrition_package_item i
 LEFT JOIN clinical.merchant_food_price p
        ON p.food_item_id = i.food_item_id AND p.merchant_id = sqlc.arg('merchantId')
 WHERE i.package_id = sqlc.arg('packageId');
+
+-- Preskripsi multi-paket G2 Task 6 (spec §5.2 #11-13, §6; migrasi 000112
+-- tabel clinical.nutrition_order_package + _nutrient + _target_override).
+-- Baris paket order = snapshot (package_id SET NULL saat paket dihapus;
+-- package_name/kind dibekukan saat insert; nutrient = angka beku).
+
+-- name: AddPackageToNutritionOrder :exec
+INSERT INTO clinical.nutrition_order_package
+    (company_id, merchant_id, order_id, package_id, package_name, kind, servings_per_day)
+VALUES (sqlc.arg('companyId'), sqlc.arg('merchantId'), sqlc.arg('orderId'),
+        sqlc.narg('packageId'), sqlc.arg('packageName'), sqlc.arg('kind'),
+        sqlc.arg('servingsPerDay'));
+
+-- name: GetLatestOrderPackageForOrder :one
+SELECT id, company_id, merchant_id, order_id, package_id, package_name, kind, servings_per_day
+FROM clinical.nutrition_order_package
+WHERE order_id = sqlc.arg('orderId')
+ORDER BY created_at DESC, id DESC
+LIMIT 1;
+
+-- name: InsertOrderPackageNutrient :copyfrom
+INSERT INTO clinical.nutrition_order_package_nutrient
+    (order_package_id, nutrient_code, value_per_day)
+VALUES (sqlc.arg('orderPackageId'), sqlc.arg('nutrientCode'), sqlc.arg('valuePerDay'));
+
+-- name: ListOrderPackages :many
+SELECT op.id, op.package_id, op.package_name, op.kind, op.servings_per_day
+FROM clinical.nutrition_order_package op
+WHERE op.order_id = sqlc.arg('orderId') ORDER BY op.created_at;
+
+-- name: ListOrderPackageNutrients :many
+SELECT opn.order_package_id, opn.nutrient_code, opn.value_per_day
+FROM clinical.nutrition_order_package_nutrient opn
+JOIN clinical.nutrition_order_package op ON op.id = opn.order_package_id
+WHERE op.order_id = sqlc.arg('orderId');
+
+-- name: DeleteOrderPackage :exec
+DELETE FROM clinical.nutrition_order_package WHERE id = sqlc.arg('id');
+
+-- Override/exception target per order (D-G2-01/02: reason wajib; UNIQUE
+-- (order_id, nutrient_code, kind) → duplikat 409 di handler).
+
+-- name: CreateOrderTargetOverride :one
+INSERT INTO clinical.nutrition_order_target_override
+    (company_id, merchant_id, order_id, nutrient_code, value, reason, kind, created_by)
+VALUES (sqlc.arg('companyId'), sqlc.arg('merchantId'), sqlc.arg('orderId'),
+        sqlc.arg('nutrientCode'), sqlc.arg('value'), sqlc.arg('reason'),
+        sqlc.arg('kind'), sqlc.arg('createdBy'))
+RETURNING id, nutrient_code, value, reason, kind, created_by, created_at;
+
+-- name: DeleteOrderTargetOverride :exec
+DELETE FROM clinical.nutrition_order_target_override WHERE id = sqlc.arg('id');
+
+-- name: ListOrderTargetOverrides :many
+SELECT nutrient_code, value, reason, kind, created_by, created_at
+FROM clinical.nutrition_order_target_override
+WHERE order_id = sqlc.arg('orderId') ORDER BY created_at, nutrient_code;
