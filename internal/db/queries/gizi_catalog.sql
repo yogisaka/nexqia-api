@@ -75,3 +75,90 @@ LIMIT 1;
 -- name: ListMpasiTargets :many
 SELECT band, age_min_months, age_max_months, energy_kcal, mmf_min, mdd_min, attribution
 FROM ref.mpasi_target ORDER BY age_min_months;
+
+-- Paket formulasi G2 Task 5 (spec §5.6; migrasi 000112 tabel
+-- clinical.nutrition_package + nutrition_package_item — item insert/delete-only
+-- TANPA touch trigger/row_version; paket punya row_version via trg_touch_row).
+
+-- name: CreateNutritionPackage :exec
+INSERT INTO clinical.nutrition_package (company_id, merchant_id, name, kind, notes, created_by)
+VALUES (sqlc.arg('companyId'), sqlc.arg('merchantId'), sqlc.arg('name'),
+        sqlc.arg('kind'), sqlc.narg('notes'), sqlc.arg('createdBy'));
+
+-- name: AddPackageItem :exec
+INSERT INTO clinical.nutrition_package_item
+    (company_id, merchant_id, package_id, food_item_id, grams)
+VALUES (sqlc.arg('companyId'), sqlc.arg('merchantId'), sqlc.arg('packageId'),
+        sqlc.arg('foodItemId'), sqlc.arg('grams'));
+
+-- name: DeletePackageItems :exec
+DELETE FROM clinical.nutrition_package_item WHERE package_id = sqlc.arg('packageId');
+
+-- name: GetNutritionPackage :one
+SELECT id, company_id, merchant_id, name, kind, notes, created_by, row_version, created_at, updated_at
+FROM clinical.nutrition_package WHERE id = sqlc.arg('id');
+
+-- name: GetNutritionPackageByName :one
+SELECT id, company_id, merchant_id, name, kind, notes, created_by, row_version, created_at, updated_at
+FROM clinical.nutrition_package
+WHERE merchant_id = sqlc.arg('merchantId') AND name = sqlc.arg('name');
+
+-- name: GetNutritionPackageForUpdate :one
+SELECT id, company_id, merchant_id, name, kind, notes, created_by, row_version, created_at, updated_at
+FROM clinical.nutrition_package WHERE id = sqlc.arg('id') FOR UPDATE;
+
+-- name: UpdateNutritionPackage :exec
+UPDATE clinical.nutrition_package
+SET name = sqlc.arg('name'), kind = sqlc.arg('kind'), notes = sqlc.narg('notes')
+WHERE id = sqlc.arg('id');
+
+-- name: DeleteNutritionPackage :exec
+DELETE FROM clinical.nutrition_package WHERE id = sqlc.arg('id');
+
+-- name: ListNutritionPackages :many
+SELECT p.id, p.name, p.kind, p.updated_at, count(i.id)::int AS item_count
+FROM clinical.nutrition_package p
+LEFT JOIN clinical.nutrition_package_item i ON i.package_id = p.id
+WHERE p.merchant_id = sqlc.arg('merchantId')
+  AND (sqlc.narg('search')::text IS NULL OR p.name ILIKE '%' || sqlc.narg('search')::text || '%')
+  AND (sqlc.narg('kind')::text IS NULL OR p.kind = sqlc.narg('kind')::text)
+GROUP BY p.id
+ORDER BY p.updated_at DESC, p.id
+LIMIT sqlc.arg('limit') OFFSET sqlc.arg('offset');
+
+-- name: CountNutritionPackages :one
+SELECT count(*) FROM clinical.nutrition_package p
+WHERE p.merchant_id = sqlc.arg('merchantId')
+  AND (sqlc.narg('search')::text IS NULL OR p.name ILIKE '%' || sqlc.narg('search')::text || '%')
+  AND (sqlc.narg('kind')::text IS NULL OR p.kind = sqlc.narg('kind')::text);
+
+-- name: ListPackageItemsWithPrice :many
+SELECT i.food_item_id, fi.code, fi.name, i.grams, pr.price, pr.gram_per_unit
+FROM clinical.nutrition_package_item i
+JOIN ref.food_item fi ON fi.id = i.food_item_id
+LEFT JOIN clinical.merchant_food_price pr
+       ON pr.food_item_id = i.food_item_id AND pr.merchant_id = sqlc.arg('merchantId')
+WHERE i.package_id = sqlc.arg('packageId')
+ORDER BY fi.code;
+
+-- name: ComputePackageItems :many
+SELECT v.nutrient_code, SUM(v.value * i.grams / 100.0)::numeric(10,3) AS total_per_portion
+FROM clinical.nutrition_package_item i
+JOIN ref.food_item fi ON fi.id = i.food_item_id
+LEFT JOIN ref.food_nutrient_value v
+       ON v.food_item_id = i.food_item_id AND v.source_version = fi.source_version
+WHERE i.package_id = sqlc.arg('packageId')
+GROUP BY v.nutrient_code;
+
+-- name: ComputePackageMddGroups :many
+SELECT DISTINCT fi.mpasi_group
+FROM clinical.nutrition_package_item i
+JOIN ref.food_item fi ON fi.id = i.food_item_id
+WHERE i.package_id = sqlc.arg('packageId') AND fi.mpasi_group IS NOT NULL;
+
+-- name: ComputePackageCost :many
+SELECT i.food_item_id, i.grams, p.price, p.gram_per_unit
+FROM clinical.nutrition_package_item i
+LEFT JOIN clinical.merchant_food_price p
+       ON p.food_item_id = i.food_item_id AND p.merchant_id = sqlc.arg('merchantId')
+WHERE i.package_id = sqlc.arg('packageId');

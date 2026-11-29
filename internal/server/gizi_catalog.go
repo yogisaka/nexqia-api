@@ -7,11 +7,13 @@ package server
 
 import (
 	"errors"
+	"fmt"
 	"math"
 	"math/big"
 	"net/http"
 	"sort"
 	"strconv"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 	"github.com/jackc/pgx/v5"
@@ -30,6 +32,13 @@ func RegisterGiziCatalogRoutes(rg *gin.RouterGroup) {
 	// 2026-11-29: izin klinis existing retroaktif ke semua role tenant).
 	rg.GET("/clinical/food-requirements", AccessLog("nutrition_target", "view", ""), GetFoodRequirementsHandler)
 	rg.GET("/clinical/mpasi-target", AccessLog("nutrition_target", "list", ""), GetMpasiTargetHandler)
+	// Formulasi paket G2 Task 5 (izin clinical.nutrition.write — kontrak).
+	rg.GET("/clinical/nutrition-packages", AccessLog("nutrition_package", "view", ""), ListNutritionPackagesHandler)
+	rg.POST("/clinical/nutrition-packages", AccessLog("nutrition_package", "manage", ""), CreateNutritionPackageHandler)
+	rg.GET("/clinical/nutrition-packages/:id", AccessLog("nutrition_package", "view", "id"), GetNutritionPackageHandler)
+	rg.PATCH("/clinical/nutrition-packages/:id", AccessLog("nutrition_package", "manage", "id"), PatchNutritionPackageHandler)
+	rg.DELETE("/clinical/nutrition-packages/:id", AccessLog("nutrition_package", "manage", "id"), DeleteNutritionPackageHandler)
+	rg.POST("/clinical/nutrition-packages/:id/compute", AccessLog("nutrition_package", "compute", "id"), ComputeNutritionPackageHandler)
 }
 
 // numericFloatAny renders an optional numeric as a JSON number (nil when
@@ -473,4 +482,608 @@ func GetMpasiTargetHandler(c *gin.Context) {
 		})
 	}
 	c.JSON(http.StatusOK, gin.H{"data": data})
+}
+
+// --- Formulasi paket G2 Task 5 (spec §5.6, plan 2026-11-28 Task 5) ---
+
+var validNutritionPackageKinds = map[string]bool{"menu_ranap": true, "pmt": true, "mpasi": true}
+
+type nutritionPackageItemRequest struct {
+	Code  string   `json:"code"`
+	Grams *float64 `json:"grams"`
+}
+
+type nutritionPackageRequest struct {
+	Name               string                        `json:"name"`
+	Kind               string                        `json:"kind"`
+	Notes              *string                       `json:"notes"`
+	Items              []nutritionPackageItemRequest `json:"items"`
+	ExpectedRowVersion *int64                        `json:"expected_row_version"`
+}
+
+// resolvePackageItems maps request codes to food_item IDs (active edition).
+// Unknown codes are collected into the flat 400 contract message.
+func resolvePackageItems(c *gin.Context, q *sqlcgen.Queries, items []nutritionPackageItemRequest) ([]pgtype.UUID, []pgtype.Numeric, bool) {
+	ids := make([]pgtype.UUID, 0, len(items))
+	grams := make([]pgtype.Numeric, 0, len(items))
+	var unknown []string
+	for _, it := range items {
+		fi, err := q.GetFoodItemByCode(c.Request.Context(), it.Code)
+		if errors.Is(err, pgx.ErrNoRows) {
+			unknown = append(unknown, it.Code)
+			continue
+		}
+		if err != nil {
+			respondInternalError(c, err)
+			return nil, nil, false
+		}
+		ids = append(ids, fi.ID)
+		grams = append(grams, numeric2(*it.Grams))
+	}
+	if len(unknown) > 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Kode item tidak dikenal: " + strings.Join(unknown, ", ")})
+		return nil, nil, false
+	}
+	return ids, grams, true
+}
+
+// validateNutritionPackageRequest enforces the flat 400 contract messages.
+func validateNutritionPackageRequest(req *nutritionPackageRequest) (string, pgtype.Text, bool) {
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		return "", pgtype.Text{}, false
+	}
+	if !validNutritionPackageKinds[req.Kind] {
+		return "", pgtype.Text{}, false
+	}
+	if len(req.Items) < 1 {
+		return "", pgtype.Text{}, false
+	}
+	for _, it := range req.Items {
+		if it.Grams == nil || *it.Grams <= 0 {
+			return "", pgtype.Text{}, false
+		}
+	}
+	var notes pgtype.Text
+	if req.Notes != nil {
+		notes = pgtype.Text{String: *req.Notes, Valid: true}
+	}
+	return name, notes, true
+}
+
+// nutritionPackageJSON renders the package row (+ items when provided) to the
+// snake_case contract shape.
+func nutritionPackageJSON(p sqlcgen.ClinicalNutritionPackage, items []gin.H) gin.H {
+	if items == nil {
+		items = []gin.H{}
+	}
+	return gin.H{
+		"id":          uuidJSON(p.ID),
+		"name":        p.Name,
+		"kind":        p.Kind,
+		"notes":       nullableText(p.Notes),
+		"row_version": p.RowVersion,
+		"created_at":  tsJSON(p.CreatedAt),
+		"updated_at":  tsJSON(p.UpdatedAt),
+		"items":       items,
+	}
+}
+
+// CreateNutritionPackageHandler godoc
+// @Summary Create a nutrition package (formulasi paket) with its items
+// @Tags clinical
+// @Accept json
+// @Produce json
+// @Security BearerAuth
+// @Param X-Merchant-ID header string true "Active merchant UUID"
+// @Param request body nutritionPackageRequest true "Package data"
+// @Success 201 {object} apiResponse
+// @Failure 400 {object} apiErrorResponse
+// @Failure 409 {object} apiErrorResponse
+// @Router /clinical/nutrition-packages [post]
+func CreateNutritionPackageHandler(c *gin.Context) {
+	merchantID, ok := requireMerchantHeader(c)
+	if !ok {
+		return
+	}
+	if !RequirePermissionForMerchant(c, PermClinicalNutritionWrite, merchantID) {
+		return
+	}
+	var req nutritionPackageRequest
+	if !bindJSONOrFields(c, &req) {
+		return
+	}
+	name, notes, okReq := validateNutritionPackageRequest(&req)
+	if !okReq {
+		if strings.TrimSpace(req.Name) == "" {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "Nama paket wajib diisi"})
+		} else if !validNutritionPackageKinds[req.Kind] {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "Jenis paket tidak valid"})
+		} else {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "Paket minimal 1 bahan"})
+		}
+		return
+	}
+	q := sqlcgen.New(TxFromContext(c))
+	ctx := c.Request.Context()
+	ids, grams, okItems := resolvePackageItems(c, q, req.Items)
+	if !okItems {
+		return
+	}
+	if err := q.CreateNutritionPackage(ctx, sqlcgen.CreateNutritionPackageParams{
+		CompanyId: AuthCompanyID(c), MerchantId: merchantID, Name: name,
+		Kind: req.Kind, Notes: notes, CreatedBy: AuthUserID(c),
+	}); err != nil {
+		if isUniqueViolation(err) {
+			c.JSON(http.StatusConflict, gin.H{"error": "Paket dengan nama itu sudah ada"})
+			return
+		}
+		respondInternalError(c, err)
+		return
+	}
+	// :exec tanpa RETURNING — fetch ulang by (merchant, name) dalam tx yang sama.
+	p, err := q.GetNutritionPackageByName(ctx, sqlcgen.GetNutritionPackageByNameParams{
+		MerchantId: merchantID, Name: name,
+	})
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	for i := range ids {
+		if err := q.AddPackageItem(ctx, sqlcgen.AddPackageItemParams{
+			CompanyId: AuthCompanyID(c), MerchantId: merchantID,
+			PackageId: p.ID, FoodItemId: ids[i], Grams: grams[i],
+		}); err != nil {
+			respondInternalError(c, err)
+			return
+		}
+	}
+	items, okJSON := packageItemsJSON(c, q, merchantID, p.ID)
+	if !okJSON {
+		return
+	}
+	c.JSON(http.StatusCreated, gin.H{"data": nutritionPackageJSON(p, items), "meta": gin.H{}})
+}
+
+// packageItemsJSON lists the items of a package with optional merchant price.
+func packageItemsJSON(c *gin.Context, q *sqlcgen.Queries, merchantID pgtype.UUID, packageID pgtype.UUID) ([]gin.H, bool) {
+	rows, err := q.ListPackageItemsWithPrice(c.Request.Context(), sqlcgen.ListPackageItemsWithPriceParams{
+		MerchantId: merchantID, PackageId: packageID,
+	})
+	if err != nil {
+		respondInternalError(c, err)
+		return nil, false
+	}
+	items := make([]gin.H, 0, len(rows))
+	for _, r := range rows {
+		price := any(nil)
+		if r.Price.Valid && r.GramPerUnit.Valid {
+			pf, _ := new(big.Rat).SetString(numStr2(r.Price))
+			gf, _ := new(big.Rat).SetString(numStr2(r.GramPerUnit))
+			var priceF, gramF float64
+			if pf != nil {
+				priceF, _ = pf.Float64()
+			}
+			if gf != nil {
+				gramF, _ = gf.Float64()
+			}
+			per100 := 0.0
+			if pf != nil && gf != nil && gf.Sign() != 0 {
+				rat := new(big.Rat).Quo(pf, gf)
+				rat.Mul(rat, big.NewRat(100, 1))
+				per100, _ = rat.Float64()
+				per100 = math.Round(per100*100) / 100
+			}
+			price = gin.H{"price": priceF, "gram_per_unit": gramF, "price_per_100g": per100}
+		}
+		items = append(items, gin.H{
+			"code":  r.Code,
+			"name":  r.Name,
+			"grams": targetNumericFloat(r.Grams),
+			"price": price,
+		})
+	}
+	return items, true
+}
+
+// ListNutritionPackagesHandler godoc
+// @Summary List nutrition packages of the merchant
+// @Tags clinical
+// @Produce json
+// @Security BearerAuth
+// @Param X-Merchant-ID header string true "Active merchant UUID"
+// @Param search query string false "Search name"
+// @Param kind query string false "Kind (menu_ranap|pmt|mpasi)"
+// @Param limit query int false "Page size (default 20, max 100)"
+// @Param offset query int false "Page offset"
+// @Success 200 {object} apiResponse
+// @Router /clinical/nutrition-packages [get]
+func ListNutritionPackagesHandler(c *gin.Context) {
+	merchantID, ok := requireMerchantHeader(c)
+	if !ok {
+		return
+	}
+	if !RequirePermissionForMerchant(c, PermClinicalNutritionWrite, merchantID) {
+		return
+	}
+	limit, offset := paginationParamsDefault(c, 20)
+	if limit > 100 {
+		limit = 100
+	}
+	var search, kind pgtype.Text
+	if v := c.Query("search"); v != "" {
+		search = pgtype.Text{String: v, Valid: true}
+	}
+	if v := c.Query("kind"); v != "" {
+		kind = pgtype.Text{String: v, Valid: true}
+	}
+	q := sqlcgen.New(TxFromContext(c))
+	rows, err := q.ListNutritionPackages(c.Request.Context(), sqlcgen.ListNutritionPackagesParams{
+		MerchantId: merchantID, Search: search, Kind: kind, Limit: limit, Offset: offset,
+	})
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	total, err := q.CountNutritionPackages(c.Request.Context(), sqlcgen.CountNutritionPackagesParams{
+		MerchantId: merchantID, Search: search, Kind: kind,
+	})
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	data := make([]gin.H, 0, len(rows))
+	for _, r := range rows {
+		data = append(data, gin.H{
+			"id":         uuidJSON(r.ID),
+			"name":       r.Name,
+			"kind":       r.Kind,
+			"item_count": r.ItemCount,
+			"updated_at": tsJSON(r.UpdatedAt),
+		})
+	}
+	c.JSON(http.StatusOK, gin.H{"data": data, "meta": gin.H{"limit": limit, "offset": offset, "total": total}})
+}
+
+// getPackageOr404 fetches a package and enforces tenant isolation (404).
+func getPackageOr404(c *gin.Context, q *sqlcgen.Queries, merchantID pgtype.UUID, id pgtype.UUID, forUpdate bool) (sqlcgen.ClinicalNutritionPackage, bool) {
+	var (
+		p   sqlcgen.ClinicalNutritionPackage
+		err error
+	)
+	if forUpdate {
+		p, err = q.GetNutritionPackageForUpdate(c.Request.Context(), id)
+	} else {
+		p, err = q.GetNutritionPackage(c.Request.Context(), id)
+	}
+	if errors.Is(err, pgx.ErrNoRows) || (err == nil && p.MerchantID != merchantID) {
+		c.JSON(http.StatusNotFound, gin.H{"error": "Paket tidak ditemukan"})
+		return sqlcgen.ClinicalNutritionPackage{}, false
+	}
+	if err != nil {
+		respondInternalError(c, err)
+		return sqlcgen.ClinicalNutritionPackage{}, false
+	}
+	return p, true
+}
+
+// GetNutritionPackageHandler godoc
+// @Summary Get a nutrition package detail with items (+ price when present)
+// @Tags clinical
+// @Produce json
+// @Security BearerAuth
+// @Param X-Merchant-ID header string true "Active merchant UUID"
+// @Param id path string true "Package UUID"
+// @Success 200 {object} apiResponse
+// @Failure 404 {object} apiErrorResponse
+// @Router /clinical/nutrition-packages/{id} [get]
+func GetNutritionPackageHandler(c *gin.Context) {
+	merchantID, ok := requireMerchantHeader(c)
+	if !ok {
+		return
+	}
+	if !RequirePermissionForMerchant(c, PermClinicalNutritionWrite, merchantID) {
+		return
+	}
+	id, okID := parseUUID(c.Param("id"))
+	if !okID {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid id"})
+		return
+	}
+	q := sqlcgen.New(TxFromContext(c))
+	p, okP := getPackageOr404(c, q, merchantID, id, false)
+	if !okP {
+		return
+	}
+	items, okJSON := packageItemsJSON(c, q, merchantID, p.ID)
+	if !okJSON {
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"data": nutritionPackageJSON(p, items), "meta": gin.H{}})
+}
+
+// PatchNutritionPackageHandler godoc
+// @Summary Replace a nutrition package (replace-set items; optimistic locking)
+// @Tags clinical
+// @Accept json
+// @Produce json
+// @Security BearerAuth
+// @Param X-Merchant-ID header string true "Active merchant UUID"
+// @Param id path string true "Package UUID"
+// @Param request body nutritionPackageRequest true "Full replacement"
+// @Success 200 {object} apiResponse
+// @Failure 400 {object} apiErrorResponse
+// @Failure 404 {object} apiErrorResponse
+// @Failure 409 {object} apiErrorResponse
+// @Router /clinical/nutrition-packages/{id} [patch]
+func PatchNutritionPackageHandler(c *gin.Context) {
+	merchantID, ok := requireMerchantHeader(c)
+	if !ok {
+		return
+	}
+	if !RequirePermissionForMerchant(c, PermClinicalNutritionWrite, merchantID) {
+		return
+	}
+	id, okID := parseUUID(c.Param("id"))
+	if !okID {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid id"})
+		return
+	}
+	var req nutritionPackageRequest
+	if !bindJSONOrFields(c, &req) {
+		return
+	}
+	name, notes, okReq := validateNutritionPackageRequest(&req)
+	if !okReq {
+		if strings.TrimSpace(req.Name) == "" {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "Nama paket wajib diisi"})
+		} else if !validNutritionPackageKinds[req.Kind] {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "Jenis paket tidak valid"})
+		} else {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "Paket minimal 1 bahan"})
+		}
+		return
+	}
+	q := sqlcgen.New(TxFromContext(c))
+	ctx := c.Request.Context()
+	ids, grams, okItems := resolvePackageItems(c, q, req.Items)
+	if !okItems {
+		return
+	}
+	// FOR UPDATE: cek row_version dan tulis dalam lock yang sama (pola order).
+	p, err := q.GetNutritionPackageForUpdate(ctx, id)
+	if errors.Is(err, pgx.ErrNoRows) || (err == nil && p.MerchantID != merchantID) {
+		c.JSON(http.StatusNotFound, gin.H{"error": "Paket tidak ditemukan"})
+		return
+	}
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	if req.ExpectedRowVersion == nil || int64(p.RowVersion) != *req.ExpectedRowVersion {
+		c.JSON(http.StatusConflict, gin.H{"error": "Paket sudah diubah pengguna lain"})
+		return
+	}
+	if err := q.UpdateNutritionPackage(ctx, sqlcgen.UpdateNutritionPackageParams{
+		ID: id, Name: name, Kind: req.Kind, Notes: notes,
+	}); err != nil {
+		if isUniqueViolation(err) {
+			c.JSON(http.StatusConflict, gin.H{"error": "Paket dengan nama itu sudah ada"})
+			return
+		}
+		respondInternalError(c, err)
+		return
+	}
+	// Replace-set: hapus seluruh item lama lalu tulis set baru — tx yang sama.
+	if err := q.DeletePackageItems(ctx, id); err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	for i := range ids {
+		if err := q.AddPackageItem(ctx, sqlcgen.AddPackageItemParams{
+			CompanyId: AuthCompanyID(c), MerchantId: merchantID,
+			PackageId: id, FoodItemId: ids[i], Grams: grams[i],
+		}); err != nil {
+			respondInternalError(c, err)
+			return
+		}
+	}
+	p, err = q.GetNutritionPackage(ctx, id)
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	items, okJSON := packageItemsJSON(c, q, merchantID, id)
+	if !okJSON {
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"data": nutritionPackageJSON(p, items), "meta": gin.H{}})
+}
+
+// DeleteNutritionPackageHandler godoc
+// @Summary Delete a nutrition package (order snapshots stay intact via SET NULL)
+// @Tags clinical
+// @Security BearerAuth
+// @Param X-Merchant-ID header string true "Active merchant UUID"
+// @Param id path string true "Package UUID"
+// @Success 204 string "No Content"
+// @Router /clinical/nutrition-packages/{id} [delete]
+func DeleteNutritionPackageHandler(c *gin.Context) {
+	merchantID, ok := requireMerchantHeader(c)
+	if !ok {
+		return
+	}
+	if !RequirePermissionForMerchant(c, PermClinicalNutritionWrite, merchantID) {
+		return
+	}
+	id, okID := parseUUID(c.Param("id"))
+	if !okID {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid id"})
+		return
+	}
+	// 204 SELALU (kontrak): baris hilang/tenant lain → tetap 204; snapshot
+	// order aman via FK ON DELETE SET NULL (DDL 000112 §10).
+	if err := sqlcgen.New(TxFromContext(c)).DeleteNutritionPackage(c.Request.Context(), id); err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	c.Status(http.StatusNoContent)
+}
+
+type computePackageRequest struct {
+	Profile        string   `json:"profile"`
+	AgeMonths      int      `json:"age_months"`
+	Gender         string   `json:"gender"`
+	Condition      *string  `json:"condition"`
+	ServingsPerDay *float64 `json:"servings_per_day"`
+}
+
+// ComputeNutritionPackageHandler godoc
+// @Summary Compute package totals, %AKG, MDD/MMF and cost (preview live)
+// @Tags clinical
+// @Accept json
+// @Produce json
+// @Security BearerAuth
+// @Param X-Merchant-ID header string true "Active merchant UUID"
+// @Param id path string true "Package UUID"
+// @Param request body computePackageRequest true "Target profile"
+// @Success 200 {object} apiResponse
+// @Failure 400 {object} apiErrorResponse
+// @Failure 404 {object} apiErrorResponse
+// @Router /clinical/nutrition-packages/{id}/compute [post]
+func ComputeNutritionPackageHandler(c *gin.Context) {
+	merchantID, ok := requireMerchantHeader(c)
+	if !ok {
+		return
+	}
+	if !RequirePermissionForMerchant(c, PermClinicalNutritionWrite, merchantID) {
+		return
+	}
+	id, okID := parseUUID(c.Param("id"))
+	if !okID {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid id"})
+		return
+	}
+	var req computePackageRequest
+	if !bindJSONOrFields(c, &req) {
+		return
+	}
+	servings := 1.0
+	if req.ServingsPerDay != nil && *req.ServingsPerDay > 0 {
+		servings = *req.ServingsPerDay
+	}
+	condition := ""
+	if req.Condition != nil {
+		condition = *req.Condition
+	}
+	q := sqlcgen.New(TxFromContext(c))
+	ctx := c.Request.Context()
+	if _, okP := getPackageOr404(c, q, merchantID, id, false); !okP {
+		return
+	}
+	group, targets, mpasi, okT := resolveTarget(c, q, req.Profile, req.AgeMonths, req.Gender, condition)
+	if !okT {
+		return
+	}
+	// Total per nutrient per porsi (numeric(10,3)) × servings_per_day;
+	// value NULL → baris nutrient_code NULL di-skip (kontrak §5.6).
+	rows, err := q.ComputePackageItems(ctx, id)
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	totalsMap := map[string]float64{}
+	for _, r := range rows {
+		if !r.NutrientCode.Valid || !r.TotalPerPortion.Valid {
+			continue
+		}
+		totalsMap[r.NutrientCode.String] += targetNumericFloat(r.TotalPerPortion) * servings
+	}
+	targetMap := map[string]float64{}
+	for _, t := range targets {
+		targetMap[t["nutrient_code"].(string)] = t["total"].(float64)
+	}
+	codes := make([]string, 0, len(totalsMap))
+	for code := range totalsMap {
+		codes = append(codes, code)
+	}
+	sort.Strings(codes)
+	totals := make([]gin.H, 0, len(codes))
+	percentages := make([]gin.H, 0, len(codes))
+	for _, code := range codes {
+		total := math.Round(totalsMap[code]*1000) / 1000
+		totals = append(totals, gin.H{"nutrient_code": code, "value": total})
+		// target 0 / absen → % null (kontrak).
+		var percent any
+		if tgt, okPct := targetMap[code]; okPct && tgt != 0 {
+			percent = math.Round(total/tgt*1000) / 10 // 1 desimal
+		}
+		percentages = append(percentages, gin.H{"nutrient_code": code, "percent": percent})
+	}
+	targetList := make([]gin.H, 0, len(targets))
+	for _, t := range targets {
+		targetList = append(targetList, gin.H{
+			"nutrient_code": t["nutrient_code"],
+			"total":         t["total"],
+		})
+	}
+	// MDD: distinct mpasi_group → "{n}/8" (denominator 8 konvensi KIA);
+	// mdd_met = n >= mdd_min band usia (band dari resolveTarget).
+	var mpasiOut any
+	if band, okBand := mpasi.(gin.H); okBand {
+		groups, err := q.ComputePackageMddGroups(ctx, id)
+		if err != nil {
+			respondInternalError(c, err)
+			return
+		}
+		n := len(groups)
+		mddMin := 0
+		if v, okM := band["mdd_min"].(int32); okM {
+			mddMin = int(v)
+		}
+		mpasiOut = gin.H{
+			"band":    band["band"],
+			"mdd":     fmt.Sprintf("%d/8", n),
+			"mdd_met": n >= mddMin,
+			"mmf_min": band["mmf_min"],
+		}
+	}
+	// Biaya: Σ price/gram_per_unit×100×grams/100 × servings bila semua item
+	// punya harga; ada yang kosong → partial tanpa nilai total (kontrak).
+	costRows, err := q.ComputePackageCost(ctx, sqlcgen.ComputePackageCostParams{
+		MerchantId: merchantID, PackageId: id,
+	})
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	missing := 0
+	cost := 0.0
+	for _, r := range costRows {
+		if !r.Price.Valid || !r.GramPerUnit.Valid {
+			missing++
+			continue
+		}
+		price := targetNumericFloat(r.Price)
+		gram := targetNumericFloat(r.GramPerUnit)
+		if gram == 0 {
+			missing++
+			continue
+		}
+		cost += price / gram * 100 * targetNumericFloat(r.Grams) / 100
+	}
+	var costOut any
+	if missing > 0 {
+		costOut = gin.H{"partial": true, "missing_count": missing}
+	} else {
+		costOut = gin.H{"partial": false, "total": math.Round(cost*servings*100) / 100}
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"totals":       totals,
+		"target_group": group["group_key"],
+		"targets":      targetList,
+		"percentages":  percentages,
+		"mpasi":        mpasiOut,
+		"cost":         costOut,
+	})
 }

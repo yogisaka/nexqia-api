@@ -1,0 +1,326 @@
+//go:build integration
+
+package server_test
+
+import (
+	"context"
+	"net/http"
+	"net/url"
+	"testing"
+
+	"github.com/gin-gonic/gin"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+// Gizi G2 formulasi paket tests (plan 2026-11-28-gizi-stunting-g2-api Task 5,
+// spec §5.6). Fixture reuse seedFoodCatalogFixture (Task 2) + mpasi_group pada
+// item + requirement bayi_6_11. Expectations computed from the contract, not
+// from handler output:
+//   - per-portion energi = 357×50/100 + 355×40/100 + (NULL di-skip) + 99×50/100
+//     = 178.5 + 142 + 49.5 = 370.0; × servings 2 = 740.0
+//   - per-portion protein = 8.4×0.5 + 7.5×0.4 + 3.0×1.0 + 1.0×0.5 = 10.7;
+//     × 2 = 21.4
+//   - % = total/target×100: energi 740/400×100 = 185.0; protein 21.4/20×100 = 107.0
+//   - MDD = 4 grup mpasi berbeda (pokok, nabati, sayur_a, buah_lain) → "4/8";
+//     band 9_11 mdd_min 5 → mdd_met false; mmf_min 4
+//   - biaya: hanya AR001 berharga (1850 per 100 g × 50 g = 925; ×2 = 1850);
+//     3 item tanpa harga → partial missing_count 3
+func seedPackageFixture(t *testing.T, ctx context.Context, pool *pgxpool.Pool, router *gin.Engine, label string) (companyID, merchantID, token string) {
+	t.Helper()
+	companyID, merchantID, token = seedFoodCatalogFixture(t, ctx, pool, router, label)
+	// mpasi_group per item (grup MDD) — kolom ref.food_item (DDL 000112 §3).
+	groups := map[string]string{
+		"AR001": "pokok", "AR002": "nabati", "SG001": "sayur_a", "BU001": "buah_lain",
+	}
+	for code, grp := range groups {
+		if _, err := pool.Exec(ctx, `UPDATE ref.food_item SET mpasi_group = $1
+			WHERE code = $2 AND source_version = $3`, grp, code, giziCatalogEdition); err != nil {
+			t.Fatalf("seed mpasi_group %s: %v", code, err)
+		}
+	}
+	// Requirement bayi_6_11 (target %): energi 400, protein 20.
+	reqs := []struct{ code, value string }{
+		{"energi", "400.000"}, {"protein", "20.000"},
+	}
+	for _, r := range reqs {
+		if _, err := pool.Exec(ctx, `INSERT INTO ref.nutrient_requirement
+			(group_key, nutrient_code, value) VALUES ('bayi_6_11', $1, $2)
+			ON CONFLICT (group_key, nutrient_code) DO UPDATE SET value = EXCLUDED.value`,
+			r.code, r.value); err != nil {
+			t.Fatalf("seed requirement %s: %v", r.code, err)
+		}
+	}
+	return companyID, merchantID, token
+}
+
+// packageCreateBody — 4 item (bukan 3): MDD kontrak "4/8" butuh 4 grup mpasi
+// berbeda dan 3 item maksimal menghasilkan 3 grup.
+func packageCreateBody() map[string]any {
+	return map[string]any{
+		"name": "Paket Uji G2", "kind": "mpasi", "notes": nil,
+		"items": []map[string]any{
+			{"code": "AR001", "grams": 50.00},
+			{"code": "AR002", "grams": 40.00},
+			{"code": "SG001", "grams": 100.00},
+			{"code": "BU001", "grams": 50.00},
+		},
+	}
+}
+
+func packageCreate(t *testing.T, router *gin.Engine, token, companyID, merchantID string, body map[string]any) map[string]any {
+	t.Helper()
+	rec, resp := cfDo(t, router, http.MethodPost, "/api/v1/clinical/nutrition-packages", token, companyID, merchantID, body)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create package = %d: %s", rec.Code, rec.Body.String())
+	}
+	return resp["data"].(map[string]any)
+}
+
+// TestNutritionPackageCreateAndCompute — create 201 + detail item, list
+// meta.total + item_count, compute %AKG + MDD 4/8 + biaya parsial (servings 2).
+func TestNutritionPackageCreateAndCompute(t *testing.T) {
+	ctx := context.Background()
+	pool := newTestPostgresPool(t, ctx)
+	router := newTestRouter(t, ctx, pool)
+	companyID, merchantID, token := seedPackageFixture(t, ctx, pool, router, "pkgcomp")
+
+	pkg := packageCreate(t, router, token, companyID, merchantID, packageCreateBody())
+	if pkg["kind"] != "mpasi" || pkg["notes"] != nil || pkg["row_version"].(float64) != 1 {
+		t.Fatalf("created = %v", pkg)
+	}
+	items := pkg["items"].([]any)
+	if len(items) != 4 {
+		t.Fatalf("items = %d, want 4", len(items))
+	}
+	first := items[0].(map[string]any)
+	if first["code"] != "AR001" || first["grams"].(float64) != 50 || first["price"] == nil {
+		t.Fatalf("item[0] = %v (AR001 berharga)", first)
+	}
+
+	// List: search nama → total 1, item_count 4.
+	rec, resp := cfDo(t, router, http.MethodGet, "/api/v1/clinical/nutrition-packages?search="+url.QueryEscape("Paket Uji"), token, companyID, merchantID, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("list = %d: %s", rec.Code, rec.Body.String())
+	}
+	if resp["meta"].(map[string]any)["total"].(float64) != 1 {
+		t.Fatalf("list meta = %v", resp["meta"])
+	}
+	row := resp["data"].([]any)[0].(map[string]any)
+	if row["item_count"].(float64) != 4 || row["kind"] != "mpasi" {
+		t.Fatalf("list row = %v", row)
+	}
+
+	// Detail by id: item + harga per item.
+	rec, resp = cfDo(t, router, http.MethodGet, "/api/v1/clinical/nutrition-packages/"+pkg["id"].(string), token, companyID, merchantID, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("detail = %d: %s", rec.Code, rec.Body.String())
+	}
+	detail := resp["data"].(map[string]any)
+	if len(detail["items"].([]any)) != 4 {
+		t.Fatalf("detail items = %v", detail["items"])
+	}
+
+	// Compute: profile balita usia 9 bl → band 9_11, group bayi_6_11.
+	rec, resp = cfDo(t, router, http.MethodPost, "/api/v1/clinical/nutrition-packages/"+pkg["id"].(string)+"/compute",
+		token, companyID, merchantID, map[string]any{
+			"profile": "balita", "age_months": 9, "gender": "u",
+			"condition": nil, "servings_per_day": 2.0,
+		})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("compute = %d: %s", rec.Code, rec.Body.String())
+	}
+	if resp["target_group"] != "bayi_6_11" {
+		t.Fatalf("target_group = %v", resp["target_group"])
+	}
+	totals := map[string]float64{}
+	for _, tv := range resp["totals"].([]any) {
+		m := tv.(map[string]any)
+		totals[m["nutrient_code"].(string)] = m["value"].(float64)
+	}
+	// 370.0 × 2 = 740.0; 10.7 × 2 = 21.4 (SG001 energi NULL tidak berkontribusi).
+	if totals["energi"] != 740.0 || totals["protein"] != 21.4 {
+		t.Fatalf("totals = %v, want energi 740 protein 21.4", totals)
+	}
+	pcts := map[string]any{}
+	for _, tv := range resp["percentages"].([]any) {
+		m := tv.(map[string]any)
+		pcts[m["nutrient_code"].(string)] = m["percent"]
+	}
+	// % = total/target×100: 740/400×100 = 185; 21.4/20×100 = 107.
+	if pcts["energi"].(float64) != 185 || pcts["protein"].(float64) != 107 {
+		t.Fatalf("percentages = %v, want energi 185 protein 107", pcts)
+	}
+	mpasi := resp["mpasi"].(map[string]any)
+	if mpasi["band"] != "9_11" || mpasi["mdd"] != "4/8" || mpasi["mdd_met"] != false || mpasi["mmf_min"].(float64) != 4 {
+		t.Fatalf("mpasi = %v, want band 9_11 mdd 4/8 met false mmf 4", mpasi)
+	}
+	cost := resp["cost"].(map[string]any)
+	if cost["partial"] != true || cost["missing_count"].(float64) != 3 {
+		t.Fatalf("cost = %v, want partial missing 3", cost)
+	}
+}
+
+// TestNutritionPackageCreateConflict409 — duplikat nama merchant → 409 kontrak;
+// nama kosong / items kosong / kode tak dikenal → 400 flat.
+func TestNutritionPackageCreateConflict409(t *testing.T) {
+	ctx := context.Background()
+	pool := newTestPostgresPool(t, ctx)
+	router := newTestRouter(t, ctx, pool)
+	companyID, merchantID, token := seedPackageFixture(t, ctx, pool, router, "pkgdup")
+
+	packageCreate(t, router, token, companyID, merchantID, packageCreateBody())
+	rec, resp := cfDo(t, router, http.MethodPost, "/api/v1/clinical/nutrition-packages", token, companyID, merchantID, packageCreateBody())
+	if rec.Code != http.StatusConflict || resp["error"] != "Paket dengan nama itu sudah ada" {
+		t.Fatalf("duplicate = %d %v", rec.Code, resp)
+	}
+
+	rec, resp = cfDo(t, router, http.MethodPost, "/api/v1/clinical/nutrition-packages", token, companyID, merchantID,
+		map[string]any{"name": "  ", "kind": "mpasi", "items": []map[string]any{{"code": "AR001", "grams": 1.0}}})
+	if rec.Code != http.StatusBadRequest || resp["error"] != "Nama paket wajib diisi" {
+		t.Fatalf("blank name = %d %v", rec.Code, resp)
+	}
+	rec, resp = cfDo(t, router, http.MethodPost, "/api/v1/clinical/nutrition-packages", token, companyID, merchantID,
+		map[string]any{"name": "Tanpa Item", "kind": "mpasi", "items": []map[string]any{}})
+	if rec.Code != http.StatusBadRequest || resp["error"] != "Paket minimal 1 bahan" {
+		t.Fatalf("empty items = %d %v", rec.Code, resp)
+	}
+	rec, resp = cfDo(t, router, http.MethodPost, "/api/v1/clinical/nutrition-packages", token, companyID, merchantID,
+		map[string]any{"name": "Kode Aneh", "kind": "mpasi",
+			"items": []map[string]any{{"code": "XX999", "grams": 1.0}, {"code": "YY888", "grams": 2.0}}})
+	if rec.Code != http.StatusBadRequest || resp["error"] != "Kode item tidak dikenal: XX999, YY888" {
+		t.Fatalf("unknown code = %d %v", rec.Code, resp)
+	}
+}
+
+// TestNutritionPackagePatchReplaceSet — PATCH mengganti seluruh set (replace
+// bukan merge) + row_version optimistic (beda → 409 kontrak).
+func TestNutritionPackagePatchReplaceSet(t *testing.T) {
+	ctx := context.Background()
+	pool := newTestPostgresPool(t, ctx)
+	router := newTestRouter(t, ctx, pool)
+	companyID, merchantID, token := seedPackageFixture(t, ctx, pool, router, "pkgpatch")
+
+	pkg := packageCreate(t, router, token, companyID, merchantID, map[string]any{
+		"name": "Paket Replace", "kind": "pmt",
+		"items": []map[string]any{
+			{"code": "AR001", "grams": 10.0}, {"code": "AR002", "grams": 20.0},
+		},
+	})
+
+	// expected_row_version benar → 200, item lama terganti seluruhnya.
+	rec, resp := cfDo(t, router, http.MethodPatch, "/api/v1/clinical/nutrition-packages/"+pkg["id"].(string),
+		token, companyID, merchantID, map[string]any{
+			"name": "Paket Replace Baru", "kind": "mpasi", "notes": "revisi",
+			"items":                []map[string]any{{"code": "SG001", "grams": 200.0}},
+			"expected_row_version": 1,
+		})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("patch = %d: %s", rec.Code, rec.Body.String())
+	}
+	updated := resp["data"].(map[string]any)
+	if updated["name"] != "Paket Replace Baru" || updated["notes"] != "revisi" {
+		t.Fatalf("patched = %v", updated)
+	}
+	if updated["row_version"].(float64) != 2 {
+		t.Fatalf("row_version = %v, want 2", updated["row_version"])
+	}
+	items := updated["items"].([]any)
+	if len(items) != 1 || items[0].(map[string]any)["code"] != "SG001" {
+		t.Fatalf("items after replace = %v, want hanya SG001", items)
+	}
+
+	// expected_row_version basi → 409 "Paket sudah diubah pengguna lain".
+	rec, resp = cfDo(t, router, http.MethodPatch, "/api/v1/clinical/nutrition-packages/"+pkg["id"].(string),
+		token, companyID, merchantID, map[string]any{
+			"name": "Lagi", "kind": "mpasi", "items": []map[string]any{{"code": "SG001", "grams": 1.0}},
+			"expected_row_version": 1,
+		})
+	if rec.Code != http.StatusConflict || resp["error"] != "Paket sudah diubah pengguna lain" {
+		t.Fatalf("stale patch = %d %v", rec.Code, resp)
+	}
+}
+
+// TestNutritionPackageDeleteSnapshotAman — paket dipakai order → DELETE 204 →
+// baris order_package tetap: package_id NULL + package_name snapshot + angka
+// nutrient snapshot tetap (FK SET NULL, DDL 000112 §10). DELETE ulang tetap 204.
+func TestNutritionPackageDeleteSnapshotAman(t *testing.T) {
+	ctx := context.Background()
+	pool := newTestPostgresPool(t, ctx)
+	router := newTestRouter(t, ctx, pool)
+	companyID, merchantID, token := seedPackageFixture(t, ctx, pool, router, "pkgdel")
+
+	pkg := packageCreate(t, router, token, companyID, merchantID, map[string]any{
+		"name": "Paket Snapshot", "kind": "mpasi",
+		"items": []map[string]any{{"code": "AR001", "grams": 50.0}},
+	})
+	pkgID := pkg["id"].(string)
+
+	// Order aktif + baris preskripsi snapshot (angka beku saat simpan).
+	dietID := noSeedDiet(t, ctx, pool, companyID, merchantID, "SNAP-DIET", true)
+	_, admissionID := cfSeedAdmission(t, ctx, pool, router, token, companyID, merchantID, "pkgdel")
+	rec, resp := cfDo(t, router, http.MethodPost, "/api/v1/clinical/nutrition-orders", token, companyID, merchantID, map[string]any{
+		"admission_id": admissionID, "diet_type_id": dietID, "route": "oral",
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("order = %d: %s", rec.Code, rec.Body.String())
+	}
+	orderID := resp["data"].(map[string]any)["id"].(string)
+	if _, err := pool.Exec(ctx, `INSERT INTO clinical.nutrition_order_package
+		(company_id, merchant_id, order_id, package_id, package_name, kind, servings_per_day)
+		VALUES ($1, $2, $3, $4, 'Paket Snapshot', 'mpasi', 2.0)`,
+		companyID, merchantID, orderID, pkgID); err != nil {
+		t.Fatalf("seed order_package: %v", err)
+	}
+	var opID string
+	if err := pool.QueryRow(ctx, `SELECT id::text FROM clinical.nutrition_order_package WHERE order_id = $1`, orderID).Scan(&opID); err != nil {
+		t.Fatalf("read order_package: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO clinical.nutrition_order_package_nutrient
+		(order_package_id, nutrient_code, value_per_day) VALUES ($1, 'energi', 178.500)`, opID); err != nil {
+		t.Fatalf("seed snapshot nutrient: %v", err)
+	}
+
+	// DELETE → 204; ulangi → tetap 204 (kontrak: 204 SELALU).
+	for i := 0; i < 2; i++ {
+		rec, _ = cfDo(t, router, http.MethodDelete, "/api/v1/clinical/nutrition-packages/"+pkgID, token, companyID, merchantID, nil)
+		if rec.Code != http.StatusNoContent {
+			t.Fatalf("delete #%d = %d: %s", i, rec.Code, rec.Body.String())
+		}
+	}
+	// Snapshot utuh: package_id NULL, nama & angka tetap.
+	var pkgAny *string
+	var pkgName, kind string
+	var val string
+	if err := pool.QueryRow(ctx, `SELECT package_id::text, package_name, kind FROM clinical.nutrition_order_package WHERE id = $1`, opID).
+		Scan(&pkgAny, &pkgName, &kind); err != nil {
+		t.Fatalf("re-read order_package: %v", err)
+	}
+	if pkgAny != nil || pkgName != "Paket Snapshot" || kind != "mpasi" {
+		t.Fatalf("snapshot = %v/%s/%s, want NULL/Paket Snapshot/mpasi", pkgAny, pkgName, kind)
+	}
+	if err := pool.QueryRow(ctx, `SELECT value_per_day::text FROM clinical.nutrition_order_package_nutrient
+		WHERE order_package_id = $1 AND nutrient_code = 'energi'`, opID).Scan(&val); err != nil {
+		t.Fatalf("re-read nutrient snapshot: %v", err)
+	}
+	if val != "178.500" {
+		t.Fatalf("nutrient snapshot = %s, want 178.500", val)
+	}
+}
+
+// TestNutritionPackageForbidden403 — user tanpa clinical.nutrition.write → 403.
+func TestNutritionPackageForbidden403(t *testing.T) {
+	ctx := context.Background()
+	pool := newTestPostgresPool(t, ctx)
+	router := newTestRouter(t, ctx, pool)
+	companyID, merchantID, _ := seedPackageFixture(t, ctx, pool, router, "pkgforb")
+	none := cfSeedUserWithPerms(t, ctx, pool, router, companyID, merchantID, "gz.pkg.noperm")
+
+	rec, _ := cfDo(t, router, http.MethodPost, "/api/v1/clinical/nutrition-packages", none, companyID, merchantID, packageCreateBody())
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("create no-perm = %d, want 403", rec.Code)
+	}
+	rec, _ = cfDo(t, router, http.MethodGet, "/api/v1/clinical/nutrition-packages", none, companyID, merchantID, nil)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("list no-perm = %d, want 403", rec.Code)
+	}
+}
