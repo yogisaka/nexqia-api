@@ -51,3 +51,27 @@ VALUES (sqlc.arg('companyId'), sqlc.arg('merchantId'), sqlc.arg('foodItemId'),
 ON CONFLICT (merchant_id, food_item_id) DO UPDATE
 SET price = EXCLUDED.price, gram_per_unit = EXCLUDED.gram_per_unit,
     updated_by = EXCLUDED.updated_by;
+
+-- Target kebutuhan G2 Task 4 (spec §5.6; migrasi 000112 tabel ref.akg_group,
+-- ref.nutrient_requirement, ref.nutrient_requirement_increment, ref.mpasi_target).
+
+-- name: ListNutrientRequirements :many
+SELECT group_key, nutrient_code, value FROM ref.nutrient_requirement
+WHERE group_key = sqlc.arg('groupKey');
+
+-- name: ListNutrientRequirementIncrements :many
+SELECT condition_key, nutrient_code, value FROM ref.nutrient_requirement_increment
+WHERE condition_key = sqlc.arg('conditionKey');
+
+-- name: GetAkgGroupForAge :one
+SELECT group_key, label, age_min_months, age_max_months, gender, bb_ref_kg, tb_ref_cm
+FROM ref.akg_group
+WHERE age_min_months <= sqlc.arg('ageMonths')
+  AND (age_max_months IS NULL OR age_max_months >= sqlc.arg('ageMonths'))
+  AND (gender = 'u' OR gender = sqlc.arg('gender'))
+ORDER BY CASE gender WHEN 'u' THEN 1 ELSE 0 END, age_min_months DESC
+LIMIT 1;
+
+-- name: ListMpasiTargets :many
+SELECT band, age_min_months, age_max_months, energy_kcal, mmf_min, mdd_min, attribution
+FROM ref.mpasi_target ORDER BY age_min_months;
