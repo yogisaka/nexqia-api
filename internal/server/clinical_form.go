@@ -31,6 +31,9 @@ const (
 	// PermClinicalMidwiferyWrite — migration 000109 (kebidanan F1; view
 	// memakai PermClinicalRecordView existing — persis pola gizi).
 	PermClinicalMidwiferyWrite = "clinical.midwifery.write"
+	// PermMasterFoodCatalogView — migration 000112 (gizi G2; katalog pangan
+	// TKPI + harga item, plan 2026-11-28-gizi-stunting-g2 Task 2).
+	PermMasterFoodCatalogView = "master.food_catalog.view"
 )
 
 func RegisterClinicalRoutes(rg *gin.RouterGroup) {
@@ -61,6 +64,8 @@ func RegisterClinicalRoutes(rg *gin.RouterGroup) {
 	RegisterKebidananCareRoutes(rg)
 	// Imunisasi anak per jenjang (plan 2026-11-24-anak-a2-imunisasi Task 2).
 	RegisterImunisasiRoutes(rg)
+	// Gizi G2: katalog pangan TKPI list + detail (plan 2026-11-28 Task 2).
+	RegisterGiziCatalogRoutes(rg)
 }
 
 type clinicalSectionOption struct {
