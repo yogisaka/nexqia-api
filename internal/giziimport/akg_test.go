@@ -1,4 +1,4 @@
-package main
+package giziimport
 
 import (
 	"os"
@@ -18,9 +18,9 @@ const fixtureAkg = 6
 // (condition kosong) dan baris inkremen (kontrak Task 8).
 func TestAkgImportParsesFixtures(t *testing.T) {
 	dir := "testdata"
-	groups, err := parseGroupsFile(filepath.Join(dir, "groups.csv"))
+	groups, err := ParseGroupsFile(filepath.Join(dir, "groups.csv"))
 	if err != nil {
-		t.Fatalf("parseGroupsFile: %v", err)
+		t.Fatalf("ParseGroupsFile: %v", err)
 	}
 	if len(groups) != fixtureGroups {
 		t.Fatalf("groups: dapat %d baris, mau %d", len(groups), fixtureGroups)
@@ -29,9 +29,9 @@ func TestAkgImportParsesFixtures(t *testing.T) {
 		t.Errorf("group 1 salah: %+v", groups[0])
 	}
 
-	rows, err := parseAkgFile(filepath.Join(dir, "akg.csv"))
+	rows, err := ParseAkgFile(filepath.Join(dir, "akg.csv"))
 	if err != nil {
-		t.Fatalf("parseAkgFile: %v", err)
+		t.Fatalf("ParseAkgFile: %v", err)
 	}
 	if len(rows) != fixtureAkg {
 		t.Fatalf("akg: dapat %d baris, mau %d", len(rows), fixtureAkg)
@@ -42,7 +42,7 @@ func TestAkgImportParsesFixtures(t *testing.T) {
 		t.Errorf("baris dasar salah: %+v", rows[0])
 	}
 	// Baris inkremen kontrak: `,energi,300,hamil_t2`.
-	var incr *akgRow
+	var incr *AkgRow
 	for i := range rows {
 		if rows[i].Condition == "hamil_t2" {
 			incr = &rows[i]
@@ -72,7 +72,7 @@ func TestAkgImportRejectsInvalidRow(t *testing.T) {
 	if err := writeFixture(dir, "groups.csv", bad); err != nil {
 		t.Fatal(err)
 	}
-	_, err := parseGroupsFile(filepath.Join(dir, "groups.csv"))
+	_, err := ParseGroupsFile(filepath.Join(dir, "groups.csv"))
 	if err == nil || !strings.Contains(err.Error(), "baris 2") {
 		t.Fatalf("mau error baris 2 groups.csv (tb kosong), dapat %v", err)
 	}
@@ -81,7 +81,7 @@ func TestAkgImportRejectsInvalidRow(t *testing.T) {
 	if err := writeFixture(dir, "akg.csv", badAkg); err != nil {
 		t.Fatal(err)
 	}
-	_, err = parseAkgFile(filepath.Join(dir, "akg.csv"))
+	_, err = ParseAkgFile(filepath.Join(dir, "akg.csv"))
 	if err == nil || !strings.Contains(err.Error(), "baris 2") || !strings.Contains(err.Error(), "value kosong") {
 		t.Fatalf("mau error value kosong baris 2, dapat %v", err)
 	}
@@ -90,7 +90,7 @@ func TestAkgImportRejectsInvalidRow(t *testing.T) {
 	if err := writeFixture(dir, "groups.csv", badHeader); err != nil {
 		t.Fatal(err)
 	}
-	_, err = parseGroupsFile(filepath.Join(dir, "groups.csv"))
+	_, err = ParseGroupsFile(filepath.Join(dir, "groups.csv"))
 	if err == nil || !strings.Contains(err.Error(), "header harus") {
 		t.Fatalf("mau error header literal, dapat %v", err)
 	}
@@ -101,37 +101,46 @@ func TestAkgImportRejectsInvalidRow(t *testing.T) {
 // ref.nutrient_requirement (group_key, nutrient_code); PK increment
 // (condition_key, nutrient_code)); groups.csv = UPDATE bukan INSERT.
 func TestAkgImportSQLContract(t *testing.T) {
-	if !strings.HasPrefix(updateGroupSQL, "UPDATE ref.akg_group") {
-		t.Errorf("updateGroupSQL harus UPDATE ref.akg_group:\n%s", updateGroupSQL)
+	if !strings.HasPrefix(UpdateGroupSQL, "UPDATE ref.akg_group") {
+		t.Errorf("UpdateGroupSQL harus UPDATE ref.akg_group:\n%s", UpdateGroupSQL)
 	}
-	if !strings.Contains(insertRequirementSQL, "ON CONFLICT (group_key, nutrient_code) DO NOTHING") {
-		t.Errorf("insertRequirementSQL harus ON CONFLICT (group_key, nutrient_code) DO NOTHING:\n%s", insertRequirementSQL)
+	if !strings.Contains(InsertRequirementSQL, "ON CONFLICT (group_key, nutrient_code) DO NOTHING") {
+		t.Errorf("InsertRequirementSQL harus ON CONFLICT (group_key, nutrient_code) DO NOTHING:\n%s", InsertRequirementSQL)
 	}
-	if !strings.Contains(insertIncrementSQL, "ON CONFLICT (condition_key, nutrient_code) DO NOTHING") {
-		t.Errorf("insertIncrementSQL harus ON CONFLICT (condition_key, nutrient_code) DO NOTHING:\n%s", insertIncrementSQL)
+	if !strings.Contains(InsertIncrementSQL, "ON CONFLICT (condition_key, nutrient_code) DO NOTHING") {
+		t.Errorf("InsertIncrementSQL harus ON CONFLICT (condition_key, nutrient_code) DO NOTHING:\n%s", InsertIncrementSQL)
 	}
 	for i := 1; i <= 3; i++ {
-		if !strings.Contains(updateGroupSQL, "$"+string(rune('0'+i))) {
-			t.Errorf("updateGroupSQL tidak memuat $%d", i)
+		if !strings.Contains(UpdateGroupSQL, "$"+string(rune('0'+i))) {
+			t.Errorf("UpdateGroupSQL tidak memuat $%d", i)
 		}
-		if !strings.Contains(insertRequirementSQL, "$"+string(rune('0'+i))) {
-			t.Errorf("insertRequirementSQL tidak memuat $%d", i)
+		if !strings.Contains(InsertRequirementSQL, "$"+string(rune('0'+i))) {
+			t.Errorf("InsertRequirementSQL tidak memuat $%d", i)
 		}
-		if !strings.Contains(insertIncrementSQL, "$"+string(rune('0'+i))) {
-			t.Errorf("insertIncrementSQL tidak memuat $%d", i)
+		if !strings.Contains(InsertIncrementSQL, "$"+string(rune('0'+i))) {
+			t.Errorf("InsertIncrementSQL tidak memuat $%d", i)
 		}
 	}
-	for _, sql := range []string{updateGroupSQL, insertRequirementSQL, insertIncrementSQL} {
+	for _, sql := range []string{UpdateGroupSQL, InsertRequirementSQL, InsertIncrementSQL} {
 		if strings.Contains(sql, "$4") {
 			t.Errorf("SQL tidak boleh memuat $4:\n%s", sql)
 		}
 	}
 	// Header literal = kontrak lintas batas.
-	if groupsHeader != "group_key,bb_ref_kg,tb_ref_cm" {
-		t.Errorf("groupsHeader literal salah: %q", groupsHeader)
+	if GroupsHeader != "group_key,bb_ref_kg,tb_ref_cm" {
+		t.Errorf("GroupsHeader literal salah: %q", GroupsHeader)
 	}
-	if akgHeader != "group_key,nutrient_code,value,condition_key" {
-		t.Errorf("akgHeader literal salah: %q", akgHeader)
+	if AkgHeader != "group_key,nutrient_code,value,condition_key" {
+		t.Errorf("AkgHeader literal salah: %q", AkgHeader)
+	}
+}
+
+// TestAkgImportDryRunFixture menjalankan alur dry-run penuh (parse +
+// report, tanpa DB) atas fixture testdata (kontrak Task 6: dry-run
+// dataset baru dengan fixture testdata yang sudah ada).
+func TestAkgImportDryRunFixture(t *testing.T) {
+	if err := LoadAkgDryRun(filepath.Join("testdata")); err != nil {
+		t.Fatalf("LoadAkgDryRun: %v", err)
 	}
 }
 

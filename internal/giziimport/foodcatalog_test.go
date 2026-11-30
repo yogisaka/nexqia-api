@@ -1,4 +1,4 @@
-package main
+package giziimport
 
 import (
 	"os"
@@ -19,9 +19,9 @@ const fixtureNutrients = 12
 // CSV fixture testdata → baris terparse benar).
 func TestFoodCatalogImportParsesFixtures(t *testing.T) {
 	dir := filepath.Join("testdata")
-	items, err := parseItemsFile(filepath.Join(dir, "items.csv"))
+	items, err := ParseItemsFile(filepath.Join(dir, "items.csv"))
 	if err != nil {
-		t.Fatalf("parseItemsFile: %v", err)
+		t.Fatalf("ParseItemsFile: %v", err)
 	}
 	if len(items) != fixtureItems {
 		t.Fatalf("items: dapat %d baris, mau %d", len(items), fixtureItems)
@@ -39,15 +39,15 @@ func TestFoodCatalogImportParsesFixtures(t *testing.T) {
 		t.Errorf("item 5 salah: %+v", items[4])
 	}
 
-	nutrients, err := parseNutrientsFile(filepath.Join(dir, "nutrients.csv"))
+	nutrients, err := ParseNutrientsFile(filepath.Join(dir, "nutrients.csv"))
 	if err != nil {
-		t.Fatalf("parseNutrientsFile: %v", err)
+		t.Fatalf("ParseNutrientsFile: %v", err)
 	}
 	if len(nutrients) != fixtureNutrients {
 		t.Fatalf("nutrients: dapat %d baris, mau %d", len(nutrients), fixtureNutrients)
 	}
 	// Cari baris NULL (B1011/vitamin_c, value kosong) dan imputed (AR002/besi).
-	var nullRow, imputedRow *nutrientRow
+	var nullRow, imputedRow *NutrientRow
 	for i := range nutrients {
 		if nutrients[i].CodeItem == "B1011" && nutrients[i].NutrientCode == "vitamin_c" {
 			nullRow = &nutrients[i]
@@ -73,7 +73,7 @@ func TestFoodCatalogImportRejectsInvalidRow(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "items.csv"), []byte(bad), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	_, err := parseItemsFile(filepath.Join(dir, "items.csv"))
+	_, err := ParseItemsFile(filepath.Join(dir, "items.csv"))
 	if err == nil || !strings.Contains(err.Error(), "baris 2") || !strings.Contains(err.Error(), "gandum_bukan_enum") {
 		t.Fatalf("mau error menyebut baris 2 + kelompok invalid, dapat %v", err)
 	}
@@ -82,7 +82,7 @@ func TestFoodCatalogImportRejectsInvalidRow(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "nutrients.csv"), []byte(badNutr), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	_, err = parseNutrientsFile(filepath.Join(dir, "nutrients.csv"))
+	_, err = ParseNutrientsFile(filepath.Join(dir, "nutrients.csv"))
 	if err == nil || !strings.Contains(err.Error(), "baris 2") || !strings.Contains(err.Error(), "value_type") {
 		t.Fatalf("mau error value_type baris 2, dapat %v", err)
 	}
@@ -105,12 +105,12 @@ func TestFoodCatalogImportMPASIRule(t *testing.T) {
 		{"buah", 0, "buah_lain"},
 	}
 	for _, c := range cases {
-		got := mpasiFromCarotene(c.group, c.carotene)
+		got := MPASIFromCarotene(c.group, c.carotene)
 		if got != c.want {
-			t.Errorf("mpasiFromCarotene(%s, %v) = %q, mau %q", c.group, c.carotene, got, c.want)
+			t.Errorf("MPASIFromCarotene(%s, %v) = %q, mau %q", c.group, c.carotene, got, c.want)
 		}
 	}
-	// Mapping kelompok non-karoten lewat resolveMPASI (kolom CSV kosong).
+	// Mapping kelompok non-karoten lewat ResolveMPASI (kolom CSV kosong).
 	for _, c := range []struct{ group, want string }{
 		{"serealia", "pokok"},
 		{"umbi_berpati", "pokok"},
@@ -124,95 +124,104 @@ func TestFoodCatalogImportMPASIRule(t *testing.T) {
 		{"bumbu", ""},
 		{"minuman", ""},
 	} {
-		got, err := resolveMPASI(c.group, "", 0)
+		got, err := ResolveMPASI(c.group, "", 0)
 		if err != nil || got != c.want {
-			t.Errorf("resolveMPASI(%s) = %q (err %v), mau %q", c.group, got, err, c.want)
+			t.Errorf("ResolveMPASI(%s) = %q (err %v), mau %q", c.group, got, err, c.want)
 		}
 	}
 	// Kolom CSV eksplisit menang atas rule otomatis.
-	got, err := resolveMPASI("sayuran", "buah_lain", 9999)
+	got, err := ResolveMPASI("sayuran", "buah_lain", 9999)
 	if err != nil || got != "buah_lain" {
-		t.Errorf("resolveMPASI eksplisit = %q (err %v), mau buah_lain", got, err)
+		t.Errorf("ResolveMPASI eksplisit = %q (err %v), mau buah_lain", got, err)
 	}
 	// mpasi_group di luar enum ditolak.
-	if _, err := resolveMPASI("sayuran", "salad", 0); err == nil {
-		t.Errorf("resolveMPASI mpasi_group di luar enum harus error")
+	if _, err := ResolveMPASI("sayuran", "salad", 0); err == nil {
+		t.Errorf("ResolveMPASI mpasi_group di luar enum harus error")
 	}
 	// Karoten dihitung dari gabungan dua kode (3800 + 4080 = 7880).
-	car := caroteneByItem([]nutrientRow{
+	car := CaroteneByItem([]NutrientRow{
 		{CodeItem: "B1011", NutrientCode: "beta_karoten", Value: csvVal("3800.0")},
 		{CodeItem: "B1011", NutrientCode: "karoten_total", Value: csvVal("80.0")},
 		{CodeItem: "B1011", NutrientCode: "vitamin_c"}, // NULL diabaikan
 	})
 	if car["B1011"] != 3880.0 {
-		t.Errorf("caroteneByItem B1011 = %v, mau 3880", car["B1011"])
+		t.Errorf("CaroteneByItem B1011 = %v, mau 3880", car["B1011"])
 	}
 }
 
 // TestFoodCatalogImportDryRunPureParser: dry-run = murni parser tanpa DB —
 // jalankan alur parse+rule penuh pada fixture testdata tanpa DSN apa pun.
 func TestFoodCatalogImportDryRunPureParser(t *testing.T) {
-	nutrients, err := parseNutrientsFile(filepath.Join("testdata", "nutrients.csv"))
+	nutrients, err := ParseNutrientsFile(filepath.Join("testdata", "nutrients.csv"))
 	if err != nil {
-		t.Fatalf("parseNutrientsFile: %v", err)
+		t.Fatalf("ParseNutrientsFile: %v", err)
 	}
-	items, err := parseItemsFile(filepath.Join("testdata", "items.csv"))
+	items, err := ParseItemsFile(filepath.Join("testdata", "items.csv"))
 	if err != nil {
-		t.Fatalf("parseItemsFile: %v", err)
+		t.Fatalf("ParseItemsFile: %v", err)
 	}
-	carotene := caroteneByItem(nutrients)
+	carotene := CaroteneByItem(nutrients)
 	for _, it := range items {
-		mpasi, err := resolveMPASI(it.Group, it.MPASI, carotene[it.Code])
+		mpasi, err := ResolveMPASI(it.Group, it.MPASI, carotene[it.Code])
 		if err != nil {
-			t.Fatalf("resolveMPASI %s: %v", it.Code, err)
+			t.Fatalf("ResolveMPASI %s: %v", it.Code, err)
 		}
 		if it.MPASI != "" && mpasi != it.MPASI {
 			t.Errorf("kolom eksplisit harus dipertahankan: %s = %q, mau %q", it.Code, mpasi, it.MPASI)
 		}
 	}
 	// Kangkung (B1011, karoten 7880) otomatis → sayur_a; pisang → buah_lain.
-	if got := mpasiFromCarotene("sayuran", carotene["B1011"]); got != "sayur_a" {
+	if got := MPASIFromCarotene("sayuran", carotene["B1011"]); got != "sayur_a" {
 		t.Errorf("kangkung mpasi = %q, mau sayur_a", got)
 	}
-	if got := mpasiFromCarotene("buah", carotene["F1012"]); got != "buah_lain" {
+	if got := MPASIFromCarotene("buah", carotene["F1012"]); got != "buah_lain" {
 		t.Errorf("pisang mpasi = %q, mau buah_lain", got)
 	}
 }
 
 // csvVal membuat pointer nilai CSV untuk fixture test (bukan strPtr milik
-// main.go — nama itu dipakai mapping kelompok).
+// foodcatalog.go — nama itu dipakai mapping kelompok).
 func csvVal(s string) *string { return &s }
 
 // TestFoodCatalogImportSQLContract memin SQL insert: placeholder $1..$N,
 // urutan kolom kontrak, dan target ON CONFLICT idempoten.
 func TestFoodCatalogImportSQLContract(t *testing.T) {
-	if !strings.Contains(insertItemSQL, "ON CONFLICT (code, source_version) DO NOTHING") {
-		t.Errorf("insertItemSQL harus ON CONFLICT (code, source_version) DO NOTHING:\n%s", insertItemSQL)
+	if !strings.Contains(InsertItemSQL, "ON CONFLICT (code, source_version) DO NOTHING") {
+		t.Errorf("InsertItemSQL harus ON CONFLICT (code, source_version) DO NOTHING:\n%s", InsertItemSQL)
 	}
-	if !strings.Contains(insertValueSQL, "ON CONFLICT (food_item_id, nutrient_code, source_version) DO NOTHING") {
-		t.Errorf("insertValueSQL harus ON CONFLICT (food_item_id, nutrient_code, source_version) DO NOTHING:\n%s", insertValueSQL)
+	if !strings.Contains(InsertValueSQL, "ON CONFLICT (food_item_id, nutrient_code, source_version) DO NOTHING") {
+		t.Errorf("InsertValueSQL harus ON CONFLICT (food_item_id, nutrient_code, source_version) DO NOTHING:\n%s", InsertValueSQL)
 	}
 	for i := 1; i <= 11; i++ {
-		if !strings.Contains(insertItemSQL, "$"+strconv.Itoa(i)) {
-			t.Errorf("insertItemSQL tidak memuat $%d", i)
+		if !strings.Contains(InsertItemSQL, "$"+strconv.Itoa(i)) {
+			t.Errorf("InsertItemSQL tidak memuat $%d", i)
 		}
 	}
-	if strings.Contains(insertItemSQL, "$12") {
-		t.Errorf("insertItemSQL tidak boleh memuat $12")
+	if strings.Contains(InsertItemSQL, "$12") {
+		t.Errorf("InsertItemSQL tidak boleh memuat $12")
 	}
 	for i := 1; i <= 5; i++ {
-		if !strings.Contains(insertValueSQL, "$"+strconv.Itoa(i)) {
-			t.Errorf("insertValueSQL tidak memuat $%d", i)
+		if !strings.Contains(InsertValueSQL, "$"+strconv.Itoa(i)) {
+			t.Errorf("InsertValueSQL tidak memuat $%d", i)
 		}
 	}
-	if strings.Contains(insertValueSQL, "$6") {
-		t.Errorf("insertValueSQL tidak boleh memuat $6")
+	if strings.Contains(InsertValueSQL, "$6") {
+		t.Errorf("InsertValueSQL tidak boleh memuat $6")
 	}
 	// Header literal = kontrak lintas batas.
-	if itemsHeader != "code,nama,kelompok,kind,bdd,source_ref,name_latin,name_en,glossary,mpasi_group" {
-		t.Errorf("itemsHeader literal salah: %q", itemsHeader)
+	if ItemsHeader != "code,nama,kelompok,kind,bdd,source_ref,name_latin,name_en,glossary,mpasi_group" {
+		t.Errorf("ItemsHeader literal salah: %q", ItemsHeader)
 	}
-	if nutrHeader != "code_item,nutrient_code,value,value_type" {
-		t.Errorf("nutrHeader literal salah: %q", nutrHeader)
+	if NutrHeader != "code_item,nutrient_code,value,value_type" {
+		t.Errorf("NutrHeader literal salah: %q", NutrHeader)
+	}
+}
+
+// TestFoodCatalogImportDryRunFixture menjalankan alur dry-run penuh
+// (parse + report, tanpa DB) atas fixture testdata (kontrak Task 6:
+// dry-run dataset baru dengan fixture testdata yang sudah ada).
+func TestFoodCatalogImportDryRunFixture(t *testing.T) {
+	if err := LoadFoodCatalogDryRun(filepath.Join("testdata")); err != nil {
+		t.Fatalf("LoadFoodCatalogDryRun: %v", err)
 	}
 }

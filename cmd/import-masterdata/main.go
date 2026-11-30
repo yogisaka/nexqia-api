@@ -1,5 +1,6 @@
 // Command import-masterdata loads local master-data dumps (Kemendagri wilayah,
-// ISO 3166-1 citizenship) into terminology.* without any network access.
+// ISO 3166-1 citizenship, TKPI 2017 food catalog, AKG Permenkes 28/2019)
+// into terminology.* and ref.* without any network access.
 package main
 
 import (
@@ -11,8 +12,10 @@ import (
 	"io"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/yogisaka/nexqia-api/internal/giziimport"
 	"github.com/yogisaka/nexqia-api/internal/termimport"
 )
 
@@ -26,6 +29,10 @@ type datasetSpec struct {
 	source  string
 	defFile string
 	preLoad func(res termimport.ParseResult)
+	// giziLoad != nil menandai dataset gizi (katalog pangan / AKG):
+	// defFile = direktori CSV, load via internal/giziimport, bukan
+	// parser termimport + LoadConcepts.
+	giziLoad func(ctx context.Context, pool *pgxpool.Pool, dir string, activate bool) error
 }
 
 var datasets = map[string]datasetSpec{
@@ -51,11 +58,39 @@ var datasets = map[string]datasetSpec{
 		defFile: "data-import/iso3166-1.json",
 		preLoad: reportCitizenship,
 	},
+	"food-catalog": {
+		name:    giziimport.SourceName,
+		uri:     giziimport.SourceURL,
+		version: giziimport.DefSourceVer,
+		license: "Tabel Komposisi Pangan Indonesia 2017 (Kemenkes RI)",
+		attrib:  giziimport.SourceAttrib,
+		source:  giziimport.SourceURL,
+		defFile: "data-import/food-catalog",
+		giziLoad: func(ctx context.Context, pool *pgxpool.Pool, dir string, activate bool) error {
+			return giziimport.LoadFoodCatalog(ctx, pool, dir, giziimport.FoodCatalogOpts{
+				SourceVersion: giziimport.DefSourceVer,
+				DownloadedAt:  time.Now(),
+				Activate:      activate,
+			})
+		},
+	},
+	"akg": {
+		name:    "akg-permenkes-28-2019",
+		uri:     "urn:permenkes:28:2019",
+		version: "permenkes-28-2019",
+		license: "Permenkes 28/2019 (Peraturan Menteri Kesehatan RI)",
+		attrib:  "Angka Kecukupan Gizi yang Dianjurkan bagi Penduduk Indonesia, Permenkes No. 28 Tahun 2019",
+		source:  "https://permenkes.go.id",
+		defFile: "data-import/akg",
+		giziLoad: func(ctx context.Context, pool *pgxpool.Pool, dir string, activate bool) error {
+			return giziimport.LoadAkg(ctx, pool, dir, activate)
+		},
+	},
 }
 
 func usage(fs *flag.FlagSet) {
-	fmt.Fprintln(os.Stderr, "usage: import-masterdata <dataset> [--file <path>] [--dry-run]")
-	fmt.Fprintln(os.Stderr, "datasets: wilayah, citizenship")
+	fmt.Fprintln(os.Stderr, "usage: import-masterdata <dataset> [--file <path>] [--dry-run] [--activate]")
+	fmt.Fprintln(os.Stderr, "datasets: wilayah, citizenship, food-catalog, akg")
 	if fs != nil {
 		fs.PrintDefaults()
 	}
@@ -78,6 +113,7 @@ func run() error {
 	fs := flag.NewFlagSet("import-masterdata", flag.ContinueOnError)
 	file := fs.String("file", "", "read the dump from this local path (default: per-dataset path under data-import/)")
 	dryRun := fs.Bool("dry-run", false, "run everything, roll back the transaction")
+	activate := fs.Bool("activate", false, "activate the edition after load (food-catalog / akg only)")
 	if err := fs.Parse(os.Args[2:]); err != nil {
 		usage(fs)
 		os.Exit(2)
@@ -95,6 +131,35 @@ func run() error {
 	if _, err := os.Stat(path); err != nil {
 		fmt.Fprintf(os.Stderr, "file tidak ditemukan: %s\n", path)
 		os.Exit(1)
+	}
+
+	ctx := context.Background()
+	url := os.Getenv("DATABASE_URL")
+
+	// Dataset gizi: dry-run = parser murni (tanpa DB), selain itu load
+	// via internal/giziimport dengan flag --activate.
+	if spec.giziLoad != nil {
+		if *dryRun {
+			if dataset == "akg" {
+				return giziimport.LoadAkgDryRun(path)
+			}
+			return giziimport.LoadFoodCatalogDryRun(path)
+		}
+		if url == "" {
+			fmt.Fprintln(os.Stderr, "DATABASE_URL is not set")
+			os.Exit(2)
+		}
+		pool, err := pgxpool.New(ctx, url)
+		if err != nil {
+			return err
+		}
+		defer pool.Close()
+		return spec.giziLoad(ctx, pool, path, *activate)
+	}
+
+	// Dataset terminology lama: --activate tidak berarti.
+	if *activate {
+		fmt.Fprintln(os.Stderr, ignoredActivateMsg(dataset))
 	}
 
 	f, err := os.Open(path)
@@ -116,8 +181,6 @@ func run() error {
 		spec.preLoad(res)
 	}
 
-	ctx := context.Background()
-	url := os.Getenv("DATABASE_URL")
 	if url == "" {
 		fmt.Fprintln(os.Stderr, "DATABASE_URL is not set")
 		os.Exit(2)
@@ -147,6 +210,12 @@ func run() error {
 		fmt.Println("skipped:", line)
 	}
 	return nil
+}
+
+// ignoredActivateMsg menghasilkan catatan stderr saat --activate dipakai
+// untuk dataset tanpa edisi (string kosong = tidak perlu catatan).
+func ignoredActivateMsg(dataset string) string {
+	return "catatan: --activate diabaikan untuk dataset " + dataset + " (tanpa edisi)"
 }
 
 // reportWilayah prints per-level counts (by digit length without dots:

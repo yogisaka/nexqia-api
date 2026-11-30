@@ -1,0 +1,13 @@
+code_item,nutrient_code,value,value_type
+AR001,energi,357.0,analytical
+AR001,protein,6.8,analytical
+AR001,lemak,0.7,analytical
+AR001,karbohidrat,78.9,analytical
+AR002,energi,353.0,analytical
+AR002,protein,7.5,analytical
+AR002,besi,2.9,imputed
+B1011,energi,29.0,analytical
+B1011,beta_karoten,3800.0,analytical
+B1011,karoten_total,4080.0,analytical
+B1011,vitamin_c,,analytical
+F1012,energi,92.0,imputed
