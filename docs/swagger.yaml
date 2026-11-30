@@ -16,6 +16,13 @@ definitions:
     required:
     - item_id
     type: object
+  server.addOrderPackageRequest:
+    properties:
+      package_id:
+        type: string
+      servings_per_day:
+        type: number
+    type: object
   server.addRolePermissionRequest:
     properties:
       permission_id:
@@ -204,6 +211,19 @@ definitions:
         type: boolean
       new_pregnancy:
         $ref: '#/definitions/server.newPregnancyRequest'
+    type: object
+  server.computePackageRequest:
+    properties:
+      age_months:
+        type: integer
+      condition:
+        type: string
+      gender:
+        type: string
+      profile:
+        type: string
+      servings_per_day:
+        type: number
     type: object
   server.consentInput:
     properties:
@@ -721,6 +741,17 @@ definitions:
     - admission_id
     - diet_type_id
     - route
+    type: object
+  server.createOrderTargetOverrideRequest:
+    properties:
+      kind:
+        type: string
+      nutrient_code:
+        type: string
+      reason:
+        type: string
+      value:
+        type: number
     type: object
   server.createPayerRequest:
     properties:
@@ -1534,6 +1565,28 @@ definitions:
         type: string
     required:
     - hpht
+    type: object
+  server.nutritionPackageItemRequest:
+    properties:
+      code:
+        type: string
+      grams:
+        type: number
+    type: object
+  server.nutritionPackageRequest:
+    properties:
+      expected_row_version:
+        type: integer
+      items:
+        items:
+          $ref: '#/definitions/server.nutritionPackageItemRequest'
+        type: array
+      kind:
+        type: string
+      name:
+        type: string
+      notes:
+        type: string
     type: object
   server.openedContainerRequest:
     properties:
@@ -5493,6 +5546,157 @@ paths:
       summary: Create a diet type in the merchant catalog
       tags:
       - clinical
+  /clinical/food-items:
+    get:
+      parameters:
+      - description: Active merchant UUID
+        in: header
+        name: X-Merchant-ID
+        required: true
+        type: string
+      - description: Search name or code
+        in: query
+        name: search
+        type: string
+      - description: Food group code
+        in: query
+        name: group
+        type: string
+      - description: Kind (R=bahan, P=olahan)
+        in: query
+        name: kind
+        type: string
+      - description: Page size (default 20, max 100)
+        in: query
+        name: limit
+        type: integer
+      - description: Page offset
+        in: query
+        name: offset
+        type: integer
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+      security:
+      - BearerAuth: []
+      summary: List food catalog items (active edition)
+      tags:
+      - clinical
+  /clinical/food-items/{code}:
+    get:
+      parameters:
+      - description: Active merchant UUID
+        in: header
+        name: X-Merchant-ID
+        required: true
+        type: string
+      - description: Food item code
+        in: path
+        name: code
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Get a food catalog item detail (active edition)
+      tags:
+      - clinical
+  /clinical/food-items/{code}/price:
+    put:
+      parameters:
+      - description: Active merchant UUID
+        in: header
+        name: X-Merchant-ID
+        required: true
+        type: string
+      - description: Food item code
+        in: path
+        name: code
+        required: true
+        type: string
+      - description: '{\'
+        in: body
+        name: body
+        required: true
+        schema:
+          type: object
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Upsert merchant food price (per tenant)
+      tags:
+      - clinical
+  /clinical/food-requirements:
+    get:
+      parameters:
+      - description: Active merchant UUID
+        in: header
+        name: X-Merchant-ID
+        required: true
+        type: string
+      - description: Profil gizi (dewasa|lansia|bumil|menyusui|balita|anak)
+        in: query
+        name: profile
+        required: true
+        type: string
+      - description: Usia dalam bulan
+        in: query
+        name: age_months
+        required: true
+        type: integer
+      - description: m|f|u
+        in: query
+        name: gender
+        required: true
+        type: string
+      - description: hamil_t1..menyusui_6_12
+        in: query
+        name: condition
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Resolve target kebutuhan gizi (AKG + inkremen + MPASI band)
+      tags:
+      - clinical
   /clinical/form-templates:
     get:
       parameters:
@@ -6317,6 +6521,26 @@ paths:
       summary: Record one USG examination of a pregnancy episode
       tags:
       - clinical
+  /clinical/mpasi-target:
+    get:
+      parameters:
+      - description: Active merchant UUID
+        in: header
+        name: X-Merchant-ID
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+      security:
+      - BearerAuth: []
+      summary: List 3 band MPASI (Buku KIA) — sumber tunggal MMF Band FE
+      tags:
+      - clinical
   /clinical/nutrition-cycle/{id}/close:
     post:
       consumes:
@@ -6704,6 +6928,34 @@ paths:
       tags:
       - clinical
   /clinical/nutrition-orders/{id}:
+    get:
+      parameters:
+      - description: Active merchant UUID
+        in: header
+        name: X-Merchant-ID
+        required: true
+        type: string
+      - description: Nutrition order UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Get a nutrition order with snapshot packages, grand totals and target
+      tags:
+      - clinical
     patch:
       consumes:
       - application/json
@@ -6747,6 +6999,349 @@ paths:
       - BearerAuth: []
       summary: Revise a nutrition order (optimistic locking; active -> completed|cancelled
         only)
+      tags:
+      - clinical
+  /clinical/nutrition-orders/{id}/packages:
+    post:
+      consumes:
+      - application/json
+      parameters:
+      - description: Active merchant UUID
+        in: header
+        name: X-Merchant-ID
+        required: true
+        type: string
+      - description: Nutrition order UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Package + servings per day
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/server.addOrderPackageRequest'
+      produces:
+      - application/json
+      responses:
+        "201":
+          description: Created
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Attach a nutrition package to an order (snapshot name/kind/nutrients)
+      tags:
+      - clinical
+  /clinical/nutrition-orders/{id}/packages/{rowId}:
+    delete:
+      parameters:
+      - description: Active merchant UUID
+        in: header
+        name: X-Merchant-ID
+        required: true
+        type: string
+      - description: Nutrition order UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Order package row UUID
+        in: path
+        name: rowId
+        required: true
+        type: string
+      responses:
+        "204":
+          description: No Content
+      security:
+      - BearerAuth: []
+      summary: Remove a package row from an order (snapshot cascade-deleted)
+      tags:
+      - clinical
+  /clinical/nutrition-orders/{id}/target-overrides:
+    post:
+      consumes:
+      - application/json
+      parameters:
+      - description: Active merchant UUID
+        in: header
+        name: X-Merchant-ID
+        required: true
+        type: string
+      - description: Nutrition order UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Override data
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/server.createOrderTargetOverrideRequest'
+      produces:
+      - application/json
+      responses:
+        "201":
+          description: Created
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "409":
+          description: Conflict
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Create a target override/exception for an order (reason mandatory)
+      tags:
+      - clinical
+  /clinical/nutrition-orders/{id}/target-overrides/{overrideId}:
+    delete:
+      parameters:
+      - description: Active merchant UUID
+        in: header
+        name: X-Merchant-ID
+        required: true
+        type: string
+      - description: Nutrition order UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Override UUID
+        in: path
+        name: overrideId
+        required: true
+        type: string
+      responses:
+        "204":
+          description: No Content
+      security:
+      - BearerAuth: []
+      summary: Remove a target override/exception from an order
+      tags:
+      - clinical
+  /clinical/nutrition-packages:
+    get:
+      parameters:
+      - description: Active merchant UUID
+        in: header
+        name: X-Merchant-ID
+        required: true
+        type: string
+      - description: Search name
+        in: query
+        name: search
+        type: string
+      - description: Kind (menu_ranap|pmt|mpasi)
+        in: query
+        name: kind
+        type: string
+      - description: Page size (default 20, max 100)
+        in: query
+        name: limit
+        type: integer
+      - description: Page offset
+        in: query
+        name: offset
+        type: integer
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+      security:
+      - BearerAuth: []
+      summary: List nutrition packages of the merchant
+      tags:
+      - clinical
+    post:
+      consumes:
+      - application/json
+      parameters:
+      - description: Active merchant UUID
+        in: header
+        name: X-Merchant-ID
+        required: true
+        type: string
+      - description: Package data
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/server.nutritionPackageRequest'
+      produces:
+      - application/json
+      responses:
+        "201":
+          description: Created
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "409":
+          description: Conflict
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Create a nutrition package (formulasi paket) with its items
+      tags:
+      - clinical
+  /clinical/nutrition-packages/{id}:
+    delete:
+      parameters:
+      - description: Active merchant UUID
+        in: header
+        name: X-Merchant-ID
+        required: true
+        type: string
+      - description: Package UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      responses:
+        "204":
+          description: No Content
+      security:
+      - BearerAuth: []
+      summary: Delete a nutrition package (order snapshots stay intact via SET NULL)
+      tags:
+      - clinical
+    get:
+      parameters:
+      - description: Active merchant UUID
+        in: header
+        name: X-Merchant-ID
+        required: true
+        type: string
+      - description: Package UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Get a nutrition package detail with items (+ price when present)
+      tags:
+      - clinical
+    patch:
+      consumes:
+      - application/json
+      parameters:
+      - description: Active merchant UUID
+        in: header
+        name: X-Merchant-ID
+        required: true
+        type: string
+      - description: Package UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Full replacement
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/server.nutritionPackageRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "409":
+          description: Conflict
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Replace a nutrition package (replace-set items; optimistic locking)
+      tags:
+      - clinical
+  /clinical/nutrition-packages/{id}/compute:
+    post:
+      consumes:
+      - application/json
+      parameters:
+      - description: Active merchant UUID
+        in: header
+        name: X-Merchant-ID
+        required: true
+        type: string
+      - description: Package UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Target profile
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/server.computePackageRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Compute package totals, %AKG, MDD/MMF and cost (preview live)
       tags:
       - clinical
   /clinical/patient-summary:
@@ -15122,6 +15717,10 @@ paths:
       - description: Filter by code or name
         in: query
         name: q
+        type: string
+      - description: all | priced | missing (price presence on this list)
+        in: query
+        name: source
         type: string
       - description: Page size
         in: query
