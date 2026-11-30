@@ -74,10 +74,42 @@ cp .env.example .env
 make migrate-up
 make sync-runtime-password   # syncs app_runtime's DB password to APP_RUNTIME_PASSWORD in .env
 make seed
-make run       # or `make dev` for hot reload via air
 ```
 
-Server listens on `HTTP_PORT` (default `8080`), routes under `/api/v1`.
+### Master data imports (one-time, after setup)
+
+All import commands load `.env` automatically and are idempotent (`ON CONFLICT DO NOTHING`). Add `--dry-run` to validate without touching the DB.
+
+```bash
+# Terminology & reference data (required)
+make import-masterdata ARGS="wilayah"          # Kemendagri region codes (provinsi→desa)
+make import-masterdata ARGS="citizenship"      # ISO 3166-1 countries
+make import-growth-curve                       # WHO growth curves (CSV under data-import/growth-curve/)
+make bootstrap-platform-admin                  # create the initial platform admin user
+
+# Nutrition (gizi module)
+make import-masterdata ARGS="akg"              # AKG Permenkes 28/2019 (data-import/akg/)
+make import-masterdata ARGS="food-catalog --file data-import/tkpi-serealia --activate"
+#   ↑ food-catalog loads a DIRECTORY of items.csv + nutrients.csv. data-import/tkpi-*
+#     holds the full TKPI 2017 catalog, one directory per food group (13 groups,
+#     ±1150 items): serealia, b2-umbi, b2-kacang, sayuran, buah, daging, ikan,
+#     telur, susu, lemak, gula, bumbu, minuman. Use --activate only ONCE (first
+#     directory); data-import/food-catalog/ is a small format example.
+```
+
+### Run
+
+**Development:**
+
+```bash
+make run       # go run ./cmd/api
+# or
+make dev       # hot reload via air
+```
+
+Server listens on `HTTP_PORT` (default `8080`), routes under `/api/v1`. After changing SQL queries or HTTP handler comments, regenerate with `make sqlc-generate` / `make swag-generate` (OpenAPI output goes to `docs/`).
+
+**Production:** see [Deployment](#deployment).
 
 ### Makefile targets
 
@@ -88,7 +120,11 @@ Server listens on `HTTP_PORT` (default `8080`), routes under `/api/v1`.
 | `make migrate-up` / `make migrate-down` | apply / roll back one migration, using `DATABASE_URL` (owner role, not `app_runtime`) |
 | `make sync-runtime-password` | sync the `app_runtime` role's DB password to `APP_RUNTIME_PASSWORD` in `.env` — run once after `migrate-up`, and again whenever that value changes |
 | `make seed` | run `seed/001_core_seed.sql` (roles, permissions, dev fixtures) |
+| `make import-masterdata ARGS="..."` | load master-data dumps into `terminology.*`/`ref.*` — datasets: `wilayah`, `citizenship`, `food-catalog`, `akg`; flags: `--file <path>` (default per-dataset path under `data-import/`; for `food-catalog` this is a **directory** of CSVs), `--dry-run`, `--activate` |
+| `make import-growth-curve` | load WHO growth-curve CSVs (`data-import/growth-curve/`) into `ref.growth_curve` |
+| `make bootstrap-platform-admin` | create the initial platform admin user |
 | `make sqlc-generate` | regenerate `internal/db/sqlcgen` from `internal/db/queries/*.sql` |
+| `make swag-generate` | regenerate OpenAPI docs (`docs/`) from handler annotations |
 | `make test` | `go test ./... -short` |
 | `make test-integration` | builds the `.docker/postgres-test` image, runs `go test ./... -tags=integration` (uses testcontainers) |
 | `make lint` | `golangci-lint run` |
@@ -217,7 +253,27 @@ The queue pipeline (`pendaftaran` → `perawat` → `dokter`) is a fixed Go slic
 
 ## Deployment
 
-`deploy/docker-compose.yml` + `deploy/nginx.conf.template` describe the production layout: the API container talks to `pgbouncer` and `redis` over an external Docker network (`nexqia_net`), fronted by an nginx reverse proxy. See `deploy/.env.example` for required compose-level env vars, and the [`nexqia`](https://github.com/yogisaka/nexqia) repo for the full branching/deploy flow.
+The production image is a distroless static binary built by the repo-root `Dockerfile`:
+
+```bash
+docker build --build-arg VERSION=$(git describe --tags) -t ghcr.io/<org>/nexqia-api:<tag> .
+docker push ghcr.io/<org>/nexqia-api:<tag>
+```
+
+Runtime layout (see `deploy/docker-compose.yml` + `deploy/nginx.conf.template`): the API container joins the external Docker network `nexqia_net` (created by the infrastructure compose in the [`nexqia`](https://github.com/yogisaka/nexqia) repo's `infra/` folder — Postgres + pgbouncer + Redis), talks to `pgbouncer` and `redis` over that network, and is fronted by an nginx reverse proxy on `127.0.0.1:8080`.
+
+Bring-up order on the server:
+
+```bash
+# 1. infrastructure up (creates nexqia_net): see nexqia repo infra/docker-compose.deploy.yml
+# 2. apply migrations + seed + master-data imports from a machine with DATABASE_URL
+#    (make migrate-up, make sync-runtime-password, make seed, see "Master data imports" above)
+# 3. API container:
+cp deploy/.env.example deploy/.env   # POSTGRES_DB, APP_RUNTIME_PASSWORD, REDIS_PASSWORD, GITHUB_USERNAME, API_VERSION
+docker compose -f deploy/docker-compose.yml up -d
+```
+
+The API container never holds `DATABASE_URL`/owner credentials — it connects as the read/write `app_runtime` role only. See `deploy/.env.example` for required compose-level env vars, and the [`nexqia`](https://github.com/yogisaka/nexqia) repo for the full branching/deploy flow.
 
 ## Further reading
 
