@@ -1088,14 +1088,17 @@ func ComputeNutritionPackageHandler(c *gin.Context) {
 	} else {
 		costOut = gin.H{"partial": false, "total": math.Round(cost*servings*100) / 100}
 	}
-	c.JSON(http.StatusOK, gin.H{
+	// Konvensi repo: sukses ter-envelope {"data": ...} — apiFetch FE membaca
+	// body.data (apiClient.ts). Compute Task 5 API sempat telanjang → panel
+	// total/MDD FE kosong (gate G2 percobaan 7).
+	c.JSON(http.StatusOK, gin.H{"data": gin.H{
 		"totals":       totals,
 		"target_group": group["group_key"],
 		"targets":      targetList,
 		"percentages":  percentages,
 		"mpasi":        mpasiOut,
 		"cost":         costOut,
-	})
+	}})
 }
 
 // --- Preskripsi multi-paket + override G2 Task 6 (spec §5.2 #11-13, §6;

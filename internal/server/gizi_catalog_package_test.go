@@ -129,6 +129,12 @@ func TestNutritionPackageCreateAndCompute(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("compute = %d: %s", rec.Code, rec.Body.String())
 	}
+	// Konvensi repo: sukses ter-envelope {"data": ...} (apiFetch FE baca body.data).
+	data, okData := resp["data"].(map[string]any)
+	if !okData {
+		t.Fatalf("compute tanpa envelope data: %v", resp)
+	}
+	resp = data
 	if resp["target_group"] != "bayi_6_11" {
 		t.Fatalf("target_group = %v", resp["target_group"])
 	}
