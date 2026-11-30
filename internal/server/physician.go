@@ -19,6 +19,9 @@ import (
 // 2026-09-16-v1-operations-antrian-jadwal-design.md §2.
 const PermPhysicianManage = "core.physician.manage"
 
+// PermPhysicianView guards READ-ONLY listing of dokter (dropdown operasional).
+const PermPhysicianView = "core.physician.view"
+
 func RegisterPhysicianRoutes(rg *gin.RouterGroup) {
 	rg.POST("/physicians", CreatePhysicianHandler)
 	rg.GET("/merchants/:id/physicians", ListPhysiciansHandler)
@@ -162,7 +165,7 @@ func ListPhysiciansHandler(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid id"})
 		return
 	}
-	if !RequirePermissionForMerchant(c, PermPhysicianManage, merchantID) {
+	if !RequireAnyPermissionForMerchant(c, merchantID, PermPhysicianManage, PermPhysicianView) {
 		return
 	}
 	limit, offset := paginationParams(c)

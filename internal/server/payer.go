@@ -64,7 +64,7 @@ func ListPayersHandler(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid id"})
 		return
 	}
-	if !RequirePermissionForMerchant(c, PermTariffManage, merchantID) {
+	if !RequireAnyPermissionForMerchant(c, merchantID, PermTariffManage, PermTariffView) {
 		return
 	}
 	limit, offset := paginationParams(c)

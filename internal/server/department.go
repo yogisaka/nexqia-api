@@ -19,6 +19,10 @@ import (
 // 2026-09-15-v1-rajal-poliumum-scope-design.md.
 const PermDepartmentManage = "core.department.manage"
 
+// PermDepartmentView guards READ-ONLY listing of poli/departemen (dropdown operasional).
+// Mutasi tetap PermDepartmentManage — lihat spec 2026-11-29-master-data-view-permission §4.2.
+const PermDepartmentView = "core.department.view"
+
 // RegisterDepartmentRoutes wires core.department CRUD (docs/07-core-ddl.md §6
 // "Master Data fasilitas"). List/create use RequirePermission (checked against
 // X-Merchant-ID header); get/update/delete on an existing department use
@@ -102,7 +106,7 @@ func ListDepartmentsHandler(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid id"})
 		return
 	}
-	if !RequirePermissionForMerchant(c, PermDepartmentManage, merchantID) {
+	if !RequireAnyPermissionForMerchant(c, merchantID, PermDepartmentManage, PermDepartmentView) {
 		return
 	}
 	limit, offset := paginationParams(c)

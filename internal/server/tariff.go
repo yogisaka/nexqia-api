@@ -17,6 +17,9 @@ import (
 // permission across all three, matching PermPersonManage/PermDepartmentManage.
 const PermTariffManage = "core.tariff.manage"
 
+// PermTariffView guards READ-ONLY listing of penjamin/katalog (dropdown operasional).
+const PermTariffView = "core.tariff.view"
+
 // RegisterTariffRoutes wires the tariff engine's 3 tables. Same permission-scoping
 // convention as department.go: create/list use RequirePermission (X-Merchant-ID
 // header), get/update/delete on an existing resource use RequirePermissionForMerchant
