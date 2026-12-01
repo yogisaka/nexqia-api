@@ -60,6 +60,11 @@ func ListDuplicateCandidatesHandler(c *gin.Context) {
 		respondInternalError(c, err)
 		return
 	}
+	total, err := q.CountDuplicateCandidates(c.Request.Context(), AuthCompanyID(c))
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
 	items := make([]gin.H, 0, len(rows))
 	for _, r := range rows {
 		score, _ := r.Score.(int32)
@@ -73,7 +78,7 @@ func ListDuplicateCandidatesHandler(c *gin.Context) {
 			"note":     r.Note,
 		})
 	}
-	c.JSON(http.StatusOK, gin.H{"data": items, "meta": gin.H{"limit": limit, "offset": offset}})
+	c.JSON(http.StatusOK, gin.H{"data": items, "meta": gin.H{"limit": limit, "offset": offset, "total": total}})
 }
 
 // CheckNewPatientDuplicatesHandler godoc

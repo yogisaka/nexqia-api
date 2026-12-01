@@ -60,9 +60,18 @@ func TestPersonDuplicate_Candidates(t *testing.T) {
 		}
 		var out struct {
 			Data []map[string]any `json:"data"`
+			Meta struct {
+				Limit  int64 `json:"limit"`
+				Offset int64 `json:"offset"`
+				Total  int64 `json:"total"`
+			} `json:"meta"`
 		}
 		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
 			t.Fatalf("decode duplicates: %v", err)
+		}
+		// Fixture: 2 candidate pairs (Siti×Siti same_nik=100, Rina×Rina phone_name=70).
+		if out.Meta.Total != 2 {
+			t.Fatalf("meta.total = %d, want 2", out.Meta.Total)
 		}
 		return out.Data
 	}

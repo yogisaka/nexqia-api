@@ -35,6 +35,29 @@ WHERE p.score IS NOT NULL AND COALESCE(d.status, '') NOT IN ('dismissed', 'merge
 ORDER BY (d.status = 'requested') DESC NULLS LAST, p.score DESC, a.full_name
 LIMIT sqlc.arg('row_limit') OFFSET sqlc.arg('row_offset');
 
+-- name: CountDuplicateCandidates :one
+-- Mirror WHERE ListDuplicateCandidates (tanpa limit/offset) untuk meta.total (pola CountIncidents).
+WITH live AS (
+    SELECT p.id, p.medical_record_no, p.full_name, p.birth_date, p.gender, p.phone, p.address, p.nik_search_hash, p.created_at
+    FROM core.person p WHERE p.company_id = sqlc.arg('company_id')::uuid AND p.deleted_at IS NULL
+), pairs AS (
+    SELECT a.id AS a_id, b.id AS b_id,
+        CASE
+            WHEN a.nik_search_hash IS NOT NULL AND a.nik_search_hash = b.nik_search_hash THEN 100
+            WHEN a.birth_date = b.birth_date AND a.gender = b.gender AND similarity(a.full_name, b.full_name) >= 0.5 THEN 80
+            WHEN a.phone IS NOT NULL AND a.phone <> '' AND a.phone = b.phone AND similarity(a.full_name, b.full_name) >= 0.5 THEN 70
+            WHEN a.birth_date = b.birth_date AND a.address IS NOT NULL AND b.address IS NOT NULL AND similarity(a.address, b.address) >= 0.5 THEN 40
+        END AS score
+    FROM live a JOIN live b ON a.id < b.id
+     AND (a.nik_search_hash = b.nik_search_hash OR a.birth_date = b.birth_date OR (a.phone <> '' AND a.phone = b.phone))
+)
+SELECT COUNT(*)::bigint
+FROM pairs p
+JOIN live a ON a.id = p.a_id
+JOIN live b ON b.id = p.b_id
+LEFT JOIN core.person_duplicate_pair d ON d.person_a_id = p.a_id AND d.person_b_id = p.b_id
+WHERE p.score IS NOT NULL AND COALESCE(d.status, '') NOT IN ('dismissed', 'merged');
+
 -- name: CheckNewPatientDuplicates :many
 SELECT id, medical_record_no, full_name, birth_date, gender,
     CASE
