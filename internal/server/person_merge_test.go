@@ -267,6 +267,27 @@ func TestPersonMerge_FullFlow(t *testing.T) {
 	} else if logs := mergeRespList(t, rec); len(logs) != 1 {
 		t.Fatalf("person merge-logs expected 1 row, got %s", rec.Body.String())
 	}
+
+	// Global list carries meta.total from a separate COUNT (fixture: exactly
+	// one merge log row was created above).
+	rec2 := accountRequest(router, http.MethodGet, "/api/v1/persons/merge-logs", token, companyID, merchantID, nil)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("GET merge-logs expected 200, got %d: %s", rec2.Code, rec2.Body.String())
+	}
+	var out struct {
+		Data []map[string]any `json:"data"`
+		Meta struct {
+			Limit  int64 `json:"limit"`
+			Offset int64 `json:"offset"`
+			Total  int64 `json:"total"`
+		} `json:"meta"`
+	}
+	if err := json.Unmarshal(rec2.Body.Bytes(), &out); err != nil {
+		t.Fatalf("decode merge-logs: %v", err)
+	}
+	if out.Meta.Total != 1 || len(out.Data) != 1 {
+		t.Fatalf("merge-logs meta.total = %d, len(data) = %d, want 1: %s", out.Meta.Total, len(out.Data), rec2.Body.String())
+	}
 }
 
 // mergeGuardPair creates a compatible pair (one NIK, one without, same

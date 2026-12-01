@@ -566,11 +566,16 @@ func ListMergeLogsHandler(c *gin.Context) {
 		respondInternalError(c, err)
 		return
 	}
+	total, err := q.CountMergeLogs(c.Request.Context())
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
 	rows := make([]gin.H, 0, len(logs))
 	for _, l := range logs {
 		rows = append(rows, mergeLogJSON(l))
 	}
-	c.JSON(http.StatusOK, gin.H{"data": rows, "meta": gin.H{"limit": limit, "offset": offset}})
+	c.JSON(http.StatusOK, gin.H{"data": rows, "meta": gin.H{"limit": limit, "offset": offset, "total": total}})
 }
 
 // ListPersonMergeLogsHandler godoc

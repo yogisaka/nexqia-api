@@ -124,6 +124,11 @@ JOIN core.person m ON m.id = l.merged_person_id
 ORDER BY l.merged_at DESC
 LIMIT $1 OFFSET $2;
 
+-- name: CountMergeLogs :one
+SELECT count(*) FROM core.person_merge_log l
+JOIN core.person s ON s.id = l.surviving_person_id
+JOIN core.person m ON m.id = l.merged_person_id;
+
 -- name: MarkDuplicatePairMerged :exec
 UPDATE core.person_duplicate_pair SET status = 'merged', updated_by = sqlc.arg('actor')
 WHERE person_a_id = LEAST(sqlc.arg('a')::uuid, sqlc.arg('b')::uuid) AND person_b_id = GREATEST(sqlc.arg('a')::uuid, sqlc.arg('b')::uuid);
