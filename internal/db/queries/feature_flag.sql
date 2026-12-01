@@ -29,6 +29,11 @@ ORDER BY l.changed_at DESC, l.id DESC
 LIMIT sqlc.arg(row_limit)
 OFFSET sqlc.arg(row_offset);
 
+-- name: CountSecuritySettingLog :one
+SELECT CAST(count(*) AS bigint) AS total
+FROM core.security_setting_log l
+WHERE l.merchant_id = @merchant_id;
+
 -- name: SecurityUserStats :one
 SELECT CAST(count(*) AS bigint) AS users_total,
        CAST(count(*) FILTER (WHERE u.pin_hash IS NULL) AS bigint) AS users_without_pin,

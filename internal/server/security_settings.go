@@ -277,6 +277,11 @@ func ListSecuritySettingHistoryHandler(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to load history"})
 		return
 	}
+	total, err := q.CountSecuritySettingLog(c.Request.Context(), merchantID)
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
 	data := make([]gin.H, 0, len(rows))
 	for _, r := range rows {
 		data = append(data, gin.H{
@@ -290,7 +295,7 @@ func ListSecuritySettingHistoryHandler(c *gin.Context) {
 			"changed_at":        rfc3339OrNil(r.ChangedAt),
 		})
 	}
-	c.JSON(http.StatusOK, gin.H{"data": data, "meta": gin.H{"limit": limit, "offset": offset}})
+	c.JSON(http.StatusOK, gin.H{"data": data, "meta": gin.H{"limit": limit, "offset": offset, "total": total}})
 }
 
 // rawJSONOrNil renders a jsonb []byte column as raw JSON (json.RawMessage, so

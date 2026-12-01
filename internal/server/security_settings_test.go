@@ -658,9 +658,30 @@ func TestSecuritySettings_AuditViewerReadOnly(t *testing.T) {
 		t.Fatalf("viewer can_edit = true, want false (audit.log.view only)")
 	}
 
+	// Fixture: exactly one flag change for this merchant (DB trigger writes one
+	// log row); seedAccountOwner's merchant creation already wrote one default
+	// flag row, so meta.total is 1 + 1 = 2.
+	upsertFlag(t, ctx, pool, merchantID, "auth.require_totp", "true", viewerID)
+
 	rec = accountRequest(router, http.MethodGet, "/api/v1/settings/security/history", viewerToken, companyID, merchantID, nil)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("viewer GET history expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var history struct {
+		Meta struct {
+			Limit  int64 `json:"limit"`
+			Offset int64 `json:"offset"`
+			Total  int64 `json:"total"`
+		} `json:"meta"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &history); err != nil {
+		t.Fatalf("decode viewer GET history response: %v", err)
+	}
+	if history.Meta.Total != 2 {
+		t.Fatalf("meta.total = %d, want 2 (seed default flag + one fixture flag change)", history.Meta.Total)
+	}
+	if history.Meta.Limit != 50 || history.Meta.Offset != 0 {
+		t.Fatalf("meta limit/offset = %d/%d, want 50/0 (auditLimitOffset defaults)", history.Meta.Limit, history.Meta.Offset)
 	}
 
 	body := []byte(`{"password":"correct-horse","pin_lock":{"enabled":false,"idle_minutes":10},"require_totp":true}`)
