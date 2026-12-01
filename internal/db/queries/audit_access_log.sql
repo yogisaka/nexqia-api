@@ -26,6 +26,30 @@ WHERE l.company_id = sqlc.arg(company_id)  -- explicit, not only RLS (tests and 
 ORDER BY l.created_at DESC
 LIMIT sqlc.arg(row_limit) OFFSET sqlc.arg(row_offset);
 
+-- name: CountAccessLogs :one
+-- Total row count for the same filters as ListAccessLogs (pagination meta).
+SELECT count(*) AS total
+FROM core.access_log l
+WHERE l.company_id = sqlc.arg(company_id)  -- explicit, not only RLS (tests and owner roles bypass RLS)
+  AND l.created_at >= sqlc.arg(from_time) AND l.created_at < sqlc.arg(to_time)
+  AND (sqlc.narg(actor_id)::uuid IS NULL OR l.actor_id = sqlc.narg(actor_id))
+  AND (sqlc.narg(resource)::text IS NULL OR l.resource = sqlc.narg(resource))
+  AND (sqlc.narg(resource_id)::uuid IS NULL OR l.resource_id = sqlc.narg(resource_id))
+  AND (sqlc.narg(person_id)::uuid IS NULL OR l.person_id = sqlc.narg(person_id))
+  AND (sqlc.narg(action)::text IS NULL OR l.action = sqlc.narg(action));
+
+-- name: CountChangeLogs :one
+-- Total row count for the same filters as ListChangeLogs (pagination meta).
+SELECT count(*) AS total
+FROM core.audit_log l
+WHERE l.company_id = sqlc.arg(company_id)  -- explicit, not only RLS (tests and owner roles bypass RLS)
+  AND l.changed_at >= sqlc.arg(from_time) AND l.changed_at < sqlc.arg(to_time)
+  AND (sqlc.narg(table_name)::text IS NULL OR l.table_name = sqlc.narg(table_name))
+  AND (sqlc.narg(record_id)::uuid IS NULL OR l.record_id = sqlc.narg(record_id))
+  AND (sqlc.narg(changed_by)::uuid IS NULL OR l.changed_by = sqlc.narg(changed_by))
+  AND (sqlc.narg(person_id)::uuid IS NULL OR l.person_id = sqlc.narg(person_id))
+  AND (sqlc.narg(action)::text IS NULL OR l.action = sqlc.narg(action));
+
 -- name: ListChangeLogs :many
 SELECT l.id, l.merchant_id, l.table_name, l.record_id, l.action, l.changed_fields, l.changed_by, l.platform_admin_id, l.changed_at,
        l.person_id, cp.full_name AS changed_by_name, pp.full_name AS patient_name, pp.medical_record_no AS patient_mrn

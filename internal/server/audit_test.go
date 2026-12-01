@@ -16,11 +16,18 @@ import (
 	"github.com/yogisaka/nexqia-api/internal/server"
 )
 
+// auditAPIMeta decodes the pagination meta of list endpoints.
+type auditAPIMeta struct {
+	Limit  int `json:"limit"`
+	Offset int `json:"offset"`
+	Total  int `json:"total"`
+}
+
 // auditAPIList decodes the {"data": [...], "meta": {...}} envelope of the audit
 // read endpoints; rows are generic maps because the API speaks snake_case.
 type auditAPIList struct {
 	Data []map[string]any `json:"data"`
-	Meta map[string]int   `json:"meta"`
+	Meta auditAPIMeta     `json:"meta"`
 }
 
 // seedRestrictedAuditUser inserts a user whose only role at merchantID lacks
@@ -122,6 +129,11 @@ func TestAuditAPI_ListsOwnCompanyOnly(t *testing.T) {
 	if !sawOwn {
 		t.Fatalf("own company access_log row missing from the response")
 	}
+	// The person view above is the own-company access_log row visible at count
+	// time (the audit call's own row is written after the response).
+	if accessResp.Meta.Total < 1 {
+		t.Fatalf("expected meta.total >= 1 own access_log row, got %d", accessResp.Meta.Total)
+	}
 
 	rec = accountRequest(router, http.MethodGet, "/api/v1/audit/change-logs", token, companyID, merchantID, nil)
 	if rec.Code != http.StatusOK {
@@ -142,6 +154,10 @@ func TestAuditAPI_ListsOwnCompanyOnly(t *testing.T) {
 	}
 	if !sawOwn {
 		t.Fatalf("own company audit_log row missing from the response")
+	}
+	// The person insert above is the only change-log action of this test.
+	if changeResp.Meta.Total < 1 {
+		t.Fatalf("expected meta.total >= 1 own audit_log row, got %d", changeResp.Meta.Total)
 	}
 }
 

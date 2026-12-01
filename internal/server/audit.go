@@ -84,6 +84,20 @@ func ListAccessLogsHandler(c *gin.Context) {
 		respondInternalError(c, err)
 		return
 	}
+	total, err := q.CountAccessLogs(c.Request.Context(), sqlcgen.CountAccessLogsParams{
+		CompanyID:  AuthCompanyID(c),
+		FromTime:   pgtype.Timestamptz{Time: from, Valid: true},
+		ToTime:     pgtype.Timestamptz{Time: to, Valid: true},
+		ActorID:    actorID,
+		Resource:   optText(c.Query("resource")),
+		ResourceID: resourceID,
+		PersonID:   personID,
+		Action:     optText(c.Query("action")),
+	})
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
 	data := make([]gin.H, 0, len(rows))
 	for _, r := range rows {
 		row := gin.H{
@@ -107,7 +121,7 @@ func ListAccessLogsHandler(c *gin.Context) {
 		}
 		data = append(data, row)
 	}
-	c.JSON(http.StatusOK, gin.H{"data": data, "meta": gin.H{"limit": limit, "offset": offset}})
+	c.JSON(http.StatusOK, gin.H{"data": data, "meta": gin.H{"limit": limit, "offset": offset, "total": total}})
 }
 
 // ListChangeLogsHandler godoc
@@ -157,6 +171,20 @@ func ListChangeLogsHandler(c *gin.Context) {
 		respondInternalError(c, err)
 		return
 	}
+	total, err := q.CountChangeLogs(c.Request.Context(), sqlcgen.CountChangeLogsParams{
+		CompanyID: AuthCompanyID(c),
+		FromTime:  pgtype.Timestamptz{Time: from, Valid: true},
+		ToTime:    pgtype.Timestamptz{Time: to, Valid: true},
+		TableName: optText(c.Query("table_name")),
+		RecordID:  recordID,
+		PersonID:  personID,
+		ChangedBy: changedBy,
+		Action:    optText(c.Query("action")),
+	})
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
 	data := make([]gin.H, 0, len(rows))
 	for _, r := range rows {
 		data = append(data, gin.H{
@@ -175,7 +203,7 @@ func ListChangeLogsHandler(c *gin.Context) {
 			"changed_at":        rfc3339OrNil(r.ChangedAt),
 		})
 	}
-	c.JSON(http.StatusOK, gin.H{"data": data, "meta": gin.H{"limit": limit, "offset": offset}})
+	c.JSON(http.StatusOK, gin.H{"data": data, "meta": gin.H{"limit": limit, "offset": offset, "total": total}})
 }
 
 // SearchAuditPatientsHandler godoc
