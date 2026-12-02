@@ -1587,6 +1587,12 @@ definitions:
         type: string
       notes:
         type: string
+      target_age_months:
+        type: integer
+      target_gender:
+        type: string
+      target_profile:
+        type: string
     type: object
   server.openedContainerRequest:
     properties:
@@ -5566,7 +5572,7 @@ paths:
         in: query
         name: kind
         type: string
-      - description: Page size (default 20, max 100)
+      - description: Page size (default 20, max 1000)
         in: query
         name: limit
         type: integer
@@ -5583,9 +5589,6 @@ paths:
             $ref: '#/definitions/server.apiResponse'
       security:
       - BearerAuth: []
-      summary: List food catalog items (active edition)
-      tags:
-      - clinical
   /clinical/food-items/{code}:
     get:
       parameters:
@@ -7155,7 +7158,15 @@ paths:
         in: query
         name: kind
         type: string
-      - description: Page size (default 20, max 100)
+      - description: Filter target profile (balita|anak|dewasa|lansia|bumil|menyusui)
+        in: query
+        name: target_profile
+        type: string
+      - description: Sort (updated_desc default|updated_asc|name_asc|name_desc)
+        in: query
+        name: sort
+        type: string
+      - description: Page size (default 20, max 1000)
         in: query
         name: limit
         type: integer
@@ -16873,7 +16884,15 @@ paths:
         name: queue_type
         required: true
         type: string
-      - description: Filter by check-in date, YYYY-MM-DD (omit for all dates)
+      - description: Range start date, YYYY-MM-DD (inclusive)
+        in: query
+        name: date_from
+        type: string
+      - description: Range end date, YYYY-MM-DD (inclusive)
+        in: query
+        name: date_to
+        type: string
+      - description: Single-day shorthand — expands to date_from=date_to (deprecated)
         in: query
         name: date
         type: string

@@ -494,6 +494,14 @@ func TestNutritionPackageListCost(t *testing.T) {
 	if resp["meta"].(map[string]any)["total"].(float64) != 3 {
 		t.Fatalf("meta = %v, want total 3", resp["meta"])
 	}
+	// limit 1000 diterima utuh di list paket (helper catalogLimitOffset).
+	rec, resp = cfDo(t, router, http.MethodGet, "/api/v1/clinical/nutrition-packages?limit=1000", token, companyID, merchantID, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("limit=1000 list = %d: %s", rec.Code, rec.Body.String())
+	}
+	if resp["meta"].(map[string]any)["limit"].(float64) != 1000 {
+		t.Fatalf("limit=1000 meta = %v, want limit 1000", resp["meta"])
+	}
 	byID := map[string]map[string]any{}
 	for _, r := range resp["data"].([]any) {
 		m := r.(map[string]any)

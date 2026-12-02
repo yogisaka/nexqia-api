@@ -77,13 +77,29 @@ func nullableText(t pgtype.Text) any {
 // ListFoodItemsHandler godoc
 // @Summary List food catalog items (active edition)
 // @Tags clinical
+// catalogLimitOffset reads ?limit=&offset= for katalog Gizi list endpoints.
+// Behavior mirrors paginationParamsDefault (caller default, offset 0..MaxInt32,
+// invalid → fallback) but accepts limit 1..1000; values >1000 clamp to 1000.
+// FE fetches the full catalog in one request (±1.149 rows) — a 200-cap fell
+// back to default 20/page, causing ~58 requests and per-user rate-limit 429s.
+func catalogLimitOffset(c *gin.Context, defaultLimit int32) (limit, offset int32) {
+	limit, offset = defaultLimit, 0
+	if v, err := strconv.Atoi(c.Query("limit")); err == nil && v > 0 {
+		limit = min(int32(v), 1000)
+	}
+	if v, err := strconv.Atoi(c.Query("offset")); err == nil && v >= 0 && v <= math.MaxInt32 {
+		offset = int32(v)
+	}
+	return limit, offset
+}
+
 // @Produce json
 // @Security BearerAuth
 // @Param X-Merchant-ID header string true "Active merchant UUID"
 // @Param search query string false "Search name or code"
 // @Param group query string false "Food group code"
 // @Param kind query string false "Kind (R=bahan, P=olahan)"
-// @Param limit query int false "Page size (default 20, max 100)"
+// @Param limit query int false "Page size (default 20, max 1000)"
 // @Param offset query int false "Page offset"
 // @Success 200 {object} apiResponse
 // @Router /clinical/food-items [get]
@@ -95,10 +111,7 @@ func ListFoodItemsHandler(c *gin.Context) {
 	if !RequirePermissionForMerchant(c, PermMasterFoodCatalogView, merchantID) {
 		return
 	}
-	limit, offset := paginationParamsDefault(c, 20)
-	if limit > 100 {
-		limit = 100
-	}
+	limit, offset := catalogLimitOffset(c, 20)
 	var search, group, kind pgtype.Text
 	if v := c.Query("search"); v != "" {
 		search = pgtype.Text{String: v, Valid: true}
@@ -761,7 +774,7 @@ func packageItemsJSON(c *gin.Context, q *sqlcgen.Queries, merchantID pgtype.UUID
 // @Param kind query string false "Kind (menu_ranap|pmt|mpasi)"
 // @Param target_profile query string false "Filter target profile (balita|anak|dewasa|lansia|bumil|menyusui)"
 // @Param sort query string false "Sort (updated_desc default|updated_asc|name_asc|name_desc)"
-// @Param limit query int false "Page size (default 20, max 100)"
+// @Param limit query int false "Page size (default 20, max 1000)"
 // @Param offset query int false "Page offset"
 // @Success 200 {object} apiResponse
 // @Router /clinical/nutrition-packages [get]
@@ -773,10 +786,7 @@ func ListNutritionPackagesHandler(c *gin.Context) {
 	if !RequirePermissionForMerchant(c, PermClinicalNutritionWrite, merchantID) {
 		return
 	}
-	limit, offset := paginationParamsDefault(c, 20)
-	if limit > 100 {
-		limit = 100
-	}
+	limit, offset := catalogLimitOffset(c, 20)
 	var search, kind pgtype.Text
 	if v := c.Query("search"); v != "" {
 		search = pgtype.Text{String: v, Valid: true}

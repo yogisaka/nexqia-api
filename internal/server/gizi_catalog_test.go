@@ -128,6 +128,25 @@ func TestFoodItemsListMetaTotal(t *testing.T) {
 	if meta["total"].(float64) != 3 || len(resp["data"].([]any)) != 3 {
 		t.Fatalf("serealia meta = %v, page = %d", meta, len(resp["data"].([]any)))
 	}
+
+	// Katalog utuh FE: limit 1000 diterima (helper catalogLimitOffset);
+	// di atas 1000 di-clamp ke 1000 (bukan fallback default 20 → 429 burst).
+	rec, resp = cfDo(t, router, http.MethodGet, "/api/v1/clinical/food-items?limit=1000", token, companyID, merchantID, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("limit=1000 list = %d: %s", rec.Code, rec.Body.String())
+	}
+	meta = resp["meta"].(map[string]any)
+	if meta["limit"].(float64) != 1000 {
+		t.Fatalf("limit=1000 meta = %v, want limit 1000", meta)
+	}
+	rec, resp = cfDo(t, router, http.MethodGet, "/api/v1/clinical/food-items?limit=1500", token, companyID, merchantID, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("limit=1500 list = %d: %s", rec.Code, rec.Body.String())
+	}
+	meta = resp["meta"].(map[string]any)
+	if meta["limit"].(float64) != 1000 {
+		t.Fatalf("limit=1500 meta = %v, want clamped limit 1000", meta)
+	}
 }
 
 // TestFoodItemsListSearch — search matches name OR code; NULL energi renders

@@ -3447,10 +3447,6 @@ const docTemplate = `{
                 "produces": [
                     "application/json"
                 ],
-                "tags": [
-                    "clinical"
-                ],
-                "summary": "List food catalog items (active edition)",
                 "parameters": [
                     {
                         "type": "string",
@@ -3479,7 +3475,7 @@ const docTemplate = `{
                     },
                     {
                         "type": "integer",
-                        "description": "Page size (default 20, max 100)",
+                        "description": "Page size (default 20, max 1000)",
                         "name": "limit",
                         "in": "query"
                     },
@@ -5968,8 +5964,20 @@ const docTemplate = `{
                         "in": "query"
                     },
                     {
+                        "type": "string",
+                        "description": "Filter target profile (balita|anak|dewasa|lansia|bumil|menyusui)",
+                        "name": "target_profile",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "Sort (updated_desc default|updated_asc|name_asc|name_desc)",
+                        "name": "sort",
+                        "in": "query"
+                    },
+                    {
                         "type": "integer",
-                        "description": "Page size (default 20, max 100)",
+                        "description": "Page size (default 20, max 1000)",
                         "name": "limit",
                         "in": "query"
                     },
@@ -21123,7 +21131,19 @@ const docTemplate = `{
                     },
                     {
                         "type": "string",
-                        "description": "Filter by check-in date, YYYY-MM-DD (omit for all dates)",
+                        "description": "Range start date, YYYY-MM-DD (inclusive)",
+                        "name": "date_from",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "Range end date, YYYY-MM-DD (inclusive)",
+                        "name": "date_to",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "Single-day shorthand — expands to date_from=date_to (deprecated)",
                         "name": "date",
                         "in": "query"
                     },
@@ -26983,6 +27003,15 @@ const docTemplate = `{
                     "type": "string"
                 },
                 "notes": {
+                    "type": "string"
+                },
+                "target_age_months": {
+                    "type": "integer"
+                },
+                "target_gender": {
+                    "type": "string"
+                },
+                "target_profile": {
                     "type": "string"
                 }
             }
