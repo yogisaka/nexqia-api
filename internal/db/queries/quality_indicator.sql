@@ -200,7 +200,8 @@ GROUP BY l.m
 ORDER BY l.m;
 
 -- name: ListGiziUnitBreakdown :many
--- Breakdown per unit (department/ward) — person, den, num stunting balita.
+-- Breakdown per unit (department/ward) — person + kolom band lengkap (Task 4:
+-- nilai per `code` keluarga band sama seperti breakdown wilayah).
 WITH latest AS (
   SELECT DISTINCT ON (a.person_id) a.person_id, a.status, a.age_days, a.admission_id
   FROM clinical.anthropometry a
@@ -219,9 +220,27 @@ SELECT adm.department_id,
        adm.ward_id,
        COALESCE(dep.name, w.name) AS unit_name,
        count(*) AS person_count,
+       count(*) FILTER (WHERE l.age_days <= 1825 AND l.status ? 'tbu') AS den_tbu_balita,
+       count(*) FILTER (WHERE l.age_days > 1825 AND l.status ? 'tbu') AS den_tbu_anak,
+       count(*) FILTER (WHERE l.age_days <= 1825 AND l.status ? 'bbtb') AS den_bbtb_balita,
+       count(*) FILTER (WHERE l.age_days <= 1825 AND l.status ? 'bbu') AS den_bbu_balita,
+       count(*) FILTER (WHERE l.age_days >= 183 AND l.age_days <= 1795 AND l.status ? 'lila_cm') AS den_lila,
+       count(*) FILTER (WHERE l.age_days > 1825 AND l.status ? 'imtu') AS den_imtu,
        count(*) FILTER (WHERE l.age_days <= 1825
                         AND l.status->'tbu'->>'code' IN ('stunting','sangat_pendek')) AS num_stunting_balita,
-       count(*) FILTER (WHERE l.age_days <= 1825 AND l.status ? 'tbu') AS den_tbu_balita
+       count(*) FILTER (WHERE l.age_days <= 1825 AND l.status->'tbu'->>'code' = 'sangat_pendek') AS num_stunting_berat,
+       count(*) FILTER (WHERE l.age_days <= 1825
+                        AND l.status->'bbtb'->>'code' IN ('wasting','wasting_berat')) AS num_wasting,
+       count(*) FILTER (WHERE l.age_days <= 1825 AND l.status->'bbtb'->>'code' = 'wasting_berat') AS num_wasting_berat,
+       count(*) FILTER (WHERE l.age_days <= 1825
+                        AND l.status->'bbu'->>'code' IN ('gizi_kurang','gizi_buruk')) AS num_underweight,
+       count(*) FILTER (WHERE l.age_days >= 183 AND l.age_days <= 1795
+                        AND l.status->'lila_cm'->>'code' IN ('gizi_kurang','gizi_buruk')) AS num_lila,
+       count(*) FILTER (WHERE l.age_days > 1825
+                        AND l.status->'tbu'->>'code' IN ('stunting','sangat_pendek')) AS num_pendek_anak,
+       count(*) FILTER (WHERE l.age_days > 1825
+                        AND l.status->'imtu'->>'code' IN ('kurus','kurus_berat')) AS num_kurus_anak,
+       count(*) FILTER (WHERE l.age_days <= 1825 AND l.status->'tbu'->>'code' = 'normal') AS num_tbu_normal
 FROM latest l
 JOIN operations.admission adm ON adm.id = l.admission_id
 LEFT JOIN core.department dep ON dep.id = adm.department_id
@@ -266,3 +285,357 @@ SELECT COALESCE((SELECT max(measured_at)::text FROM clinical.anthropometry
         WHERE merchant_id = sqlc.arg('merchant_id')::uuid) AS screening_count,
        (SELECT count(*) FROM clinical.nutrition_order
         WHERE merchant_id = sqlc.arg('merchant_id')::uuid) AS order_count;
+
+-- =====================================================================
+-- Task 4 (2026-12-02-gizi-stunting-g3): breakdown wilayah (drill) +
+-- breakdown unit per `code` + katalog regions. Level wilayah = jumlah
+-- segmen kode ancestor: kabupaten=2, kecamatan=3, desa=4; ancestor
+-- dihitung dari kode desa ber-titik pp.kk.nn.dddd (kontrak: format
+-- pasti) — untuk kecamatan hasilnya = parent langsung di hierarchy.
+-- =====================================================================
+
+-- name: ListRegionConcepts :many
+-- Katalog ringkas wilayah (code, label) dari code system Kemendagri;
+-- LIKE prefix parent_code, LIMIT 500 (kontrak Task 4).
+SELECT c.code, c.display AS label
+FROM terminology.concept c
+JOIN terminology.code_system cs ON cs.id = c.code_system_id
+WHERE cs.system_uri = 'http://www.kemendagri.go.id/region/2025'
+  AND c.is_active
+  AND (length(c.code) - length(replace(c.code, '.', ''))) = sqlc.arg('dots')::int
+  AND (sqlc.narg('parent_code')::text IS NULL OR c.code LIKE sqlc.narg('parent_code')::text || '.%')
+ORDER BY c.code
+LIMIT 500;
+
+-- name: GetGiziRegionConceptByCode :one
+-- Resolve kode wilayah → concept (filter region_code parseGiziFilter).
+SELECT c.id, c.code, c.display
+FROM terminology.concept c
+JOIN terminology.code_system cs ON cs.id = c.code_system_id
+WHERE cs.system_uri = 'http://www.kemendagri.go.id/region/2025'
+  AND c.code = sqlc.arg('code')::text
+  AND c.is_active;
+
+-- name: ListGiziRegionBreakdown :many
+-- Terakhir per person (window 12 bln) dikelompokkan per ancestor wilayah
+-- pada level diminta; baris belum terpetakan region_code ''.
+WITH latest AS (
+  SELECT DISTINCT ON (a.person_id) a.person_id, a.status, a.age_days,
+         v.code AS village_code
+  FROM clinical.anthropometry a
+  JOIN core.person p ON p.id = a.person_id
+  LEFT JOIN terminology.concept v ON v.id = p.region_village_concept_id
+  WHERE a.merchant_id = sqlc.arg('merchant_id')::uuid
+    AND a.measured_at >= sqlc.arg('window_start')::timestamptz
+    AND a.measured_at <  sqlc.arg('range_end_excl')::timestamptz
+    AND (sqlc.narg('parent_code')::text IS NULL OR v.code LIKE sqlc.narg('parent_code')::text || '.%')
+  ORDER BY a.person_id, a.measured_at DESC
+),
+anc AS (
+  SELECT l.status, l.age_days,
+         CASE
+           WHEN l.village_code IS NULL THEN NULL
+           WHEN sqlc.arg('level_segments')::int >= 4 THEN l.village_code
+           ELSE array_to_string((string_to_array(l.village_code, '.'))[1:sqlc.arg('level_segments')::int], '.')
+         END::text AS region_code
+  FROM latest l
+),
+agg AS (
+  SELECT COALESCE(a.region_code, '')::text AS region_code,
+         count(*) AS person_count,
+         count(*) FILTER (WHERE a.age_days <= 1825 AND a.status ? 'tbu') AS den_tbu_balita,
+         count(*) FILTER (WHERE a.age_days > 1825 AND a.status ? 'tbu') AS den_tbu_anak,
+         count(*) FILTER (WHERE a.age_days <= 1825 AND a.status ? 'bbtb') AS den_bbtb_balita,
+         count(*) FILTER (WHERE a.age_days <= 1825 AND a.status ? 'bbu') AS den_bbu_balita,
+         count(*) FILTER (WHERE a.age_days >= 183 AND a.age_days <= 1795 AND a.status ? 'lila_cm') AS den_lila,
+         count(*) FILTER (WHERE a.age_days > 1825 AND a.status ? 'imtu') AS den_imtu,
+         count(*) FILTER (WHERE a.age_days <= 1825 AND a.status->'tbu'->>'code' IN ('stunting','sangat_pendek')) AS num_stunting_balita,
+         count(*) FILTER (WHERE a.age_days <= 1825 AND a.status->'tbu'->>'code' = 'sangat_pendek') AS num_stunting_berat,
+         count(*) FILTER (WHERE a.age_days <= 1825 AND a.status->'bbtb'->>'code' IN ('wasting','wasting_berat')) AS num_wasting,
+         count(*) FILTER (WHERE a.age_days <= 1825 AND a.status->'bbtb'->>'code' = 'wasting_berat') AS num_wasting_berat,
+         count(*) FILTER (WHERE a.age_days <= 1825 AND a.status->'bbu'->>'code' IN ('gizi_kurang','gizi_buruk')) AS num_underweight,
+         count(*) FILTER (WHERE a.age_days >= 183 AND a.age_days <= 1795 AND a.status->'lila_cm'->>'code' IN ('gizi_kurang','gizi_buruk')) AS num_lila,
+         count(*) FILTER (WHERE a.age_days > 1825 AND a.status->'tbu'->>'code' IN ('stunting','sangat_pendek')) AS num_pendek_anak,
+         count(*) FILTER (WHERE a.age_days > 1825 AND a.status->'imtu'->>'code' IN ('kurus','kurus_berat')) AS num_kurus_anak,
+         count(*) FILTER (WHERE a.age_days <= 1825 AND a.status->'tbu'->>'code' = 'normal') AS num_tbu_normal
+  FROM anc a
+  GROUP BY 1
+)
+SELECT g.region_code,
+       COALESCE(c.display, 'Belum terpetakan') AS label,
+       g.person_count,
+       g.den_tbu_balita, g.den_tbu_anak, g.den_bbtb_balita, g.den_bbu_balita,
+       g.den_lila, g.den_imtu,
+       g.num_stunting_balita, g.num_stunting_berat, g.num_wasting, g.num_wasting_berat,
+       g.num_underweight, g.num_lila, g.num_pendek_anak, g.num_kurus_anak, g.num_tbu_normal,
+       (SELECT count(*) FROM terminology.concept c2
+        JOIN terminology.code_system cs2 ON cs2.id = c2.code_system_id
+         AND cs2.system_uri = 'http://www.kemendagri.go.id/region/2025'
+        WHERE c2.is_active AND g.region_code <> ''
+          AND c2.code LIKE g.region_code || '.%'
+          AND (length(c2.code) - length(replace(c2.code, '.', ''))) = sqlc.arg('level_segments')::int) AS children_count
+FROM agg g
+LEFT JOIN terminology.concept c ON c.code = g.region_code
+  AND c.code_system_id = (SELECT id FROM terminology.code_system
+                          WHERE system_uri = 'http://www.kemendagri.go.id/region/2025')
+ORDER BY g.person_count DESC;
+
+-- name: ListGiziRegionBumilBreakdown :many
+-- Skrining pemicu_bumil terakhir per person, dikelompokkan per wilayah.
+WITH latest AS (
+  SELECT DISTINCT ON (adm.person_id) adm.person_id, s.payload,
+         v.code AS village_code
+  FROM clinical.nutrition_screening_result s
+  JOIN operations.admission adm ON adm.id = s.admission_id
+  LEFT JOIN core.person p ON p.id = adm.person_id
+  LEFT JOIN terminology.concept v ON v.id = p.region_village_concept_id
+  WHERE adm.merchant_id = sqlc.arg('merchant_id')::uuid
+    AND s.instrument = 'pemicu_bumil'
+    AND s.calculated_at >= sqlc.arg('window_start')::timestamptz
+    AND s.calculated_at <  sqlc.arg('range_end_excl')::timestamptz
+    AND (sqlc.narg('parent_code')::text IS NULL OR v.code LIKE sqlc.narg('parent_code')::text || '.%')
+  ORDER BY adm.person_id, s.calculated_at DESC
+),
+anc AS (
+  SELECT l.payload,
+         CASE
+           WHEN l.village_code IS NULL THEN NULL
+           WHEN sqlc.arg('level_segments')::int >= 4 THEN l.village_code
+           ELSE array_to_string((string_to_array(l.village_code, '.'))[1:sqlc.arg('level_segments')::int], '.')
+         END::text AS region_code
+  FROM latest l
+),
+agg AS (
+  SELECT COALESCE(a.region_code, '')::text AS region_code,
+         count(*) AS bumil_count,
+         count(*) FILTER (WHERE a.payload->>'kek' = 'true') AS kek,
+         count(*) FILTER (WHERE a.payload->>'anemia' = 'true') AS anemia
+  FROM anc a
+  GROUP BY 1
+)
+SELECT g.region_code,
+       COALESCE(c.display, 'Belum terpetakan') AS label,
+       g.bumil_count, g.kek, g.anemia
+FROM agg g
+LEFT JOIN terminology.concept c ON c.code = g.region_code
+  AND c.code_system_id = (SELECT id FROM terminology.code_system
+                          WHERE system_uri = 'http://www.kemendagri.go.id/region/2025')
+ORDER BY g.bumil_count DESC;
+
+-- name: ListGiziRegionAdmissionBreakdown :many
+-- C1/C2 + den M1 per wilayah: admission dalam range, wilayah = region
+-- person admission itu.
+WITH src AS (
+  SELECT adm.id,
+         EXISTS (SELECT 1 FROM clinical.anthropometry a WHERE a.admission_id = adm.id) AS with_anthropometry,
+         EXISTS (SELECT 1 FROM clinical.nutrition_screening_result s WHERE s.admission_id = adm.id) AS with_screening,
+         EXISTS (SELECT 1 FROM clinical.nutrition_screening_result s
+                 WHERE s.admission_id = adm.id
+                   AND s.calculated_at - adm.admission_at <= interval '24 hours') AS within_24h,
+         CASE
+           WHEN v.code IS NULL THEN NULL
+           WHEN sqlc.arg('level_segments')::int >= 4 THEN v.code
+           ELSE array_to_string((string_to_array(v.code, '.'))[1:sqlc.arg('level_segments')::int], '.')
+         END::text AS region_code
+  FROM operations.admission adm
+  LEFT JOIN core.person p ON p.id = adm.person_id
+  LEFT JOIN terminology.concept v ON v.id = p.region_village_concept_id
+  WHERE adm.merchant_id = sqlc.arg('merchant_id')::uuid
+    AND adm.deleted_at IS NULL
+    AND adm.admission_at >= sqlc.arg('range_start')::timestamptz
+    AND adm.admission_at <  sqlc.arg('range_end_excl')::timestamptz
+    AND (sqlc.narg('parent_code')::text IS NULL OR v.code LIKE sqlc.narg('parent_code')::text || '.%')
+),
+agg AS (
+  SELECT COALESCE(s.region_code, '')::text AS region_code,
+         count(*) AS admission_count,
+         count(*) FILTER (WHERE s.with_anthropometry) AS with_anthropometry,
+         count(*) FILTER (WHERE s.with_screening) AS with_screening,
+         count(*) FILTER (WHERE s.within_24h) AS screening_within_24h
+  FROM src s
+  GROUP BY 1
+)
+SELECT g.region_code,
+       COALESCE(c.display, 'Belum terpetakan') AS label,
+       g.admission_count, g.with_anthropometry, g.with_screening, g.screening_within_24h
+FROM agg g
+LEFT JOIN terminology.concept c ON c.code = g.region_code
+  AND c.code_system_id = (SELECT id FROM terminology.code_system
+                          WHERE system_uri = 'http://www.kemendagri.go.id/region/2025')
+ORDER BY g.admission_count DESC;
+
+-- name: ListGiziRegionOrderBreakdown :many
+-- M2 per wilayah: order ≤48 jam sejak asesmen pertama per admission.
+WITH src AS (
+  SELECT o.id,
+         fx.first_assess IS NOT NULL
+           AND o.created_at - fx.first_assess <= interval '48 hours' AS within_48h,
+         CASE
+           WHEN v.code IS NULL THEN NULL
+           WHEN sqlc.arg('level_segments')::int >= 4 THEN v.code
+           ELSE array_to_string((string_to_array(v.code, '.'))[1:sqlc.arg('level_segments')::int], '.')
+         END::text AS region_code
+  FROM clinical.nutrition_order o
+  JOIN operations.admission adm ON adm.id = o.admission_id
+  LEFT JOIN core.person p ON p.id = adm.person_id
+  LEFT JOIN terminology.concept v ON v.id = p.region_village_concept_id
+  LEFT JOIN LATERAL (
+    SELECT LEAST(
+             (SELECT min(s.calculated_at) FROM clinical.nutrition_screening_result s
+              WHERE s.admission_id = o.admission_id),
+             (SELECT min(e.started_at) FROM clinical.nutrition_episode e
+              WHERE e.admission_id = o.admission_id)) AS first_assess
+  ) fx ON true
+  WHERE o.merchant_id = sqlc.arg('merchant_id')::uuid
+    AND o.created_at >= sqlc.arg('range_start')::timestamptz
+    AND o.created_at <  sqlc.arg('range_end_excl')::timestamptz
+    AND (sqlc.narg('parent_code')::text IS NULL OR v.code LIKE sqlc.narg('parent_code')::text || '.%')
+),
+agg AS (
+  SELECT COALESCE(s.region_code, '')::text AS region_code,
+         count(*) AS order_count,
+         count(*) FILTER (WHERE s.within_48h) AS order_within_48h
+  FROM src s
+  GROUP BY 1
+)
+SELECT g.region_code,
+       COALESCE(c.display, 'Belum terpetakan') AS label,
+       g.order_count, g.order_within_48h
+FROM agg g
+LEFT JOIN terminology.concept c ON c.code = g.region_code
+  AND c.code_system_id = (SELECT id FROM terminology.code_system
+                          WHERE system_uri = 'http://www.kemendagri.go.id/region/2025')
+ORDER BY g.order_count DESC;
+
+-- name: ListGiziRegionEpisodeBreakdown :many
+-- M4 per wilayah: episode gizi range dengan ≥1 form asuhan_gizi signed.
+WITH src AS (
+  SELECT e.id,
+         EXISTS (SELECT 1 FROM clinical_form.form_instance fi
+                 WHERE fi.admission_id = e.admission_id
+                   AND fi.form_type = 'asuhan_gizi'
+                   AND fi.status = 'signed'
+                   AND fi.deleted_at IS NULL) AS with_signed,
+         CASE
+           WHEN v.code IS NULL THEN NULL
+           WHEN sqlc.arg('level_segments')::int >= 4 THEN v.code
+           ELSE array_to_string((string_to_array(v.code, '.'))[1:sqlc.arg('level_segments')::int], '.')
+         END::text AS region_code
+  FROM clinical.nutrition_episode e
+  JOIN operations.admission adm ON adm.id = e.admission_id
+  LEFT JOIN core.person p ON p.id = adm.person_id
+  LEFT JOIN terminology.concept v ON v.id = p.region_village_concept_id
+  WHERE e.merchant_id = sqlc.arg('merchant_id')::uuid
+    AND e.started_at >= sqlc.arg('range_start')::timestamptz
+    AND e.started_at <  sqlc.arg('range_end_excl')::timestamptz
+    AND (sqlc.narg('parent_code')::text IS NULL OR v.code LIKE sqlc.narg('parent_code')::text || '.%')
+),
+agg AS (
+  SELECT COALESCE(s.region_code, '')::text AS region_code,
+         count(*) AS episode_count,
+         count(*) FILTER (WHERE s.with_signed) AS with_signed_asuhan_gizi
+  FROM src s
+  GROUP BY 1
+)
+SELECT g.region_code,
+       COALESCE(c.display, 'Belum terpetakan') AS label,
+       g.episode_count, g.with_signed_asuhan_gizi
+FROM agg g
+LEFT JOIN terminology.concept c ON c.code = g.region_code
+  AND c.code_system_id = (SELECT id FROM terminology.code_system
+                          WHERE system_uri = 'http://www.kemendagri.go.id/region/2025')
+ORDER BY g.episode_count DESC;
+
+-- name: ListGiziUnitBumilBreakdown :many
+-- Pemicu_bumil per unit (department/ward admission).
+WITH latest AS (
+  SELECT DISTINCT ON (adm.person_id) adm.person_id, s.payload,
+         adm.department_id, adm.ward_id
+  FROM clinical.nutrition_screening_result s
+  JOIN operations.admission adm ON adm.id = s.admission_id
+  WHERE adm.merchant_id = sqlc.arg('merchant_id')::uuid
+    AND s.instrument = 'pemicu_bumil'
+    AND s.calculated_at >= sqlc.arg('window_start')::timestamptz
+    AND s.calculated_at <  sqlc.arg('range_end_excl')::timestamptz
+  ORDER BY adm.person_id, s.calculated_at DESC
+)
+SELECT l.department_id, l.ward_id, COALESCE(w.name, dep.name) AS unit_name,
+       count(*) AS bumil_count,
+       count(*) FILTER (WHERE l.payload->>'kek' = 'true') AS kek,
+       count(*) FILTER (WHERE l.payload->>'anemia' = 'true') AS anemia
+FROM latest l
+LEFT JOIN core.department dep ON dep.id = l.department_id
+LEFT JOIN core.ward w ON w.id = l.ward_id
+GROUP BY l.department_id, l.ward_id, COALESCE(w.name, dep.name)
+ORDER BY bumil_count DESC, unit_name;
+
+-- name: ListGiziUnitAdmissionBreakdown :many
+-- C1/C2 + den M1 per unit.
+SELECT adm.department_id,
+       adm.ward_id,
+       COALESCE(w.name, dep.name) AS unit_name,
+       count(*) AS admission_count,
+       count(*) FILTER (WHERE EXISTS (
+         SELECT 1 FROM clinical.anthropometry a WHERE a.admission_id = adm.id)) AS with_anthropometry,
+       count(*) FILTER (WHERE EXISTS (
+         SELECT 1 FROM clinical.nutrition_screening_result s WHERE s.admission_id = adm.id)) AS with_screening,
+       count(*) FILTER (WHERE EXISTS (
+         SELECT 1 FROM clinical.nutrition_screening_result s
+         WHERE s.admission_id = adm.id
+           AND s.calculated_at - adm.admission_at <= interval '24 hours')) AS screening_within_24h
+FROM operations.admission adm
+LEFT JOIN core.department dep ON dep.id = adm.department_id
+LEFT JOIN core.ward w ON w.id = adm.ward_id
+WHERE adm.merchant_id = sqlc.arg('merchant_id')::uuid
+  AND adm.deleted_at IS NULL
+  AND adm.admission_at >= sqlc.arg('range_start')::timestamptz
+  AND adm.admission_at <  sqlc.arg('range_end_excl')::timestamptz
+GROUP BY adm.department_id, adm.ward_id, COALESCE(w.name, dep.name)
+ORDER BY admission_count DESC, unit_name;
+
+-- name: ListGiziUnitOrderBreakdown :many
+-- M2 per unit.
+SELECT adm.department_id,
+       adm.ward_id,
+       COALESCE(w.name, dep.name) AS unit_name,
+       count(*) AS order_count,
+       count(*) FILTER (WHERE fx.first_assess IS NOT NULL
+                        AND o.created_at - fx.first_assess <= interval '48 hours') AS order_within_48h
+FROM clinical.nutrition_order o
+JOIN operations.admission adm ON adm.id = o.admission_id
+LEFT JOIN core.department dep ON dep.id = adm.department_id
+LEFT JOIN core.ward w ON w.id = adm.ward_id
+LEFT JOIN LATERAL (
+  SELECT LEAST(
+           (SELECT min(s.calculated_at) FROM clinical.nutrition_screening_result s
+            WHERE s.admission_id = o.admission_id),
+           (SELECT min(e.started_at) FROM clinical.nutrition_episode e
+            WHERE e.admission_id = o.admission_id)) AS first_assess
+) fx ON true
+WHERE o.merchant_id = sqlc.arg('merchant_id')::uuid
+  AND o.created_at >= sqlc.arg('range_start')::timestamptz
+  AND o.created_at <  sqlc.arg('range_end_excl')::timestamptz
+GROUP BY adm.department_id, adm.ward_id, COALESCE(w.name, dep.name)
+ORDER BY order_count DESC, unit_name;
+
+-- name: ListGiziUnitEpisodeBreakdown :many
+-- M4 per unit.
+SELECT adm.department_id,
+       adm.ward_id,
+       COALESCE(w.name, dep.name) AS unit_name,
+       count(*) AS episode_count,
+       count(*) FILTER (WHERE EXISTS (
+         SELECT 1 FROM clinical_form.form_instance fi
+         WHERE fi.admission_id = e.admission_id
+           AND fi.form_type = 'asuhan_gizi'
+           AND fi.status = 'signed'
+           AND fi.deleted_at IS NULL)) AS with_signed_asuhan_gizi
+FROM clinical.nutrition_episode e
+JOIN operations.admission adm ON adm.id = e.admission_id
+LEFT JOIN core.department dep ON dep.id = adm.department_id
+LEFT JOIN core.ward w ON w.id = adm.ward_id
+WHERE e.merchant_id = sqlc.arg('merchant_id')::uuid
+  AND e.started_at >= sqlc.arg('range_start')::timestamptz
+  AND e.started_at <  sqlc.arg('range_end_excl')::timestamptz
+GROUP BY adm.department_id, adm.ward_id, COALESCE(w.name, dep.name)
+ORDER BY episode_count DESC, unit_name;

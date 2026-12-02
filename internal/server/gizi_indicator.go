@@ -32,6 +32,7 @@ func RegisterGiziIndicatorRoutes(rg *gin.RouterGroup) {
 	rg.GET("/quality/gizi/population", GiziPopulationHandler)
 	rg.GET("/quality/gizi/quality", GiziQualityHandler)
 	rg.GET("/quality/gizi/breakdown", GiziBreakdownHandler)
+	rg.GET("/quality/gizi/regions", GiziRegionsHandler)
 	rg.GET("/quality/gizi/export.csv", AccessLog("gizi_indicator", "export", "view"), GiziExportCsvHandler)
 }
 
@@ -87,8 +88,15 @@ func parseGiziFilter(c *gin.Context) (giziIndicatorFilter, bool) {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "region_code_invalid"})
 			return f, false
 		}
-		// Resolve kode → concept UUID (filter wilayah) diterapkan Task 4
-		// (gizi_indicator_region.go, query hierarchy).
+		// Resolve kode → concept UUID (Task 4, GetGiziRegionConceptByCode):
+		// filter = person dengan wilayah concept itu (equality, bentuk query
+		// Count* existing narg region_village_concept_id).
+		concept, err := q.GetGiziRegionConceptByCode(c.Request.Context(), rc)
+		if err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "region_code_unknown"})
+			return f, false
+		}
+		f.RegionVillageConceptID = concept.ID
 	}
 	switch g := c.Query("group"); g {
 	case "", "balita", "anak", "bumil":
@@ -315,69 +323,8 @@ func GiziQualityHandler(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"data": env.Payload, "meta": giziIndicatorMeta(f, loc, env)})
 }
 
-// GiziBreakdownHandler godoc
-// @Summary Breakdown indikator per dimensi (dim=unit; dim=region di Task 4)
-// @Tags gizi-indicator
-// @Security BearerAuth
-// @Param dim query string true "unit (region menyusul, Task 4)"
-// @Param code query string false "Kode indikator (default stunting balita)"
-// @Param date_from query string true "Mulai rentang (YYYY-MM-DD, hari merchant)"
-// @Param date_to query string true "Akhir rentang inklusif (YYYY-MM-DD, hari merchant)"
-// @Param region_code query string false "Kode wilayah ber-titik"
-// @Param group query string false "balita|anak|bumil"
-// @Param unit_id query string false "UUID department/ward"
-// @Success 200 {object} apiResponse
-// @Failure 400 {object} apiErrorResponse
-// @Failure 403 {object} apiErrorResponse
-// @Router /quality/gizi/breakdown [get]
-func GiziBreakdownHandler(c *gin.Context) {
-	merchantID := AuthMerchantID(c)
-	if !RequirePermissionForMerchant(c, PermQualityIndicatorView, merchantID) {
-		return
-	}
-	if dim := c.Query("dim"); dim != "unit" {
-		// dim=region + regions katalog = Task 4 (gizi_indicator_region.go).
-		c.JSON(http.StatusBadRequest, gin.H{"error": "dim_invalid"})
-		return
-	}
-	f, ok := parseGiziFilter(c)
-	if !ok {
-		return
-	}
-	q := sqlcgen.New(TxFromContext(c))
-	loc, err := merchantLocation(c.Request.Context(), q, merchantID)
-	if err != nil {
-		respondInternalError(c, err)
-		return
-	}
-	raw, err := q.GiziIndicatorFingerprint(c.Request.Context(), merchantID)
-	if err != nil {
-		respondInternalError(c, err)
-		return
-	}
-	fp := giziIndicatorFingerprint("unit", f, raw)
-	cached, hit := giziIndicatorCacheGet(merchantID, fp)
-	env, _ := cached.(giziIndicatorEnvelope)
-	if !hit {
-		rows, err := computeUnitBreakdown(c.Request.Context(), q, f)
-		if err != nil {
-			respondInternalError(c, err)
-			return
-		}
-		pc, ac, err := giziIndicatorCounts(c.Request.Context(), q, f)
-		if err != nil {
-			respondInternalError(c, err)
-			return
-		}
-		env = giziIndicatorEnvelope{
-			Payload:     rows,
-			PersonCount: pc, AdmCount: ac,
-			RegionCode: c.Query("region_code"), Group: c.Query("group"), Unit: c.Query("unit_id"),
-		}
-		giziIndicatorCachePut(merchantID, fp, env)
-	}
-	c.JSON(http.StatusOK, gin.H{"data": env.Payload, "meta": giziIndicatorMeta(f, loc, env)})
-}
+// GiziBreakdownHandler dipindah ke gizi_indicator_region.go (Task 4:
+// dim=region + level + parent_code + nilai per `code`).
 
 // giziFmtCsv desimal titik 2 tempat (kontrak export CSV).
 func giziFmtCsv(f float64) string {
