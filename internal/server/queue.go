@@ -514,7 +514,9 @@ func checkInJourney(c *gin.Context, q *sqlcgen.Queries, journey sqlcgen.Operatio
 // @Security BearerAuth
 // @Param X-Merchant-ID header string true "Active merchant UUID"
 // @Param queue_type query string true "Queue stage (pendaftaran/perawat/dokter)"
-// @Param date query string false "Filter by check-in date, YYYY-MM-DD (omit for all dates)"
+// @Param date_from query string false "Range start date, YYYY-MM-DD (inclusive)"
+// @Param date_to query string false "Range end date, YYYY-MM-DD (inclusive)"
+// @Param date query string false "Single-day shorthand — expands to date_from=date_to (deprecated)"
 // @Param status query string false "Comma-separated statuses (e.g. waiting,called,in_progress); omit for all"
 // @Param search query string false "Filter by patient name or medical record no (partial match)"
 // @Param limit query int false "Page size"
@@ -539,20 +541,44 @@ func ListQueueBoardHandler(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid date, expected YYYY-MM-DD"})
 		return
 	}
+	// `date` lama tetap shorthand satu hari: bila date_from/date_to kosong.
+	dateFrom, dateTo := c.Query("date_from"), c.Query("date_to")
+	if date.Valid && dateFrom == "" && dateTo == "" {
+		dateFrom, dateTo = optDateStr(date), optDateStr(date)
+	}
+	parsedFrom, err := optDate(dateFrom)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid date, expected YYYY-MM-DD"})
+		return
+	}
+	parsedTo, err := optDate(dateTo)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid date, expected YYYY-MM-DD"})
+		return
+	}
 	var statuses []string
 	if raw := c.Query("status"); raw != "" {
 		statuses = strings.Split(raw, ",")
 	}
 	limit, offset := paginationParams(c)
 	q := sqlcgen.New(TxFromContext(c))
+	tz := merchantTZ(c.Request.Context(), q, merchantID)
 	board, err := q.ListQueueBoard(c.Request.Context(), sqlcgen.ListQueueBoardParams{
-		MerchantID: merchantID, QueueType: queueType, Date: date, Statuses: statuses,
+		MerchantID: merchantID, QueueType: queueType, DateFrom: parsedFrom, DateTo: parsedTo, Statuses: statuses,
 		Search: optText(c.Query("search")), Limit: limit, Offset: offset,
-		Tz: merchantTZ(c.Request.Context(), q, merchantID),
+		Tz: tz,
 	})
 	if err != nil {
 		respondInternalError(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"data": board, "meta": gin.H{"limit": limit, "offset": offset}})
+	total, err := q.CountQueueBoard(c.Request.Context(), sqlcgen.CountQueueBoardParams{
+		MerchantID: merchantID, QueueType: queueType, DateFrom: parsedFrom, DateTo: parsedTo,
+		Statuses: statuses, Search: optText(c.Query("search")), Tz: tz,
+	})
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"data": board, "meta": gin.H{"limit": limit, "offset": offset, "total": total}})
 }

@@ -6,7 +6,8 @@
 SELECT * FROM operations.queue_board
 WHERE merchant_id = $1
   AND queue_type = $2
-  AND (sqlc.narg('date')::date IS NULL OR (created_at AT TIME ZONE sqlc.arg('tz')::text)::date = sqlc.narg('date')::date)
+  AND (sqlc.narg('date_from')::date IS NULL OR (created_at AT TIME ZONE sqlc.arg('tz')::text)::date >= sqlc.narg('date_from')::date)
+  AND (sqlc.narg('date_to')::date IS NULL OR (created_at AT TIME ZONE sqlc.arg('tz')::text)::date <= sqlc.narg('date_to')::date)
   AND (sqlc.narg('statuses')::text[] IS NULL OR status = ANY(sqlc.narg('statuses')::text[]))
   AND (
     sqlc.narg('search')::text IS NULL
@@ -15,3 +16,16 @@ WHERE merchant_id = $1
   )
 ORDER BY created_at
 LIMIT $3 OFFSET $4;
+
+-- name: CountQueueBoard :one
+SELECT count(*) AS total FROM operations.queue_board
+WHERE merchant_id = $1
+  AND queue_type = $2
+  AND (sqlc.narg('date_from')::date IS NULL OR (created_at AT TIME ZONE sqlc.arg('tz')::text)::date >= sqlc.narg('date_from')::date)
+  AND (sqlc.narg('date_to')::date IS NULL OR (created_at AT TIME ZONE sqlc.arg('tz')::text)::date <= sqlc.narg('date_to')::date)
+  AND (sqlc.narg('statuses')::text[] IS NULL OR status = ANY(sqlc.narg('statuses')::text[]))
+  AND (
+    sqlc.narg('search')::text IS NULL
+    OR person_full_name ILIKE '%' || sqlc.narg('search')::text || '%'
+    OR person_medical_record_no ILIKE '%' || sqlc.narg('search')::text || '%'
+  );
