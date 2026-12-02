@@ -330,3 +330,110 @@ func TestNutritionPackageForbidden403(t *testing.T) {
 		t.Fatalf("list no-perm = %d, want 403", rec.Code)
 	}
 }
+
+// packageTarget — baca 3 field sasaran dari payload detail GET.
+func packageTarget(t *testing.T, router *gin.Engine, token, companyID, merchantID, pkgID string) map[string]any {
+	t.Helper()
+	rec, resp := cfDo(t, router, http.MethodGet, "/api/v1/clinical/nutrition-packages/"+pkgID, token, companyID, merchantID, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("get = %d: %s", rec.Code, rec.Body.String())
+	}
+	return resp["data"].(map[string]any)
+}
+
+// TestNutritionPackageTarget — kontrak sasaran paket formulasi (plan
+// 2026-12-02-gizi-g2-ui-revisi-api Task 2, spec §4/§6): create/get null vs
+// lengkap; validasi 400 flat; PATCH replace-set menghapus & menulis sasaran.
+func TestNutritionPackageTarget(t *testing.T) {
+	ctx := context.Background()
+	pool := newTestPostgresPool(t, ctx)
+	router := newTestRouter(t, ctx, pool)
+	companyID, merchantID, token := seedPackageFixture(t, ctx, pool, router, "pkgtarget")
+
+	// 1) Create tanpa sasaran → get target_* = null.
+	pkg := packageCreate(t, router, token, companyID, merchantID, packageCreateBody())
+	pkgID := pkg["id"].(string)
+	d := packageTarget(t, router, token, companyID, merchantID, pkgID)
+	if d["target_profile"] != nil || d["target_age_months"] != nil || d["target_gender"] != nil {
+		t.Fatalf("tanpa sasaran: target = %v/%v/%v, want null semua",
+			d["target_profile"], d["target_age_months"], d["target_gender"])
+	}
+
+	// 2) Create dengan sasaran lengkap → get mengembalikan sama.
+	full := packageCreateBody()
+	full["name"] = "Paket Sasaran Lengkap" // nama unik per paket (UNIQUE merchant+nama)
+	full["target_profile"] = "balita"
+	full["target_age_months"] = 10
+	full["target_gender"] = "u"
+	pkgFull := packageCreate(t, router, token, companyID, merchantID, full)
+	d = packageTarget(t, router, token, companyID, merchantID, pkgFull["id"].(string))
+	if d["target_profile"] != "balita" || d["target_age_months"].(float64) != 10 || d["target_gender"] != "u" {
+		t.Fatalf("sasaran lengkap = %v/%v/%v, want balita/10/u",
+			d["target_profile"], d["target_age_months"], d["target_gender"])
+	}
+
+	// 3) Create hanya target_profile → 400 "Sasaran paket tidak lengkap".
+	partial := packageCreateBody()
+	partial["target_profile"] = "balita"
+	rec, resp := cfDo(t, router, http.MethodPost, "/api/v1/clinical/nutrition-packages", token, companyID, merchantID, partial)
+	if rec.Code != http.StatusBadRequest || resp["error"] != "Sasaran paket tidak lengkap" {
+		t.Fatalf("partial = %d %v", rec.Code, resp)
+	}
+
+	// 4) Profil di luar validGiziProfiles → 400 "Profil sasaran tidak valid".
+	bad := packageCreateBody()
+	bad["target_profile"], bad["target_age_months"], bad["target_gender"] = "xxx", 10, "u"
+	rec, resp = cfDo(t, router, http.MethodPost, "/api/v1/clinical/nutrition-packages", token, companyID, merchantID, bad)
+	if rec.Code != http.StatusBadRequest || resp["error"] != "Profil sasaran tidak valid" {
+		t.Fatalf("bad profile = %d %v", rec.Code, resp)
+	}
+
+	// 5) Gender bukan m|f|u → 400 "Gender sasaran tidak valid".
+	badG := packageCreateBody()
+	badG["target_profile"], badG["target_age_months"], badG["target_gender"] = "balita", 10, "z"
+	rec, resp = cfDo(t, router, http.MethodPost, "/api/v1/clinical/nutrition-packages", token, companyID, merchantID, badG)
+	if rec.Code != http.StatusBadRequest || resp["error"] != "Gender sasaran tidak valid" {
+		t.Fatalf("bad gender = %d %v", rec.Code, resp)
+	}
+
+	// 6) Usia di luar 0–1200 → 400 "Usia sasaran tidak valid".
+	badA := packageCreateBody()
+	badA["target_profile"], badA["target_age_months"], badA["target_gender"] = "balita", 1201, "u"
+	rec, resp = cfDo(t, router, http.MethodPost, "/api/v1/clinical/nutrition-packages", token, companyID, merchantID, badA)
+	if rec.Code != http.StatusBadRequest || resp["error"] != "Usia sasaran tidak valid" {
+		t.Fatalf("bad age = %d %v", rec.Code, resp)
+	}
+
+	// 7) PATCH replace-set TANPA field sasaran → target_* = null (terhapus).
+	patchBody := map[string]any{
+		"name": "Paket Sasaran Revisi", "kind": "mpasi", "notes": "revisi",
+		"items":                []map[string]any{{"code": "SG001", "grams": 200.0}},
+		"expected_row_version": 1,
+	}
+	rec, resp = cfDo(t, router, http.MethodPatch, "/api/v1/clinical/nutrition-packages/"+pkgFull["id"].(string),
+		token, companyID, merchantID, patchBody)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("patch tanpa sasaran = %d: %s", rec.Code, rec.Body.String())
+	}
+	d = packageTarget(t, router, token, companyID, merchantID, pkgFull["id"].(string))
+	if d["target_profile"] != nil || d["target_age_months"] != nil || d["target_gender"] != nil {
+		t.Fatalf("patch tanpa sasaran: target = %v/%v/%v, want null semua",
+			d["target_profile"], d["target_age_months"], d["target_gender"])
+	}
+
+	// 8) PATCH dengan sasaran baru (row_version kini 2) → tersimpan.
+	patchBody["target_profile"] = "anak"
+	patchBody["target_age_months"] = 30
+	patchBody["target_gender"] = "f"
+	patchBody["expected_row_version"] = 2
+	rec, resp = cfDo(t, router, http.MethodPatch, "/api/v1/clinical/nutrition-packages/"+pkgFull["id"].(string),
+		token, companyID, merchantID, patchBody)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("patch sasaran = %d: %s", rec.Code, rec.Body.String())
+	}
+	d = packageTarget(t, router, token, companyID, merchantID, pkgFull["id"].(string))
+	if d["target_profile"] != "anak" || d["target_age_months"].(float64) != 30 || d["target_gender"] != "f" {
+		t.Fatalf("patch sasaran = %v/%v/%v, want anak/30/f",
+			d["target_profile"], d["target_age_months"], d["target_gender"])
+	}
+}

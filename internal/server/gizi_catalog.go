@@ -507,8 +507,53 @@ type nutritionPackageRequest struct {
 	Name               string                        `json:"name"`
 	Kind               string                        `json:"kind"`
 	Notes              *string                       `json:"notes"`
+	TargetProfile      *string                       `json:"target_profile"`
+	TargetAgeMonths    *int                          `json:"target_age_months"`
+	TargetGender       *string                       `json:"target_gender"`
 	Items              []nutritionPackageItemRequest `json:"items"`
 	ExpectedRowVersion *int64                        `json:"expected_row_version"`
+}
+
+// targetFieldsSet menghitung berapa dari 3 pointer sasaran yang non-nil.
+func targetFieldsSet(req *nutritionPackageRequest) int {
+	n := 0
+	if req.TargetProfile != nil {
+		n++
+	}
+	if req.TargetAgeMonths != nil {
+		n++
+	}
+	if req.TargetGender != nil {
+		n++
+	}
+	return n
+}
+
+// validateNutritionPackageTarget mengembalikan pesan 400 flat untuk sasaran
+// yang tidak lengkap/tidak valid ("" bila kosong penuh atau lengkap+valid).
+// Kontrak: sebagian terisi → "Sasaran paket tidak lengkap"; profil di luar
+// validGiziProfiles → "Profil sasaran tidak valid"; gender bukan m|f|u →
+// "Gender sasaran tidak valid"; usia di luar 0–1200 → "Usia sasaran tidak valid".
+func validateNutritionPackageTarget(req *nutritionPackageRequest) string {
+	set := targetFieldsSet(req)
+	if set == 0 {
+		return ""
+	}
+	if set < 3 {
+		return "Sasaran paket tidak lengkap"
+	}
+	if !validGiziProfiles[*req.TargetProfile] {
+		return "Profil sasaran tidak valid"
+	}
+	switch *req.TargetGender {
+	case "m", "f", "u":
+	default:
+		return "Gender sasaran tidak valid"
+	}
+	if *req.TargetAgeMonths < 0 || *req.TargetAgeMonths > 1200 {
+		return "Usia sasaran tidak valid"
+	}
+	return ""
 }
 
 // resolvePackageItems maps request codes to food_item IDs (active edition).
@@ -538,27 +583,29 @@ func resolvePackageItems(c *gin.Context, q *sqlcgen.Queries, items []nutritionPa
 }
 
 // validateNutritionPackageRequest enforces the flat 400 contract messages.
-func validateNutritionPackageRequest(req *nutritionPackageRequest) (string, pgtype.Text, bool) {
+// targetErr non-empty berarti sasaran tidak lengkap/invalid (400 kontrak).
+func validateNutritionPackageRequest(req *nutritionPackageRequest) (string, pgtype.Text, string, bool) {
 	name := strings.TrimSpace(req.Name)
 	if name == "" {
-		return "", pgtype.Text{}, false
+		return "", pgtype.Text{}, "", false
 	}
 	if !validNutritionPackageKinds[req.Kind] {
-		return "", pgtype.Text{}, false
+		return "", pgtype.Text{}, "", false
 	}
 	if len(req.Items) < 1 {
-		return "", pgtype.Text{}, false
+		return "", pgtype.Text{}, "", false
 	}
 	for _, it := range req.Items {
 		if it.Grams == nil || *it.Grams <= 0 {
-			return "", pgtype.Text{}, false
+			return "", pgtype.Text{}, "", false
 		}
 	}
+	targetErr := validateNutritionPackageTarget(req)
 	var notes pgtype.Text
 	if req.Notes != nil {
 		notes = pgtype.Text{String: *req.Notes, Valid: true}
 	}
-	return name, notes, true
+	return name, notes, targetErr, true
 }
 
 // nutritionPackageJSON renders the package row (+ items when provided) to the
@@ -568,14 +615,17 @@ func nutritionPackageJSON(p sqlcgen.ClinicalNutritionPackage, items []gin.H) gin
 		items = []gin.H{}
 	}
 	return gin.H{
-		"id":          uuidJSON(p.ID),
-		"name":        p.Name,
-		"kind":        p.Kind,
-		"notes":       nullableText(p.Notes),
-		"row_version": p.RowVersion,
-		"created_at":  tsJSON(p.CreatedAt),
-		"updated_at":  tsJSON(p.UpdatedAt),
-		"items":       items,
+		"id":                uuidJSON(p.ID),
+		"name":              p.Name,
+		"kind":              p.Kind,
+		"notes":             nullableText(p.Notes),
+		"target_profile":    nullableText(p.TargetProfile),
+		"target_age_months": intOrNil(p.TargetAgeMonths),
+		"target_gender":     nullableText(p.TargetGender),
+		"row_version":       p.RowVersion,
+		"created_at":        tsJSON(p.CreatedAt),
+		"updated_at":        tsJSON(p.UpdatedAt),
+		"items":             items,
 	}
 }
 
@@ -603,9 +653,11 @@ func CreateNutritionPackageHandler(c *gin.Context) {
 	if !bindJSONOrFields(c, &req) {
 		return
 	}
-	name, notes, okReq := validateNutritionPackageRequest(&req)
-	if !okReq {
-		if strings.TrimSpace(req.Name) == "" {
+	name, notes, targetErr, okReq := validateNutritionPackageRequest(&req)
+	if !okReq || targetErr != "" {
+		if targetErr != "" {
+			c.JSON(http.StatusBadRequest, gin.H{"error": targetErr})
+		} else if strings.TrimSpace(req.Name) == "" {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "Nama paket wajib diisi"})
 		} else if !validNutritionPackageKinds[req.Kind] {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "Jenis paket tidak valid"})
@@ -623,6 +675,9 @@ func CreateNutritionPackageHandler(c *gin.Context) {
 	if err := q.CreateNutritionPackage(ctx, sqlcgen.CreateNutritionPackageParams{
 		CompanyId: AuthCompanyID(c), MerchantId: merchantID, Name: name,
 		Kind: req.Kind, Notes: notes, CreatedBy: AuthUserID(c),
+		TargetProfile:   nargText(req.TargetProfile),
+		TargetAgeMonths: kebIntPtr(req.TargetAgeMonths),
+		TargetGender:    nargText(req.TargetGender),
 	}); err != nil {
 		if isUniqueViolation(err) {
 			c.JSON(http.StatusConflict, gin.H{"error": "Paket dengan nama itu sudah ada"})
@@ -843,9 +898,11 @@ func PatchNutritionPackageHandler(c *gin.Context) {
 	if !bindJSONOrFields(c, &req) {
 		return
 	}
-	name, notes, okReq := validateNutritionPackageRequest(&req)
-	if !okReq {
-		if strings.TrimSpace(req.Name) == "" {
+	name, notes, targetErr, okReq := validateNutritionPackageRequest(&req)
+	if !okReq || targetErr != "" {
+		if targetErr != "" {
+			c.JSON(http.StatusBadRequest, gin.H{"error": targetErr})
+		} else if strings.TrimSpace(req.Name) == "" {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "Nama paket wajib diisi"})
 		} else if !validNutritionPackageKinds[req.Kind] {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "Jenis paket tidak valid"})
@@ -876,6 +933,9 @@ func PatchNutritionPackageHandler(c *gin.Context) {
 	}
 	if err := q.UpdateNutritionPackage(ctx, sqlcgen.UpdateNutritionPackageParams{
 		ID: id, Name: name, Kind: req.Kind, Notes: notes,
+		TargetProfile:   nargText(req.TargetProfile),
+		TargetAgeMonths: kebIntPtr(req.TargetAgeMonths),
+		TargetGender:    nargText(req.TargetGender),
 	}); err != nil {
 		if isUniqueViolation(err) {
 			c.JSON(http.StatusConflict, gin.H{"error": "Paket dengan nama itu sudah ada"})
