@@ -759,6 +759,8 @@ func packageItemsJSON(c *gin.Context, q *sqlcgen.Queries, merchantID pgtype.UUID
 // @Param X-Merchant-ID header string true "Active merchant UUID"
 // @Param search query string false "Search name"
 // @Param kind query string false "Kind (menu_ranap|pmt|mpasi)"
+// @Param target_profile query string false "Filter target profile (balita|anak|dewasa|lansia|bumil|menyusui)"
+// @Param sort query string false "Sort (updated_desc default|updated_asc|name_asc|name_desc)"
 // @Param limit query int false "Page size (default 20, max 100)"
 // @Param offset query int false "Page offset"
 // @Success 200 {object} apiResponse
@@ -782,16 +784,28 @@ func ListNutritionPackagesHandler(c *gin.Context) {
 	if v := c.Query("kind"); v != "" {
 		kind = pgtype.Text{String: v, Valid: true}
 	}
+	// Filter profil sasaran: nilai di luar allowlist diabaikan (NULL).
+	var targetProfile pgtype.Text
+	if v := c.Query("target_profile"); v != "" && validGiziProfiles[v] {
+		targetProfile = pgtype.Text{String: v, Valid: true}
+	}
+	// Sort: nilai tak dikenal → default updated_desc (tanpa 400).
+	sort := "updated_desc"
+	switch c.Query("sort") {
+	case "updated_asc", "name_asc", "name_desc":
+		sort = c.Query("sort")
+	}
 	q := sqlcgen.New(TxFromContext(c))
 	rows, err := q.ListNutritionPackages(c.Request.Context(), sqlcgen.ListNutritionPackagesParams{
-		MerchantId: merchantID, Search: search, Kind: kind, Limit: limit, Offset: offset,
+		MerchantId: merchantID, Search: search, Kind: kind,
+		TargetProfile: targetProfile, Sort: sort, Limit: limit, Offset: offset,
 	})
 	if err != nil {
 		respondInternalError(c, err)
 		return
 	}
 	total, err := q.CountNutritionPackages(c.Request.Context(), sqlcgen.CountNutritionPackagesParams{
-		MerchantId: merchantID, Search: search, Kind: kind,
+		MerchantId: merchantID, Search: search, Kind: kind, TargetProfile: targetProfile,
 	})
 	if err != nil {
 		respondInternalError(c, err)
@@ -799,12 +813,36 @@ func ListNutritionPackagesHandler(c *gin.Context) {
 	}
 	data := make([]gin.H, 0, len(rows))
 	for _, r := range rows {
+		targetProfile := any(nil)
+		if r.TargetProfile.Valid {
+			targetProfile = r.TargetProfile.String
+		}
+		targetAge := any(nil)
+		if r.TargetAgeMonths.Valid {
+			targetAge = r.TargetAgeMonths.Int32
+		}
+		targetGender := any(nil)
+		if r.TargetGender.Valid {
+			targetGender = r.TargetGender.String
+		}
+		// Biaya/porsi: partial bila ada item tanpa harga; total dibulatkan
+		// 2 desimal hanya bila semua item berharga (missing_count == 0),
+		// selain itu null. cost_sum NULL (paket 0 item) → total null.
+		costTotal := any(nil)
+		if r.CostMissingCount == 0 && r.ItemCount > 0 {
+			costTotal = math.Round(float64(r.CostSum)*100) / 100
+		}
 		data = append(data, gin.H{
-			"id":         uuidJSON(r.ID),
-			"name":       r.Name,
-			"kind":       r.Kind,
-			"item_count": r.ItemCount,
-			"updated_at": tsJSON(r.UpdatedAt),
+			"id":                uuidJSON(r.ID),
+			"name":              r.Name,
+			"kind":              r.Kind,
+			"target_profile":    targetProfile,
+			"target_age_months": targetAge,
+			"target_gender":     targetGender,
+			"item_count":        r.ItemCount,
+			"cost":              gin.H{"partial": r.CostMissingCount > 0, "total": costTotal, "missing_count": r.CostMissingCount},
+			"created_at":        tsJSON(r.CreatedAt),
+			"updated_at":        tsJSON(r.UpdatedAt),
 		})
 	}
 	c.JSON(http.StatusOK, gin.H{"data": data, "meta": gin.H{"limit": limit, "offset": offset, "total": total}})

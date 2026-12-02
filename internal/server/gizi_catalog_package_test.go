@@ -4,8 +4,10 @@ package server_test
 
 import (
 	"context"
+	"math"
 	"net/http"
 	"net/url"
+	"strings"
 	"testing"
 
 	"github.com/gin-gonic/gin"
@@ -435,5 +437,157 @@ func TestNutritionPackageTarget(t *testing.T) {
 	if d["target_profile"] != "anak" || d["target_age_months"].(float64) != 30 || d["target_gender"] != "f" {
 		t.Fatalf("patch sasaran = %v/%v/%v, want anak/30/f",
 			d["target_profile"], d["target_age_months"], d["target_gender"])
+	}
+}
+
+// 2026-12-02-gizi-g2-ui-revisi-api Task 3, spec §4/§6: list mengembalikan
+// sasaran + biaya/porsi (agregat LATERAL) + filter target_profile & sort.
+// Hitungan dari definisi kontrak (bukan output handler):
+//   - harga AR001 = 18500/1000 g (seed catalog) → per gram 18.5
+//   - harga AR002 di-seed 12000/1000 g → per gram 12
+//   - Paket B (AR001 120 g + AR002 120 g): 18.5×120 + 12×120 = 2220 + 1440
+//     = 3660.00 (2 desimal), partial false
+//   - Paket A (body 4 item): biaya dihitung SAAT LIST (LATERAL) — seed harga
+//     AR002 sudah ada saat list dijalankan → hanya SG001 + BU001 tanpa harga:
+//     missing_count 2, partial true, total null
+func TestNutritionPackageListCost(t *testing.T) {
+	ctx := context.Background()
+	pool := newTestPostgresPool(t, ctx)
+	router := newTestRouter(t, ctx, pool)
+	companyID, merchantID, token := seedPackageFixture(t, ctx, pool, router, "pkgcost")
+
+	// Paket A dibuat SEBELUM seed harga AR002 (3 item tanpa harga).
+	pkgA := packageCreate(t, router, token, companyID, merchantID, packageCreateBody())
+
+	// Harga AR002: 12000 per 1000 g (contoh kontrak: 12 × 120 = 1440).
+	if _, err := pool.Exec(ctx, `INSERT INTO clinical.merchant_food_price
+		(company_id, merchant_id, food_item_id, price, gram_per_unit)
+		VALUES ($1, $2, 'a1000000-0000-0000-0000-000000000002', 12000.00, 1000.00)`,
+		companyID, merchantID); err != nil {
+		t.Fatalf("seed price AR002: %v", err)
+	}
+
+	fullB := map[string]any{
+		"name": "Paket Berharga", "kind": "mpasi",
+		"items": []map[string]any{
+			{"code": "AR001", "grams": 120.0},
+			{"code": "AR002", "grams": 120.0},
+		},
+	}
+	pkgB := packageCreate(t, router, token, companyID, merchantID, fullB)
+
+	// Kasus kontrak "paket 2 item, 1 tanpa harga": AR001 berharga +
+	// SG001 tanpa harga → partial true, missing_count 1, total null.
+	partialC := map[string]any{
+		"name": "Paket Sebagian", "kind": "mpasi",
+		"items": []map[string]any{
+			{"code": "AR001", "grams": 50.0},
+			{"code": "SG001", "grams": 10.0},
+		},
+	}
+	pkgC := packageCreate(t, router, token, companyID, merchantID, partialC)
+
+	rec, resp := cfDo(t, router, http.MethodGet, "/api/v1/clinical/nutrition-packages?search="+url.QueryEscape("Paket"), token, companyID, merchantID, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("list = %d: %s", rec.Code, rec.Body.String())
+	}
+	if resp["meta"].(map[string]any)["total"].(float64) != 3 {
+		t.Fatalf("meta = %v, want total 3", resp["meta"])
+	}
+	byID := map[string]map[string]any{}
+	for _, r := range resp["data"].([]any) {
+		m := r.(map[string]any)
+		byID[m["id"].(string)] = m
+		if _, ok := m["created_at"]; !ok {
+			t.Fatalf("row tanpa created_at: %v", m)
+		}
+	}
+
+	a := byID[pkgA["id"].(string)]
+	costA := a["cost"].(map[string]any)
+	if costA["partial"] != true || costA["total"] != nil || costA["missing_count"].(float64) != 2 {
+		t.Fatalf("cost A = %v (row A = %v), want partial true total null missing 2", costA, a)
+	}
+	b := byID[pkgB["id"].(string)]
+	costB := b["cost"].(map[string]any)
+	if costB["partial"] != false || costB["missing_count"].(float64) != 0 {
+		t.Fatalf("cost B = %v, want partial false missing 0", costB)
+	}
+	if tb, _ := costB["total"].(float64); math.Round(tb*100)/100 != 3660 {
+		t.Fatalf("cost B total = %v, want 3660", costB["total"])
+	}
+	c := byID[pkgC["id"].(string)]
+	costC := c["cost"].(map[string]any)
+	if costC["partial"] != true || costC["total"] != nil || costC["missing_count"].(float64) != 1 {
+		t.Fatalf("cost C = %v, want partial true total null missing 1", costC)
+	}
+}
+
+// Kontrak Task 3: sort=name_asc → baris[0].name < baris[1].name; sort tak
+// dikenal → urutan sama dengan default; target_profile=balita → hanya paket
+// balita dan meta.total sesuai.
+func TestNutritionPackageListSort(t *testing.T) {
+	ctx := context.Background()
+	pool := newTestPostgresPool(t, ctx)
+	router := newTestRouter(t, ctx, pool)
+	companyID, merchantID, token := seedPackageFixture(t, ctx, pool, router, "pkgsort")
+
+	one := func(name string, extra map[string]any) map[string]any {
+		body := map[string]any{
+			"name": name, "kind": "mpasi",
+			"items": []map[string]any{{"code": "AR001", "grams": 10.0}},
+		}
+		for k, v := range extra {
+			body[k] = v
+		}
+		return packageCreate(t, router, token, companyID, merchantID, body)
+	}
+	one("Paket Zulu", nil)
+	one("Paket Alpha", map[string]any{"target_profile": "balita", "target_age_months": 10, "target_gender": "u"})
+	one("Paket Mike", map[string]any{"target_profile": "dewasa", "target_age_months": 30, "target_gender": "f"})
+
+	listNames := func(query string) []string {
+		t.Helper()
+		rec, resp := cfDo(t, router, http.MethodGet, "/api/v1/clinical/nutrition-packages"+query, token, companyID, merchantID, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("list %s = %d: %s", query, rec.Code, rec.Body.String())
+		}
+		names := []string{}
+		for _, r := range resp["data"].([]any) {
+			names = append(names, r.(map[string]any)["name"].(string))
+		}
+		return names
+	}
+
+	def := listNames("")
+	if len(def) != 3 {
+		t.Fatalf("default len = %d, want 3", len(def))
+	}
+	if foo := listNames("?sort=foo"); strings.Join(foo, "|") != strings.Join(def, "|") {
+		t.Fatalf("sort=foo %v != default %v", foo, def)
+	}
+	asc := listNames("?sort=name_asc")
+	if !(asc[0] < asc[1] && asc[1] < asc[2]) {
+		t.Fatalf("sort=name_asc = %v, want naik", asc)
+	}
+	if desc := listNames("?sort=name_desc"); desc[0] != asc[2] {
+		t.Fatalf("sort=name_desc[0] = %s, want %s", desc[0], asc[2])
+	}
+
+	rec, resp := cfDo(t, router, http.MethodGet, "/api/v1/clinical/nutrition-packages?target_profile=balita", token, companyID, merchantID, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("filter = %d: %s", rec.Code, rec.Body.String())
+	}
+	if resp["meta"].(map[string]any)["total"].(float64) != 1 {
+		t.Fatalf("filter meta = %v, want total 1", resp["meta"])
+	}
+	rows := resp["data"].([]any)
+	if len(rows) != 1 || rows[0].(map[string]any)["target_profile"] != "balita" {
+		t.Fatalf("filter rows = %v, want hanya balita", rows)
+	}
+	// Baris respons memuat sasaran + cost sesuai kontrak.
+	row := rows[0].(map[string]any)
+	if row["target_age_months"].(float64) != 10 || row["target_gender"] != "u" || row["cost"] == nil {
+		t.Fatalf("row = %v", row)
 	}
 }
