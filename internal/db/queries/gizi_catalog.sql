@@ -133,7 +133,7 @@ FROM clinical.nutrition_package p
 LEFT JOIN LATERAL (
     SELECT count(i.id)::int AS item_count,
            count(*) FILTER (WHERE pr.price IS NULL OR pr.gram_per_unit IS NULL OR pr.gram_per_unit = 0)::int AS missing_count,
-           sum(pr.price / pr.gram_per_unit * i.grams) AS cost_sum
+           sum(pr.price / pr.gram_per_unit * i.grams)::bigint AS cost_sum
     FROM clinical.nutrition_package_item i
     LEFT JOIN clinical.merchant_food_price pr ON pr.food_item_id = i.food_item_id AND pr.merchant_id = p.merchant_id
     WHERE i.package_id = p.id

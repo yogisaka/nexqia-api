@@ -591,3 +591,46 @@ func TestNutritionPackageListSort(t *testing.T) {
 		t.Fatalf("row = %v", row)
 	}
 }
+
+// TestNutritionPackageListFractionalPrice — harga PECAHAN tidak boleh 500:
+// sebelum cast ::bigint, sum(price/gram_per_unit*grams) numeric pecahan gagal
+// scan ke int64. Fixture: AR001 diubah ke price 1850.5 / gram_per_unit 500,
+// paket 1 item grams 137 → cost per item 1850.5/500×137 = 507.037 → hasil
+// cast bigint = 507 (pembulatan Postgres), list tetap 200.
+func TestNutritionPackageListFractionalPrice(t *testing.T) {
+	ctx := context.Background()
+	pool := newTestPostgresPool(t, ctx)
+	router := newTestRouter(t, ctx, pool)
+	companyID, merchantID, token := seedPackageFixture(t, ctx, pool, router, "pkgfrac")
+
+	// Harga pecahan untuk AR001 (satu-satunya item berharga di fixture).
+	if _, err := pool.Exec(ctx, `UPDATE clinical.merchant_food_price
+		SET price = 1850.5, gram_per_unit = 500.00
+		WHERE food_item_id = 'a1000000-0000-0000-0000-000000000001' AND merchant_id = $1`,
+		merchantID); err != nil {
+		t.Fatalf("update fractional price: %v", err)
+	}
+
+	pkg := packageCreate(t, router, token, companyID, merchantID, map[string]any{
+		"name": "Paket Harga Pecahan", "kind": "mpasi",
+		"items": []map[string]any{{"code": "AR001", "grams": 137.0}},
+	})
+	if pkg["id"] == nil {
+		t.Fatalf("create = %v", pkg)
+	}
+
+	rec, resp := cfDo(t, router, http.MethodGet, "/api/v1/clinical/nutrition-packages?search="+url.QueryEscape("Pecahan"), token, companyID, merchantID, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("list fractional = %d: %s", rec.Code, rec.Body.String())
+	}
+	rows := resp["data"].([]any)
+	if len(rows) != 1 {
+		t.Fatalf("rows = %d, want 1", len(rows))
+	}
+	cost := rows[0].(map[string]any)["cost"].(map[string]any)
+	// 1850.5 / 500 × 137 = 507.037 → cast ::bigint → 507; partial false
+	// (semua item berharga), missing_count 0.
+	if cost["total"].(float64) != 507 || cost["partial"] != false || cost["missing_count"].(float64) != 0 {
+		t.Fatalf("cost = %v, want total 507 partial false missing 0", cost)
+	}
+}
