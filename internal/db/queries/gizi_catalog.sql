@@ -81,9 +81,11 @@ FROM ref.mpasi_target ORDER BY age_min_months;
 -- TANPA touch trigger/row_version; paket punya row_version via trg_touch_row).
 
 -- name: CreateNutritionPackage :exec
-INSERT INTO clinical.nutrition_package (company_id, merchant_id, name, kind, notes, created_by)
+INSERT INTO clinical.nutrition_package (company_id, merchant_id, name, kind, notes, created_by,
+    target_profile, target_age_months, target_gender)
 VALUES (sqlc.arg('companyId'), sqlc.arg('merchantId'), sqlc.arg('name'),
-        sqlc.arg('kind'), sqlc.narg('notes'), sqlc.arg('createdBy'));
+        sqlc.arg('kind'), sqlc.narg('notes'), sqlc.arg('createdBy'),
+        sqlc.narg('targetProfile'), sqlc.narg('targetAgeMonths'), sqlc.narg('targetGender'));
 
 -- name: AddPackageItem :exec
 INSERT INTO clinical.nutrition_package_item
@@ -95,42 +97,64 @@ VALUES (sqlc.arg('companyId'), sqlc.arg('merchantId'), sqlc.arg('packageId'),
 DELETE FROM clinical.nutrition_package_item WHERE package_id = sqlc.arg('packageId');
 
 -- name: GetNutritionPackage :one
-SELECT id, company_id, merchant_id, name, kind, notes, created_by, row_version, created_at, updated_at
+SELECT id, company_id, merchant_id, name, kind, notes, created_by, row_version, created_at, updated_at,
+       target_profile, target_age_months, target_gender
 FROM clinical.nutrition_package WHERE id = sqlc.arg('id');
 
 -- name: GetNutritionPackageByName :one
-SELECT id, company_id, merchant_id, name, kind, notes, created_by, row_version, created_at, updated_at
+SELECT id, company_id, merchant_id, name, kind, notes, created_by, row_version, created_at, updated_at,
+       target_profile, target_age_months, target_gender
 FROM clinical.nutrition_package
 WHERE merchant_id = sqlc.arg('merchantId') AND name = sqlc.arg('name');
 
 -- name: GetNutritionPackageForUpdate :one
-SELECT id, company_id, merchant_id, name, kind, notes, created_by, row_version, created_at, updated_at
+SELECT id, company_id, merchant_id, name, kind, notes, created_by, row_version, created_at, updated_at,
+       target_profile, target_age_months, target_gender
 FROM clinical.nutrition_package WHERE id = sqlc.arg('id') FOR UPDATE;
 
 -- name: UpdateNutritionPackage :exec
 UPDATE clinical.nutrition_package
-SET name = sqlc.arg('name'), kind = sqlc.arg('kind'), notes = sqlc.narg('notes')
+SET name = sqlc.arg('name'), kind = sqlc.arg('kind'), notes = sqlc.narg('notes'),
+    target_profile = sqlc.narg('targetProfile'),
+    target_age_months = sqlc.narg('targetAgeMonths'),
+    target_gender = sqlc.narg('targetGender')
 WHERE id = sqlc.arg('id');
 
 -- name: DeleteNutritionPackage :exec
 DELETE FROM clinical.nutrition_package WHERE id = sqlc.arg('id');
 
 -- name: ListNutritionPackages :many
-SELECT p.id, p.name, p.kind, p.updated_at, count(i.id)::int AS item_count
+SELECT p.id, p.name, p.kind, p.target_profile, p.target_age_months, p.target_gender,
+       p.created_at, p.updated_at,
+       COALESCE(c.item_count, 0)::int AS item_count,
+       COALESCE(c.missing_count, 0)::int AS cost_missing_count,
+       c.cost_sum
 FROM clinical.nutrition_package p
-LEFT JOIN clinical.nutrition_package_item i ON i.package_id = p.id
+LEFT JOIN LATERAL (
+    SELECT count(i.id)::int AS item_count,
+           count(*) FILTER (WHERE pr.price IS NULL OR pr.gram_per_unit IS NULL OR pr.gram_per_unit = 0)::int AS missing_count,
+           sum(pr.price / pr.gram_per_unit * i.grams) AS cost_sum
+    FROM clinical.nutrition_package_item i
+    LEFT JOIN clinical.merchant_food_price pr ON pr.food_item_id = i.food_item_id AND pr.merchant_id = p.merchant_id
+    WHERE i.package_id = p.id
+) c ON TRUE
 WHERE p.merchant_id = sqlc.arg('merchantId')
   AND (sqlc.narg('search')::text IS NULL OR p.name ILIKE '%' || sqlc.narg('search')::text || '%')
   AND (sqlc.narg('kind')::text IS NULL OR p.kind = sqlc.narg('kind')::text)
-GROUP BY p.id
-ORDER BY p.updated_at DESC, p.id
+  AND (sqlc.narg('targetProfile')::text IS NULL OR p.target_profile = sqlc.narg('targetProfile')::text)
+ORDER BY
+    CASE WHEN sqlc.arg('sort')::text = 'name_asc' THEN p.name END ASC,
+    CASE WHEN sqlc.arg('sort')::text = 'name_desc' THEN p.name END DESC,
+    CASE WHEN sqlc.arg('sort')::text = 'updated_asc' THEN p.updated_at END ASC,
+    p.updated_at DESC, p.id
 LIMIT sqlc.arg('limit') OFFSET sqlc.arg('offset');
 
 -- name: CountNutritionPackages :one
 SELECT count(*) FROM clinical.nutrition_package p
 WHERE p.merchant_id = sqlc.arg('merchantId')
   AND (sqlc.narg('search')::text IS NULL OR p.name ILIKE '%' || sqlc.narg('search')::text || '%')
-  AND (sqlc.narg('kind')::text IS NULL OR p.kind = sqlc.narg('kind')::text);
+  AND (sqlc.narg('kind')::text IS NULL OR p.kind = sqlc.narg('kind')::text)
+  AND (sqlc.narg('targetProfile')::text IS NULL OR p.target_profile = sqlc.narg('targetProfile')::text);
 
 -- name: ListPackageItemsWithPrice :many
 SELECT i.food_item_id, fi.code, fi.name, i.grams, pr.price, pr.gram_per_unit
