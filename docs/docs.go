@@ -20617,6 +20617,294 @@ const docTemplate = `{
                 }
             }
         },
+        "/quality/gizi/breakdown": {
+            "get": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "tags": [
+                    "gizi-indicator"
+                ],
+                "summary": "Breakdown indikator per dimensi (dim=unit; dim=region di Task 4)",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "unit (region menyusul, Task 4)",
+                        "name": "dim",
+                        "in": "query",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Kode indikator (default stunting balita)",
+                        "name": "code",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "Mulai rentang (YYYY-MM-DD, hari merchant)",
+                        "name": "date_from",
+                        "in": "query",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Akhir rentang inklusif (YYYY-MM-DD, hari merchant)",
+                        "name": "date_to",
+                        "in": "query",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Kode wilayah ber-titik",
+                        "name": "region_code",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "balita|anak|bumil",
+                        "name": "group",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "UUID department/ward",
+                        "name": "unit_id",
+                        "in": "query"
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/server.apiResponse"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/server.apiErrorResponse"
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "$ref": "#/definitions/server.apiErrorResponse"
+                        }
+                    }
+                }
+            }
+        },
+        "/quality/gizi/export.csv": {
+            "get": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "tags": [
+                    "gizi-indicator"
+                ],
+                "summary": "Export CSV indikator (view=population|quality|region|unit; BOM, RFC 4180)",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "population|quality|region|unit",
+                        "name": "view",
+                        "in": "query",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Mulai rentang (YYYY-MM-DD, hari merchant)",
+                        "name": "date_from",
+                        "in": "query",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Akhir rentang inklusif (YYYY-MM-DD, hari merchant)",
+                        "name": "date_to",
+                        "in": "query",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Kode wilayah ber-titik",
+                        "name": "region_code",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "balita|anak|bumil",
+                        "name": "group",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "UUID department/ward",
+                        "name": "unit_id",
+                        "in": "query"
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "CSV",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/server.apiErrorResponse"
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "$ref": "#/definitions/server.apiErrorResponse"
+                        }
+                    }
+                }
+            }
+        },
+        "/quality/gizi/population": {
+            "get": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "tags": [
+                    "gizi-indicator"
+                ],
+                "summary": "KPI + indikator P1–P10 + komposisi TB/U + tren bulanan populasi gizi",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Mulai rentang (YYYY-MM-DD, hari merchant)",
+                        "name": "date_from",
+                        "in": "query",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Akhir rentang inklusif (YYYY-MM-DD, hari merchant)",
+                        "name": "date_to",
+                        "in": "query",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Kode wilayah ber-titik (mis. 33.22.01)",
+                        "name": "region_code",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "balita|anak|bumil",
+                        "name": "group",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "UUID department/ward",
+                        "name": "unit_id",
+                        "in": "query"
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/server.apiResponse"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/server.apiErrorResponse"
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "$ref": "#/definitions/server.apiErrorResponse"
+                        }
+                    }
+                }
+            }
+        },
+        "/quality/gizi/quality": {
+            "get": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "tags": [
+                    "gizi-indicator"
+                ],
+                "summary": "Indikator mutu M1–M5 + K1 + C1–C2 + komposisi capaian + per unit",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Mulai rentang (YYYY-MM-DD, hari merchant)",
+                        "name": "date_from",
+                        "in": "query",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Akhir rentang inklusif (YYYY-MM-DD, hari merchant)",
+                        "name": "date_to",
+                        "in": "query",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Kode wilayah ber-titik (mis. 33.22.01)",
+                        "name": "region_code",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "balita|anak|bumil",
+                        "name": "group",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "UUID department/ward",
+                        "name": "unit_id",
+                        "in": "query"
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/server.apiResponse"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/server.apiErrorResponse"
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "$ref": "#/definitions/server.apiErrorResponse"
+                        }
+                    }
+                }
+            }
+        },
         "/queue": {
             "get": {
                 "security": [

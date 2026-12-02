@@ -178,6 +178,8 @@ func NewRouter(pool *pgxpool.Pool, redisClient *redis.Client, cfg config.Config)
 	RegisterAuditRoutes(locked, cfg)
 	// Patient safety incident core API (spec 2026-10-20-permenkes-6-2026 §4 Fase B).
 	RegisterIncidentRoutes(locked)
+	// Gizi G3: indikator mutu & populasi (spec 2026-12-02 §6).
+	RegisterGiziIndicatorRoutes(locked)
 	RegisterIntegrationRoutes(locked, cfg)
 
 	platform := v1.Group("/platform", PlatformTxMiddleware(pool))
