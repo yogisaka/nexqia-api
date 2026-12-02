@@ -593,10 +593,10 @@ func TestNutritionPackageListSort(t *testing.T) {
 }
 
 // TestNutritionPackageListFractionalPrice — harga PECAHAN tidak boleh 500:
-// sebelum cast ::bigint, sum(price/gram_per_unit*grams) numeric pecahan gagal
-// scan ke int64. Fixture: AR001 diubah ke price 1850.5 / gram_per_unit 500,
-// paket 1 item grams 137 → cost per item 1850.5/500×137 = 507.037 → hasil
-// cast bigint = 507 (pembulatan Postgres), list tetap 200.
+// sum(price/gram_per_unit*grams) numeric pecahan dulu gagal scan ke int64;
+// kini round(COALESCE(...),2)::float8 (CostSum float64). Fixture: AR001
+// diubah ke price 1850.5 / gram_per_unit 500, paket 1 item grams 137 → cost
+// per item 1850.5/500×137 = 507.037 → round 2 = 507.04, list tetap 200.
 func TestNutritionPackageListFractionalPrice(t *testing.T) {
 	ctx := context.Background()
 	pool := newTestPostgresPool(t, ctx)
@@ -628,10 +628,9 @@ func TestNutritionPackageListFractionalPrice(t *testing.T) {
 		t.Fatalf("rows = %d, want 1", len(rows))
 	}
 	cost := rows[0].(map[string]any)["cost"].(map[string]any)
-	// 1850.5 / 500 × 137 = 507.037 → cast ::bigint → 507; partial false
-	// (semua item berharga), missing_count 0.
-	if cost["total"].(float64) != 507 || cost["partial"] != false || cost["missing_count"].(float64) != 0 {
-		t.Fatalf("cost = %v, want total 507 partial false missing 0", cost)
+	// 1850.5 / 500 × 137 = 507.037 → round 2 desimal → 507.04 (float8).
+	if cost["total"].(float64) != 507.04 || cost["partial"] != false || cost["missing_count"].(float64) != 0 {
+		t.Fatalf("cost = %v, want total 507.04 partial false missing 0", cost)
 	}
 }
 
