@@ -634,3 +634,37 @@ func TestNutritionPackageListFractionalPrice(t *testing.T) {
 		t.Fatalf("cost = %v, want total 507 partial false missing 0", cost)
 	}
 }
+
+// TestNutritionPackageListZeroItems — paket TANPA item (INSERT langsung;
+// create API mewajibkan ≥1 item) → list 200 bukan 500: sum() kosong = NULL
+// sebelumnya gagal scan ke CostSum int64; COALESCE(…, 0)::bigint → item_count
+// 0, cost.total null (guard handler gizi_catalog.go ItemCount > 0).
+func TestNutritionPackageListZeroItems(t *testing.T) {
+	ctx := context.Background()
+	pool := newTestPostgresPool(t, ctx)
+	router := newTestRouter(t, ctx, pool)
+	companyID, merchantID, userID, token := noSeedEnv(t, ctx, pool, router, "pkgzero")
+
+	if _, err := pool.Exec(ctx, `INSERT INTO clinical.nutrition_package
+		(company_id, merchant_id, name, kind, created_by) VALUES ($1, $2, $3, 'mpasi', $4)`,
+		companyID, merchantID, "Paket Kosong", userID); err != nil {
+		t.Fatalf("seed zero-item package: %v", err)
+	}
+
+	rec, resp := cfDo(t, router, http.MethodGet, "/api/v1/clinical/nutrition-packages?search="+url.QueryEscape("Kosong"), token, companyID, merchantID, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("list zero-item = %d: %s", rec.Code, rec.Body.String())
+	}
+	rows := resp["data"].([]any)
+	if len(rows) != 1 {
+		t.Fatalf("rows = %d, want 1", len(rows))
+	}
+	row := rows[0].(map[string]any)
+	if row["item_count"].(float64) != 0 {
+		t.Fatalf("item_count = %v, want 0", row["item_count"])
+	}
+	cost := row["cost"].(map[string]any)
+	if cost["total"] != nil || cost["partial"] != false || cost["missing_count"].(float64) != 0 {
+		t.Fatalf("cost = %v, want total null partial false missing 0", cost)
+	}
+}
