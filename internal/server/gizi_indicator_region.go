@@ -399,11 +399,11 @@ func computeUnitBreakdownRows(ctx context.Context, q *sqlcgen.Queries, f giziInd
 	switch giziBreakdownFamilyOf(code) {
 	case "anthro":
 		rows, err := q.ListGiziUnitBreakdown(ctx, sqlcgen.ListGiziUnitBreakdownParams{
-			MerchantID:             f.MerchantID,
-			WindowStart:            pgtype.Timestamptz{Time: f.WindowStart, Valid: true},
-			RangeEndExcl:           pgtype.Timestamptz{Time: f.RangeEndExcl, Valid: true},
-			RegionVillageConceptID: f.RegionVillageConceptID,
-			UnitID:                 f.UnitID,
+			MerchantID:   f.MerchantID,
+			WindowStart:  pgtype.Timestamptz{Time: f.WindowStart, Valid: true},
+			RangeEndExcl: pgtype.Timestamptz{Time: f.RangeEndExcl, Valid: true},
+			RegionCode:   pgtype.Text{String: f.RegionCode, Valid: f.RegionCode != ""},
+			UnitID:       f.UnitID,
 		})
 		if err != nil {
 			return nil, err

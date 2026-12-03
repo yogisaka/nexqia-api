@@ -16,7 +16,15 @@ WITH latest AS (
   WHERE a.merchant_id = sqlc.arg('merchant_id')::uuid
     AND a.measured_at >= sqlc.arg('window_start')::timestamptz
     AND a.measured_at <  sqlc.arg('range_end_excl')::timestamptz
-    AND (sqlc.narg('region_village_concept_id')::uuid IS NULL OR p.region_village_concept_id = sqlc.narg('region_village_concept_id')::uuid)
+    AND (sqlc.narg('region_code')::text IS NULL
+         OR EXISTS (SELECT 1
+                    FROM terminology.concept vc
+                    JOIN terminology.code_system cs ON cs.id = vc.code_system_id
+                    WHERE vc.id = p.region_village_concept_id
+                      AND vc.is_active
+                      AND cs.system_uri = 'http://www.kemendagri.go.id/region/2025'
+                      AND (vc.code = sqlc.narg('region_code')::text
+                           OR vc.code LIKE sqlc.narg('region_code')::text || '.%')))
     AND (sqlc.narg('unit_id')::uuid IS NULL OR a.admission_id IN (
           SELECT adm.id FROM operations.admission adm
           WHERE adm.department_id = sqlc.narg('unit_id')::uuid OR adm.ward_id = sqlc.narg('unit_id')::uuid))
@@ -51,9 +59,16 @@ WITH latest AS (
     AND s.instrument = 'pemicu_bumil'
     AND s.calculated_at >= sqlc.arg('window_start')::timestamptz
     AND s.calculated_at <  sqlc.arg('range_end_excl')::timestamptz
-    AND (sqlc.narg('region_village_concept_id')::uuid IS NULL
-         OR adm.person_id IN (SELECT p.id FROM core.person p
-              WHERE p.region_village_concept_id = sqlc.narg('region_village_concept_id')::uuid))
+    AND (sqlc.narg('region_code')::text IS NULL
+         OR EXISTS (SELECT 1
+                    FROM core.person p
+                    JOIN terminology.concept vc ON vc.id = p.region_village_concept_id
+                    JOIN terminology.code_system cs ON cs.id = vc.code_system_id
+                    WHERE p.id = adm.person_id
+                      AND vc.is_active
+                      AND cs.system_uri = 'http://www.kemendagri.go.id/region/2025'
+                      AND (vc.code = sqlc.narg('region_code')::text
+                           OR vc.code LIKE sqlc.narg('region_code')::text || '.%')))
     AND (sqlc.narg('unit_id')::uuid IS NULL
          OR adm.department_id = sqlc.narg('unit_id')::uuid
          OR adm.ward_id = sqlc.narg('unit_id')::uuid)
@@ -195,8 +210,15 @@ latest AS (
        AND a.measured_at >= mt.m - interval '11 months'
        AND a.measured_at <  mt.m + interval '1 month'
   JOIN core.person p ON p.id = a.person_id
-       AND (sqlc.narg('region_village_concept_id')::uuid IS NULL
-            OR p.region_village_concept_id = sqlc.narg('region_village_concept_id')::uuid)
+       AND (sqlc.narg('region_code')::text IS NULL
+            OR EXISTS (SELECT 1
+                       FROM terminology.concept vc
+                       JOIN terminology.code_system cs ON cs.id = vc.code_system_id
+                       WHERE vc.id = p.region_village_concept_id
+                         AND vc.is_active
+                         AND cs.system_uri = 'http://www.kemendagri.go.id/region/2025'
+                         AND (vc.code = sqlc.narg('region_code')::text
+                              OR vc.code LIKE sqlc.narg('region_code')::text || '.%')))
        AND (sqlc.narg('unit_id')::uuid IS NULL OR a.admission_id IN (
              SELECT adm.id FROM operations.admission adm
              WHERE adm.department_id = sqlc.narg('unit_id')::uuid OR adm.ward_id = sqlc.narg('unit_id')::uuid))
@@ -236,8 +258,15 @@ WITH latest AS (
   WHERE a.merchant_id = sqlc.arg('merchant_id')::uuid
     AND a.measured_at >= sqlc.arg('window_start')::timestamptz
     AND a.measured_at <  sqlc.arg('range_end_excl')::timestamptz
-    AND (sqlc.narg('region_village_concept_id')::uuid IS NULL
-         OR p.region_village_concept_id = sqlc.narg('region_village_concept_id')::uuid)
+    AND (sqlc.narg('region_code')::text IS NULL
+         OR EXISTS (SELECT 1
+                    FROM terminology.concept vc
+                    JOIN terminology.code_system cs ON cs.id = vc.code_system_id
+                    WHERE vc.id = p.region_village_concept_id
+                      AND vc.is_active
+                      AND cs.system_uri = 'http://www.kemendagri.go.id/region/2025'
+                      AND (vc.code = sqlc.narg('region_code')::text
+                           OR vc.code LIKE sqlc.narg('region_code')::text || '.%')))
     AND (sqlc.narg('unit_id')::uuid IS NULL OR a.admission_id IN (
           SELECT adm.id FROM operations.admission adm
           WHERE adm.department_id = sqlc.narg('unit_id')::uuid OR adm.ward_id = sqlc.narg('unit_id')::uuid))
@@ -288,8 +317,15 @@ WITH ranked AS (
   WHERE a.merchant_id = sqlc.arg('merchant_id')::uuid
     AND a.measured_at >= sqlc.arg('window_start')::timestamptz
     AND a.measured_at <  sqlc.arg('range_end_excl')::timestamptz
-    AND (sqlc.narg('region_village_concept_id')::uuid IS NULL
-         OR p.region_village_concept_id = sqlc.narg('region_village_concept_id')::uuid)
+    AND (sqlc.narg('region_code')::text IS NULL
+         OR EXISTS (SELECT 1
+                    FROM terminology.concept vc
+                    JOIN terminology.code_system cs ON cs.id = vc.code_system_id
+                    WHERE vc.id = p.region_village_concept_id
+                      AND vc.is_active
+                      AND cs.system_uri = 'http://www.kemendagri.go.id/region/2025'
+                      AND (vc.code = sqlc.narg('region_code')::text
+                           OR vc.code LIKE sqlc.narg('region_code')::text || '.%')))
 )
 SELECT person_id, measured_at, tbu_risk, bbtb_risk
 FROM ranked

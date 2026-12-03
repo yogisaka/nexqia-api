@@ -90,15 +90,15 @@ func parseGiziFilter(c *gin.Context) (giziIndicatorFilter, bool) {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "region_code_invalid"})
 			return f, false
 		}
-		// Resolve kode → concept UUID (Task 4, GetGiziRegionConceptByCode):
-		// filter = person dengan wilayah concept itu (equality, bentuk query
-		// Count* existing narg region_village_concept_id).
-		concept, err := q.GetGiziRegionConceptByCode(c.Request.Context(), rc)
-		if err != nil {
+		// Resolve kode → validasi keberadaan di katalog wilayah (Task 4,
+		// GetGiziRegionConceptByCode); unknown → 400. Simpan KODE wilayah
+		// (bukan UUID): filter mencakup turunan (desa di bawah kecamatan/
+		// kabupaten — match text-code, review iterasi-2 API #1).
+		if _, err := q.GetGiziRegionConceptByCode(c.Request.Context(), rc); err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "region_code_unknown"})
 			return f, false
 		}
-		f.RegionVillageConceptID = concept.ID
+		f.RegionCode = rc
 	}
 	switch g := c.Query("group"); g {
 	case "", "balita", "anak", "bumil":
@@ -125,11 +125,11 @@ func parseGiziFilter(c *gin.Context) (giziIndicatorFilter, bool) {
 // admission_count (admission dalam range).
 func giziIndicatorCounts(ctx context.Context, q *sqlcgen.Queries, f giziIndicatorFilter) (pc, ac int64, err error) {
 	anthro, err := q.CountGiziLatestAnthropometry(ctx, sqlcgen.CountGiziLatestAnthropometryParams{
-		MerchantID:             f.MerchantID,
-		WindowStart:            pgtype.Timestamptz{Time: f.WindowStart, Valid: true},
-		RangeEndExcl:           pgtype.Timestamptz{Time: f.RangeEndExcl, Valid: true},
-		RegionVillageConceptID: f.RegionVillageConceptID,
-		UnitID:                 f.UnitID,
+		MerchantID:   f.MerchantID,
+		WindowStart:  pgtype.Timestamptz{Time: f.WindowStart, Valid: true},
+		RangeEndExcl: pgtype.Timestamptz{Time: f.RangeEndExcl, Valid: true},
+		RegionCode:   pgtype.Text{String: f.RegionCode, Valid: f.RegionCode != ""},
+		UnitID:       f.UnitID,
 	})
 	if err != nil {
 		return 0, 0, err
@@ -261,10 +261,18 @@ func GiziPopulationHandler(c *gin.Context) {
 		}
 		giziIndicatorCachePut(merchantID, fp, env)
 	}
-	// Meta di luar cache-branch (review 2026-12-03 #4): unmapped region +
-	// kode tren aktual terisi di kedua jalur (hit & miss).
+	// Meta di luar cache-branch (review 2026-12-03 #4): kode tren aktual +
+	// unmapped region. Saat filter wilayah aktif, unmapped = 0 (bucket
+	// "belum terpetakan" tidak bermakna pada subset wilayah terfilter);
+	// tanpa filter: hitung dari breakdown antro kecamatan, error = keras
+	// (konsisten giziIndicatorCounts — review iterasi-2 API #2).
 	env.TrendCode = giziTrendCodeOf(f.TrendCode)
-	if regRows, err := computeRegionBreakdown(c.Request.Context(), q, f, giziRegionLevelSegments("kecamatan"), "", "prevalensi_stunting_balita"); err == nil {
+	if f.RegionCode == "" {
+		regRows, err := computeRegionBreakdown(c.Request.Context(), q, f, giziRegionLevelSegments("kecamatan"), "", "prevalensi_stunting_balita")
+		if err != nil {
+			respondInternalError(c, err)
+			return
+		}
 		for _, b := range regRows {
 			if b.Code == nil {
 				env.Unmapped = int64(b.PersonCount)
@@ -490,7 +498,15 @@ func GiziExportCsvHandler(c *gin.Context) {
 		}
 	case "region":
 		// Breakdown wilayah → CSV (spec §6 D-G3-13): param level/parent_code/
-		// code (default stunting balita); baris belum terpetakan tetap ada.
+		// code (default stunting balita); level divalidasi persis endpoint
+		// breakdown (review iterasi-2 API #3); baris belum terpetakan tetap ada.
+		level := c.Query("level")
+		switch level {
+		case "kabupaten", "kecamatan", "desa", "":
+		default:
+			c.JSON(http.StatusBadRequest, gin.H{"error": "level_invalid"})
+			return
+		}
 		code := c.Query("code")
 		if code == "" {
 			code = "prevalensi_stunting_balita"
@@ -499,7 +515,7 @@ func GiziExportCsvHandler(c *gin.Context) {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "indicator_not_supported_for_breakdown"})
 			return
 		}
-		rows, err := computeRegionBreakdown(c.Request.Context(), q, f, giziRegionLevelSegments(c.Query("level")), c.Query("parent_code"), code)
+		rows, err := computeRegionBreakdown(c.Request.Context(), q, f, giziRegionLevelSegments(level), c.Query("parent_code"), code)
 		if err != nil {
 			respondInternalError(c, err)
 			return

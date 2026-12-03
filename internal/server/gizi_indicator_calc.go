@@ -22,11 +22,12 @@ import (
 // unit. RangeEndExcl = date_to + 1 hari zona merchant; WindowStart = 12 bulan
 // rolling sebelum range end.
 type giziIndicatorFilter struct {
-	MerchantID             pgtype.UUID
-	DateFrom, DateTo       time.Time
-	RangeEndExcl           time.Time
-	WindowStart            time.Time
-	RegionVillageConceptID pgtype.UUID // tidak Valid = tanpa filter wilayah
+	MerchantID       pgtype.UUID
+	DateFrom, DateTo time.Time
+	RangeEndExcl     time.Time
+	WindowStart      time.Time
+	RegionCode       string // kode wilayah filter ("" = semua); INCLUDES turunannya
+	// (desa di bawah kecamatan/kabupaten — match text-code, review 2026-12-03)
 
 	UnitID    pgtype.UUID // tidak Valid = tanpa filter unit
 	Group     string      // "", balita, anak, bumil
@@ -249,21 +250,21 @@ func giziIndicatorDomainMatch(domain, group string) bool {
 // spec §6). previous_value diisi handler (rentang bergeser) — Task 3.
 func computePopulation(ctx context.Context, q *sqlcgen.Queries, f giziIndicatorFilter) (*giziPopulationPayload, error) {
 	anthro, err := q.CountGiziLatestAnthropometry(ctx, sqlcgen.CountGiziLatestAnthropometryParams{
-		MerchantID:             f.MerchantID,
-		WindowStart:            pgtype.Timestamptz{Time: f.WindowStart, Valid: true},
-		RangeEndExcl:           pgtype.Timestamptz{Time: f.RangeEndExcl, Valid: true},
-		RegionVillageConceptID: f.RegionVillageConceptID,
-		UnitID:                 f.UnitID,
+		MerchantID:   f.MerchantID,
+		WindowStart:  pgtype.Timestamptz{Time: f.WindowStart, Valid: true},
+		RangeEndExcl: pgtype.Timestamptz{Time: f.RangeEndExcl, Valid: true},
+		RegionCode:   pgtype.Text{String: f.RegionCode, Valid: f.RegionCode != ""},
+		UnitID:       f.UnitID,
 	})
 	if err != nil {
 		return nil, err
 	}
 	bumil, err := q.CountGiziLatestBumil(ctx, sqlcgen.CountGiziLatestBumilParams{
-		MerchantID:             f.MerchantID,
-		WindowStart:            pgtype.Timestamptz{Time: f.WindowStart, Valid: true},
-		RangeEndExcl:           pgtype.Timestamptz{Time: f.RangeEndExcl, Valid: true},
-		RegionVillageConceptID: f.RegionVillageConceptID,
-		UnitID:                 f.UnitID,
+		MerchantID:   f.MerchantID,
+		WindowStart:  pgtype.Timestamptz{Time: f.WindowStart, Valid: true},
+		RangeEndExcl: pgtype.Timestamptz{Time: f.RangeEndExcl, Valid: true},
+		RegionCode:   pgtype.Text{String: f.RegionCode, Valid: f.RegionCode != ""},
+		UnitID:       f.UnitID,
 	})
 	if err != nil {
 		return nil, err
@@ -307,10 +308,10 @@ func computePopulation(ctx context.Context, q *sqlcgen.Queries, f giziIndicatorF
 	}
 
 	trendRows, err := q.ListGiziTrendMonthly(ctx, sqlcgen.ListGiziTrendMonthlyParams{
-		MerchantID:             f.MerchantID,
-		RangeEndExcl:           pgtype.Timestamptz{Time: f.RangeEndExcl, Valid: true},
-		RegionVillageConceptID: f.RegionVillageConceptID,
-		UnitID:                 f.UnitID,
+		MerchantID:   f.MerchantID,
+		RangeEndExcl: pgtype.Timestamptz{Time: f.RangeEndExcl, Valid: true},
+		RegionCode:   pgtype.Text{String: f.RegionCode, Valid: f.RegionCode != ""},
+		UnitID:       f.UnitID,
 	})
 	if err != nil {
 		return nil, err
@@ -395,10 +396,10 @@ func computeQuality(ctx context.Context, c *gin.Context, q *sqlcgen.Queries, f g
 		return nil, err
 	}
 	pairs, err := q.ListGiziPairMeasurements(ctx, sqlcgen.ListGiziPairMeasurementsParams{
-		MerchantID:             f.MerchantID,
-		WindowStart:            pgtype.Timestamptz{Time: f.WindowStart, Valid: true},
-		RangeEndExcl:           pgtype.Timestamptz{Time: f.RangeEndExcl, Valid: true},
-		RegionVillageConceptID: f.RegionVillageConceptID,
+		MerchantID:   f.MerchantID,
+		WindowStart:  pgtype.Timestamptz{Time: f.WindowStart, Valid: true},
+		RangeEndExcl: pgtype.Timestamptz{Time: f.RangeEndExcl, Valid: true},
+		RegionCode:   pgtype.Text{String: f.RegionCode, Valid: f.RegionCode != ""},
 	})
 	if err != nil {
 		return nil, err
@@ -467,11 +468,11 @@ func computeQuality(ctx context.Context, c *gin.Context, q *sqlcgen.Queries, f g
 // computeUnitBreakdown breakdown per unit (department/ward, spec §6 dim=unit).
 func computeUnitBreakdown(ctx context.Context, q *sqlcgen.Queries, f giziIndicatorFilter) ([]giziUnitBreakdown, error) {
 	rows, err := q.ListGiziUnitBreakdown(ctx, sqlcgen.ListGiziUnitBreakdownParams{
-		MerchantID:             f.MerchantID,
-		WindowStart:            pgtype.Timestamptz{Time: f.WindowStart, Valid: true},
-		RangeEndExcl:           pgtype.Timestamptz{Time: f.RangeEndExcl, Valid: true},
-		RegionVillageConceptID: f.RegionVillageConceptID,
-		UnitID:                 f.UnitID,
+		MerchantID:   f.MerchantID,
+		WindowStart:  pgtype.Timestamptz{Time: f.WindowStart, Valid: true},
+		RangeEndExcl: pgtype.Timestamptz{Time: f.RangeEndExcl, Valid: true},
+		RegionCode:   pgtype.Text{String: f.RegionCode, Valid: f.RegionCode != ""},
+		UnitID:       f.UnitID,
 	})
 	if err != nil {
 		return nil, err
