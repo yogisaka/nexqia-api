@@ -153,6 +153,32 @@ func calcBumilIndicator(row sqlcgen.CountGiziLatestBumilRow, code string) (num, 
 	}
 }
 
+// calcIndicatorSupports true bila kode termasuk set antropometri (P1–P8) —
+// pembeda "kode bukan populasi" dari "populasi ber-denominator 0".
+func calcIndicatorSupports(code string) bool {
+	switch code {
+	case "prevalensi_stunting_balita",
+		"prevalensi_stunting_berat_balita",
+		"prevalensi_wasting_balita",
+		"prevalensi_wasting_berat_balita",
+		"prevalensi_underweight_balita",
+		"prevalensi_lila_balita",
+		"prevalensi_pendek_anak",
+		"prevalensi_kurus_anak":
+		return true
+	}
+	return false
+}
+
+// calcBumilIndicatorSupports true bila kode termasuk set skrining bumil (P9/P10).
+func calcBumilIndicatorSupports(code string) bool {
+	switch code {
+	case "prevalensi_kek_bumil", "prevalensi_anemia_bumil":
+		return true
+	}
+	return false
+}
+
 // giziTbuComposition komposisi TB/U balita (normal/stunting/sangat pendek ÷
 // den_tbu_balita — kontrak plan Task 2).
 func giziTbuComposition(row sqlcgen.CountGiziLatestAnthropometryRow) giziComposition {
@@ -239,11 +265,17 @@ func computePopulation(ctx context.Context, q *sqlcgen.Queries, f giziIndicatorF
 		if !ok || !giziIndicatorDomainMatch(r.Domain, f.Group) {
 			continue
 		}
+		// Guard = "kode bukan populasi", BUKAN "denominator 0": baris kinerja
+		// ber-den 0 tetap dirender 0,0% (mockup M:252-340 — 5 baris selalu ada;
+		// bug live 2026-12-03: baris hilang saat kelompok belum berdata).
 		var num, den float64
-		if num, den = calcIndicator(anthro, code); num == 0 && den == 0 {
-			if num, den = calcBumilIndicator(bumil, code); num == 0 && den == 0 {
-				continue // bukan indikator populasi antropometri/bumil
-			}
+		switch {
+		case calcIndicatorSupports(code):
+			num, den = calcIndicator(anthro, code)
+		case calcBumilIndicatorSupports(code):
+			num, den = calcBumilIndicator(bumil, code)
+		default:
+			continue // bukan indikator populasi antropometri/bumil
 		}
 		indicators = append(indicators, giziIndicatorResult(r, code, num, den))
 	}
