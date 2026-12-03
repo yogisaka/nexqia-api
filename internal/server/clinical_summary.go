@@ -95,7 +95,7 @@ func GetClinicalPersonFormsHandler(c *gin.Context) {
 	}
 	items := make([]gin.H, 0, len(rows))
 	for _, r := range rows {
-		items = append(items, clinicalFormJSON(r))
+		items = append(items, clinicalFormJSON(formInstanceFromListByPerson(r)))
 	}
 	c.JSON(http.StatusOK, gin.H{"data": items, "meta": gin.H{}})
 }

@@ -140,10 +140,11 @@ func GetClinicalBoardPreviewHandler(c *gin.Context) {
 		}
 		return a.CreatedAt.Time.After(b.CreatedAt.Time)
 	}
-	for _, f := range forms {
-		if f.FormType != "soap_dokter" {
+	for _, row := range forms {
+		if row.FormType != "soap_dokter" {
 			continue
 		}
+		f := formInstanceFromListByAdmission(row)
 		if !found || newer(f, last) {
 			last, found = f, true
 		}

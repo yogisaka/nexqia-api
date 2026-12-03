@@ -64,6 +64,9 @@ func RegisterClinicalRoutes(rg *gin.RouterGroup) {
 	RegisterKebidananCareRoutes(rg)
 	// Imunisasi anak per jenjang (plan 2026-11-24-anak-a2-imunisasi Task 2).
 	RegisterImunisasiRoutes(rg)
+	// Tindakan prosedur inti + gate consent (plan 2026-12-03-cppt-tindakan-
+	// consent-api Task 2; material/finding/foto menyusul Task 3).
+	RegisterProcedureRoutes(rg)
 	// Gizi G2: katalog pangan TKPI list + detail (plan 2026-11-28 Task 2).
 	RegisterGiziCatalogRoutes(rg)
 }
@@ -930,6 +933,83 @@ func clinicalFormJSON(e sqlcgen.ClinicalFormFormInstance) gin.H {
 	}
 }
 
+// ── Row → model adapters (fallout of migration 000116) ───────────────────
+// The clinical_form queries select an explicit column list, so their sqlc Row
+// structs lag the table model (missing the new procedure_taken_id) and are no
+// longer assignable to ClinicalFormFormInstance. These adapters convert with
+// ProcedureTakenID unset (NULL); response behavior is unchanged (plan
+// 2026-12-03-cppt-tindakan-consent-api Task 2).
+
+func formInstanceFromListByAdmission(r sqlcgen.ListClinicalFormInstancesByAdmissionRow) sqlcgen.ClinicalFormFormInstance {
+	return sqlcgen.ClinicalFormFormInstance{
+		ID: r.ID, CompanyID: r.CompanyID, MerchantID: r.MerchantID,
+		AdmissionID: r.AdmissionID, FormType: r.FormType, TemplateID: r.TemplateID,
+		TemplateVersion: r.TemplateVersion, FormData: r.FormData, Status: r.Status,
+		FilledBy: r.FilledBy, FilledAt: r.FilledAt, SignedBy: r.SignedBy,
+		SignedAt: r.SignedAt, SignatureHash: r.SignatureHash,
+		CounterSignedBy: r.CounterSignedBy, CounterSignedAt: r.CounterSignedAt,
+		AddendumToID: r.AddendumToID, AddendumReason: r.AddendumReason,
+		CreatedAt: r.CreatedAt, UpdatedAt: r.UpdatedAt, DeletedAt: r.DeletedAt,
+		DeletedBy: r.DeletedBy, RowVersion: r.RowVersion,
+	}
+}
+
+func formInstanceFromGet(r sqlcgen.GetClinicalFormInstanceRow) sqlcgen.ClinicalFormFormInstance {
+	return sqlcgen.ClinicalFormFormInstance{
+		ID: r.ID, CompanyID: r.CompanyID, MerchantID: r.MerchantID,
+		AdmissionID: r.AdmissionID, FormType: r.FormType, TemplateID: r.TemplateID,
+		TemplateVersion: r.TemplateVersion, FormData: r.FormData, Status: r.Status,
+		FilledBy: r.FilledBy, FilledAt: r.FilledAt, SignedBy: r.SignedBy,
+		SignedAt: r.SignedAt, SignatureHash: r.SignatureHash,
+		CounterSignedBy: r.CounterSignedBy, CounterSignedAt: r.CounterSignedAt,
+		AddendumToID: r.AddendumToID, AddendumReason: r.AddendumReason,
+		CreatedAt: r.CreatedAt, UpdatedAt: r.UpdatedAt, DeletedAt: r.DeletedAt,
+		DeletedBy: r.DeletedBy, RowVersion: r.RowVersion,
+	}
+}
+
+func formInstanceFromGetForUpdate(r sqlcgen.GetClinicalFormInstanceForUpdateRow) sqlcgen.ClinicalFormFormInstance {
+	return sqlcgen.ClinicalFormFormInstance{
+		ID: r.ID, CompanyID: r.CompanyID, MerchantID: r.MerchantID,
+		AdmissionID: r.AdmissionID, FormType: r.FormType, TemplateID: r.TemplateID,
+		TemplateVersion: r.TemplateVersion, FormData: r.FormData, Status: r.Status,
+		FilledBy: r.FilledBy, FilledAt: r.FilledAt, SignedBy: r.SignedBy,
+		SignedAt: r.SignedAt, SignatureHash: r.SignatureHash,
+		CounterSignedBy: r.CounterSignedBy, CounterSignedAt: r.CounterSignedAt,
+		AddendumToID: r.AddendumToID, AddendumReason: r.AddendumReason,
+		CreatedAt: r.CreatedAt, UpdatedAt: r.UpdatedAt, DeletedAt: r.DeletedAt,
+		DeletedBy: r.DeletedBy, RowVersion: r.RowVersion,
+	}
+}
+
+func formInstanceFromListByIDs(r sqlcgen.ListClinicalFormInstancesByAdmissionIDsRow) sqlcgen.ClinicalFormFormInstance {
+	return sqlcgen.ClinicalFormFormInstance{
+		ID: r.ID, CompanyID: r.CompanyID, MerchantID: r.MerchantID,
+		AdmissionID: r.AdmissionID, FormType: r.FormType, TemplateID: r.TemplateID,
+		TemplateVersion: r.TemplateVersion, FormData: r.FormData, Status: r.Status,
+		FilledBy: r.FilledBy, FilledAt: r.FilledAt, SignedBy: r.SignedBy,
+		SignedAt: r.SignedAt, SignatureHash: r.SignatureHash,
+		CounterSignedBy: r.CounterSignedBy, CounterSignedAt: r.CounterSignedAt,
+		AddendumToID: r.AddendumToID, AddendumReason: r.AddendumReason,
+		CreatedAt: r.CreatedAt, UpdatedAt: r.UpdatedAt, DeletedAt: r.DeletedAt,
+		DeletedBy: r.DeletedBy, RowVersion: r.RowVersion,
+	}
+}
+
+func formInstanceFromListByPerson(r sqlcgen.ListClinicalFormInstancesByPersonRow) sqlcgen.ClinicalFormFormInstance {
+	return sqlcgen.ClinicalFormFormInstance{
+		ID: r.ID, CompanyID: r.CompanyID, MerchantID: r.MerchantID,
+		AdmissionID: r.AdmissionID, FormType: r.FormType, TemplateID: r.TemplateID,
+		TemplateVersion: r.TemplateVersion, FormData: r.FormData, Status: r.Status,
+		FilledBy: r.FilledBy, FilledAt: r.FilledAt, SignedBy: r.SignedBy,
+		SignedAt: r.SignedAt, SignatureHash: r.SignatureHash,
+		CounterSignedBy: r.CounterSignedBy, CounterSignedAt: r.CounterSignedAt,
+		AddendumToID: r.AddendumToID, AddendumReason: r.AddendumReason,
+		CreatedAt: r.CreatedAt, UpdatedAt: r.UpdatedAt, DeletedAt: r.DeletedAt,
+		DeletedBy: r.DeletedBy, RowVersion: r.RowVersion,
+	}
+}
+
 // ListClinicalFormTemplatesHandler godoc
 // @Summary List active clinical form templates (best scope per form_type)
 // @Tags clinical
@@ -1136,7 +1216,7 @@ func ListClinicalFormsHandler(c *gin.Context) {
 		if !seeGizi && clinicalIsGiziForm(r.FormType, category[r.FormType]) {
 			continue
 		}
-		items = append(items, clinicalFormJSON(r))
+		items = append(items, clinicalFormJSON(formInstanceFromListByAdmission(r)))
 	}
 	c.JSON(http.StatusOK, gin.H{"data": items, "meta": gin.H{}})
 }
@@ -1179,7 +1259,7 @@ func GetClinicalFormHandler(c *gin.Context) {
 	for _, a := range addendums {
 		ids = append(ids, a.ID.String())
 	}
-	data := clinicalFormJSON(entry)
+	data := clinicalFormJSON(formInstanceFromGet(entry))
 	data["addendums"] = ids
 	c.JSON(http.StatusOK, gin.H{"data": data, "meta": gin.H{}})
 }

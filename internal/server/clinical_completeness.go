@@ -577,7 +577,7 @@ func GetClinicalCompletenessHandler(c *gin.Context) {
 	}
 	formsBy := map[pgtype.UUID][]sqlcgen.ClinicalFormFormInstance{}
 	for _, f := range formsAll {
-		formsBy[f.AdmissionID] = append(formsBy[f.AdmissionID], f)
+		formsBy[f.AdmissionID] = append(formsBy[f.AdmissionID], formInstanceFromListByIDs(f))
 	}
 	diagnosesAll, err := q.ListAdmissionDiagnosesByAdmissionIDs(ctx, ids)
 	if err != nil {

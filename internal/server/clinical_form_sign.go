@@ -173,7 +173,7 @@ func SignClinicalFormHandler(c *gin.Context) {
 	// 400 invalid diagnosis entry; RunRequestTx rolls the sign write back so
 	// the entry stays draft (spec §6.1). Other errors are internal.
 	if entry.FormType == "soap_dokter" {
-		if err := persistSignDiagnoses(c, q, entry, AuthUserID(c), formData); err != nil {
+		if err := persistSignDiagnoses(c, q, formInstanceFromGetForUpdate(entry), AuthUserID(c), formData); err != nil {
 			if errors.Is(err, errInvalidDiagnosis) {
 				c.JSON(http.StatusBadRequest, gin.H{"error": "invalid diagnosis entry"})
 				return
