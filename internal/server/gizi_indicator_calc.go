@@ -364,6 +364,7 @@ func computeQuality(ctx context.Context, c *gin.Context, q *sqlcgen.Queries, f g
 		RangeStart:   pgtype.Timestamptz{Time: f.DateFrom, Valid: true},
 		RangeEndExcl: pgtype.Timestamptz{Time: f.RangeEndExcl, Valid: true},
 		UnitID:       f.UnitID,
+		RegionCode:   pgtype.Text{String: f.RegionCode, Valid: f.RegionCode != ""},
 	})
 	if err != nil {
 		return nil, err
@@ -373,6 +374,7 @@ func computeQuality(ctx context.Context, c *gin.Context, q *sqlcgen.Queries, f g
 		RangeStart:   pgtype.Timestamptz{Time: f.DateFrom, Valid: true},
 		RangeEndExcl: pgtype.Timestamptz{Time: f.RangeEndExcl, Valid: true},
 		UnitID:       f.UnitID,
+		RegionCode:   pgtype.Text{String: f.RegionCode, Valid: f.RegionCode != ""},
 	})
 	if err != nil {
 		return nil, err
@@ -382,6 +384,7 @@ func computeQuality(ctx context.Context, c *gin.Context, q *sqlcgen.Queries, f g
 		RangeStart:   pgtype.Timestamptz{Time: f.DateFrom, Valid: true},
 		RangeEndExcl: pgtype.Timestamptz{Time: f.RangeEndExcl, Valid: true},
 		UnitID:       f.UnitID,
+		RegionCode:   pgtype.Text{String: f.RegionCode, Valid: f.RegionCode != ""},
 	})
 	if err != nil {
 		return nil, err
@@ -391,6 +394,7 @@ func computeQuality(ctx context.Context, c *gin.Context, q *sqlcgen.Queries, f g
 		RangeStart:   pgtype.Timestamptz{Time: f.DateFrom, Valid: true},
 		RangeEndExcl: pgtype.Timestamptz{Time: f.RangeEndExcl, Valid: true},
 		UnitID:       f.UnitID,
+		RegionCode:   pgtype.Text{String: f.RegionCode, Valid: f.RegionCode != ""},
 	})
 	if err != nil {
 		return nil, err

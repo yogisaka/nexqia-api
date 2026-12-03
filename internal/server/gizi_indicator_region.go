@@ -426,6 +426,7 @@ func computeUnitBreakdownRows(ctx context.Context, q *sqlcgen.Queries, f giziInd
 			MerchantID:   f.MerchantID,
 			WindowStart:  pgtype.Timestamptz{Time: f.WindowStart, Valid: true},
 			RangeEndExcl: pgtype.Timestamptz{Time: f.RangeEndExcl, Valid: true},
+			RegionCode:   pgtype.Text{String: f.RegionCode, Valid: f.RegionCode != ""},
 		})
 		if err != nil {
 			return nil, err
@@ -449,6 +450,7 @@ func computeUnitBreakdownRows(ctx context.Context, q *sqlcgen.Queries, f giziInd
 			MerchantID:   f.MerchantID,
 			RangeStart:   pgtype.Timestamptz{Time: f.DateFrom, Valid: true},
 			RangeEndExcl: pgtype.Timestamptz{Time: f.RangeEndExcl, Valid: true},
+			RegionCode:   pgtype.Text{String: f.RegionCode, Valid: f.RegionCode != ""},
 		})
 		if err != nil {
 			return nil, err
@@ -467,6 +469,7 @@ func computeUnitBreakdownRows(ctx context.Context, q *sqlcgen.Queries, f giziInd
 			MerchantID:   f.MerchantID,
 			RangeStart:   pgtype.Timestamptz{Time: f.DateFrom, Valid: true},
 			RangeEndExcl: pgtype.Timestamptz{Time: f.RangeEndExcl, Valid: true},
+			RegionCode:   pgtype.Text{String: f.RegionCode, Valid: f.RegionCode != ""},
 		})
 		if err != nil {
 			return nil, err
@@ -484,6 +487,7 @@ func computeUnitBreakdownRows(ctx context.Context, q *sqlcgen.Queries, f giziInd
 			MerchantID:   f.MerchantID,
 			RangeStart:   pgtype.Timestamptz{Time: f.DateFrom, Valid: true},
 			RangeEndExcl: pgtype.Timestamptz{Time: f.RangeEndExcl, Valid: true},
+			RegionCode:   pgtype.Text{String: f.RegionCode, Valid: f.RegionCode != ""},
 		})
 		if err != nil {
 			return nil, err

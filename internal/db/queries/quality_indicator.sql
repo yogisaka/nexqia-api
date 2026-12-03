@@ -101,7 +101,17 @@ WHERE adm.merchant_id = sqlc.arg('merchant_id')::uuid
   AND adm.admission_at <  sqlc.arg('range_end_excl')::timestamptz
   AND (sqlc.narg('unit_id')::uuid IS NULL
        OR adm.department_id = sqlc.narg('unit_id')::uuid
-       OR adm.ward_id = sqlc.narg('unit_id')::uuid);
+       OR adm.ward_id = sqlc.narg('unit_id')::uuid)
+  AND (sqlc.narg('region_code')::text IS NULL
+       OR EXISTS (SELECT 1
+                  FROM core.person p
+                  JOIN terminology.concept vc ON vc.id = p.region_village_concept_id
+                  JOIN terminology.code_system cs ON cs.id = vc.code_system_id
+                  WHERE p.id = adm.person_id
+                    AND vc.is_active
+                    AND cs.system_uri = 'http://www.kemendagri.go.id/region/2025'
+                    AND (vc.code = sqlc.narg('region_code')::text
+                         OR vc.code LIKE sqlc.narg('region_code')::text || '.%')));
 
 -- name: CountGiziOrdersRange :one
 -- M2: order ≤48 jam sejak asesmen pertama per admission
@@ -123,7 +133,17 @@ WHERE o.merchant_id = sqlc.arg('merchant_id')::uuid
   AND o.created_at <  sqlc.arg('range_end_excl')::timestamptz
   AND (sqlc.narg('unit_id')::uuid IS NULL
        OR adm.department_id = sqlc.narg('unit_id')::uuid
-       OR adm.ward_id = sqlc.narg('unit_id')::uuid);
+       OR adm.ward_id = sqlc.narg('unit_id')::uuid)
+  AND (sqlc.narg('region_code')::text IS NULL
+       OR EXISTS (SELECT 1
+                  FROM core.person p
+                  JOIN terminology.concept vc ON vc.id = p.region_village_concept_id
+                  JOIN terminology.code_system cs ON cs.id = vc.code_system_id
+                  WHERE p.id = adm.person_id
+                    AND vc.is_active
+                    AND cs.system_uri = 'http://www.kemendagri.go.id/region/2025'
+                    AND (vc.code = sqlc.narg('region_code')::text
+                         OR vc.code LIKE sqlc.narg('region_code')::text || '.%')));
 
 -- name: CountGiziEpisodeDocumentation :one
 -- M4: episode gizi range dengan ≥1 form asuhan_gizi signed pada admission sama.
@@ -141,7 +161,17 @@ WHERE e.merchant_id = sqlc.arg('merchant_id')::uuid
   AND e.started_at <  sqlc.arg('range_end_excl')::timestamptz
   AND (sqlc.narg('unit_id')::uuid IS NULL
        OR adm.department_id = sqlc.narg('unit_id')::uuid
-       OR adm.ward_id = sqlc.narg('unit_id')::uuid);
+       OR adm.ward_id = sqlc.narg('unit_id')::uuid)
+  AND (sqlc.narg('region_code')::text IS NULL
+       OR EXISTS (SELECT 1
+                  FROM core.person p
+                  JOIN terminology.concept vc ON vc.id = p.region_village_concept_id
+                  JOIN terminology.code_system cs ON cs.id = vc.code_system_id
+                  WHERE p.id = adm.person_id
+                    AND vc.is_active
+                    AND cs.system_uri = 'http://www.kemendagri.go.id/region/2025'
+                    AND (vc.code = sqlc.narg('region_code')::text
+                         OR vc.code LIKE sqlc.narg('region_code')::text || '.%')));
 
 -- name: CountGiziAsupanTarget :one
 -- M3: order dengan paket snapshot energi+protein ≥90% target AKG
@@ -189,7 +219,17 @@ WHERE o.merchant_id = sqlc.arg('merchant_id')::uuid
   AND o.created_at <  sqlc.arg('range_end_excl')::timestamptz
   AND (sqlc.narg('unit_id')::uuid IS NULL
        OR adm.department_id = sqlc.narg('unit_id')::uuid
-       OR adm.ward_id = sqlc.narg('unit_id')::uuid);
+       OR adm.ward_id = sqlc.narg('unit_id')::uuid)
+  AND (sqlc.narg('region_code')::text IS NULL
+       OR EXISTS (SELECT 1
+                  FROM core.person p
+                  JOIN terminology.concept vc ON vc.id = p.region_village_concept_id
+                  JOIN terminology.code_system cs ON cs.id = vc.code_system_id
+                  WHERE p.id = adm.person_id
+                    AND vc.is_active
+                    AND cs.system_uri = 'http://www.kemendagri.go.id/region/2025'
+                    AND (vc.code = sqlc.narg('region_code')::text
+                         OR vc.code LIKE sqlc.narg('region_code')::text || '.%')));
 
 -- name: ListGiziTrendMonthly :many
 -- Tren 12 bulan: anchor per bulan b, window = 12 bulan rolling sebelum AKHIR
@@ -591,6 +631,9 @@ WITH src AS (
   WHERE e.merchant_id = sqlc.arg('merchant_id')::uuid
     AND e.started_at >= sqlc.arg('range_start')::timestamptz
     AND e.started_at <  sqlc.arg('range_end_excl')::timestamptz
+    AND (sqlc.narg('region_code')::text IS NULL
+         OR (v.code = sqlc.narg('region_code')::text
+             OR v.code LIKE sqlc.narg('region_code')::text || '.%'))
     AND (sqlc.narg('parent_code')::text IS NULL OR v.code LIKE sqlc.narg('parent_code')::text || '.%')
 ),
 agg AS (
@@ -620,6 +663,16 @@ WITH latest AS (
     AND s.instrument = 'pemicu_bumil'
     AND s.calculated_at >= sqlc.arg('window_start')::timestamptz
     AND s.calculated_at <  sqlc.arg('range_end_excl')::timestamptz
+    AND (sqlc.narg('region_code')::text IS NULL
+         OR EXISTS (SELECT 1
+                    FROM core.person p
+                    JOIN terminology.concept vc ON vc.id = p.region_village_concept_id
+                    JOIN terminology.code_system cs ON cs.id = vc.code_system_id
+                    WHERE p.id = adm.person_id
+                      AND vc.is_active
+                      AND cs.system_uri = 'http://www.kemendagri.go.id/region/2025'
+                      AND (vc.code = sqlc.narg('region_code')::text
+                           OR vc.code LIKE sqlc.narg('region_code')::text || '.%')))
   ORDER BY adm.person_id, s.calculated_at DESC
 )
 SELECT l.department_id, l.ward_id, COALESCE(w.name, dep.name) AS unit_name,
@@ -653,6 +706,16 @@ WHERE adm.merchant_id = sqlc.arg('merchant_id')::uuid
   AND adm.deleted_at IS NULL
   AND adm.admission_at >= sqlc.arg('range_start')::timestamptz
   AND adm.admission_at <  sqlc.arg('range_end_excl')::timestamptz
+  AND (sqlc.narg('region_code')::text IS NULL
+       OR EXISTS (SELECT 1
+                  FROM core.person p
+                  JOIN terminology.concept vc ON vc.id = p.region_village_concept_id
+                  JOIN terminology.code_system cs ON cs.id = vc.code_system_id
+                  WHERE p.id = adm.person_id
+                    AND vc.is_active
+                    AND cs.system_uri = 'http://www.kemendagri.go.id/region/2025'
+                    AND (vc.code = sqlc.narg('region_code')::text
+                         OR vc.code LIKE sqlc.narg('region_code')::text || '.%')))
 GROUP BY adm.department_id, adm.ward_id, COALESCE(w.name, dep.name)
 ORDER BY admission_count DESC, unit_name;
 
@@ -678,6 +741,16 @@ LEFT JOIN LATERAL (
 WHERE o.merchant_id = sqlc.arg('merchant_id')::uuid
   AND o.created_at >= sqlc.arg('range_start')::timestamptz
   AND o.created_at <  sqlc.arg('range_end_excl')::timestamptz
+  AND (sqlc.narg('region_code')::text IS NULL
+       OR EXISTS (SELECT 1
+                  FROM core.person p
+                  JOIN terminology.concept vc ON vc.id = p.region_village_concept_id
+                  JOIN terminology.code_system cs ON cs.id = vc.code_system_id
+                  WHERE p.id = adm.person_id
+                    AND vc.is_active
+                    AND cs.system_uri = 'http://www.kemendagri.go.id/region/2025'
+                    AND (vc.code = sqlc.narg('region_code')::text
+                         OR vc.code LIKE sqlc.narg('region_code')::text || '.%')))
 GROUP BY adm.department_id, adm.ward_id, COALESCE(w.name, dep.name)
 ORDER BY order_count DESC, unit_name;
 
@@ -700,5 +773,15 @@ LEFT JOIN core.ward w ON w.id = adm.ward_id
 WHERE e.merchant_id = sqlc.arg('merchant_id')::uuid
   AND e.started_at >= sqlc.arg('range_start')::timestamptz
   AND e.started_at <  sqlc.arg('range_end_excl')::timestamptz
+  AND (sqlc.narg('region_code')::text IS NULL
+       OR EXISTS (SELECT 1
+                  FROM core.person p
+                  JOIN terminology.concept vc ON vc.id = p.region_village_concept_id
+                  JOIN terminology.code_system cs ON cs.id = vc.code_system_id
+                  WHERE p.id = adm.person_id
+                    AND vc.is_active
+                    AND cs.system_uri = 'http://www.kemendagri.go.id/region/2025'
+                    AND (vc.code = sqlc.narg('region_code')::text
+                         OR vc.code LIKE sqlc.narg('region_code')::text || '.%')))
 GROUP BY adm.department_id, adm.ward_id, COALESCE(w.name, dep.name)
 ORDER BY episode_count DESC, unit_name;
