@@ -9,6 +9,7 @@ package server
 import (
 	"context"
 	"math"
+	"sort"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -77,19 +78,24 @@ type giziM5Composition struct {
 
 // giziPopulationPayload bentuk respons GET /quality/gizi/population (spec §6).
 type giziPopulationPayload struct {
-	Kpi         []IndicatorResult `json:"kpi"`
-	Indicators  []IndicatorResult `json:"indicators"`
-	Composition giziComposition   `json:"composition"`
-	Trend       []giziTrendPoint  `json:"trend"`
+	Kpi          []IndicatorResult `json:"kpi"`
+	Indicators   []IndicatorResult `json:"indicators"`
+	Composition  giziComposition   `json:"composition"`
+	Trend        []giziTrendPoint  `json:"trend"`
+	TrendCakupan []giziTrendPoint  `json:"trend_cakupan,omitempty"`
 }
 
 // giziQualityPayload bentuk respons GET /quality/gizi/quality (spec §6).
+// Trend = sparkline bulanan kartu KPI mutu per kode (asesmen/intervensi/
+// asupan/dokumentasi, kontrak 2026-12-03) — []titik per bulan beraktivitas;
+// value null saat den bulan itu 0 (spec §9).
 type giziQualityPayload struct {
-	Kpi         []IndicatorResult   `json:"kpi"`
-	Indicators  []IndicatorResult   `json:"indicators"`
-	Composition giziComposition     `json:"composition"`
-	M5          giziM5Composition   `json:"m5_composition"`
-	Units       []giziUnitBreakdown `json:"units"`
+	Kpi         []IndicatorResult           `json:"kpi"`
+	Indicators  []IndicatorResult           `json:"indicators"`
+	Composition giziComposition             `json:"composition"`
+	M5          giziM5Composition           `json:"m5_composition"`
+	Units       []giziUnitBreakdown         `json:"units"`
+	Trend       map[string][]giziTrendPoint `json:"trend,omitempty"`
 }
 
 // giziUnitBreakdown baris breakdown per unit (department/ward).
@@ -346,11 +352,34 @@ func computePopulation(ctx context.Context, q *sqlcgen.Queries, f giziIndicatorF
 		})
 	}
 
+	// Tren cakupan skrining (sparkline kartu C2 populasi, kontrak 2026-12-03):
+	// bucket bulan admission beraktivitas; predikat = SALIN PERSIS
+	// CountGiziAdmissionsRange (query ListGiziSkriningTrend); den 0 → null
+	// (spec §9 — pct).
+	skriningRows, err := q.ListGiziSkriningTrend(ctx, sqlcgen.ListGiziSkriningTrendParams{
+		MerchantID:   f.MerchantID,
+		RangeStart:   pgtype.Timestamptz{Time: f.DateFrom, Valid: true},
+		RangeEndExcl: pgtype.Timestamptz{Time: f.RangeEndExcl, Valid: true},
+		UnitID:       f.UnitID,
+		RegionCode:   pgtype.Text{String: f.RegionCode, Valid: f.RegionCode != ""},
+	})
+	if err != nil {
+		return nil, err
+	}
+	trendCakupan := make([]giziTrendPoint, 0, len(skriningRows))
+	for _, r := range skriningRows {
+		trendCakupan = append(trendCakupan, giziTrendPoint{
+			Month: r.Period,
+			Value: pct(float64(r.Num), float64(r.Den)),
+		})
+	}
+
 	return &giziPopulationPayload{
-		Kpi:         kpi,
-		Indicators:  indicators,
-		Composition: giziTbuComposition(anthro),
-		Trend:       trend,
+		Kpi:          kpi,
+		Indicators:   indicators,
+		Composition:  giziTbuComposition(anthro),
+		Trend:        trend,
+		TrendCakupan: trendCakupan,
 	}, nil
 }
 
@@ -419,6 +448,24 @@ func computeQuality(ctx context.Context, c *gin.Context, q *sqlcgen.Queries, f g
 
 	m5 := computeGiziM5(pairs)
 
+	mutuTrend, err := computeMutuTrend(ctx, q, f)
+	if err != nil {
+		return nil, err
+	}
+	// Kunci kontinuitas (kontrak 2026-12-03): K1 dihitung resolver Go
+	// (gizi_followup.go), bukan SQL — bucket due-month salin predikat
+	// computeKontinuitas PERSIS (lihat computeKontinuitasTrend).
+	kontTrend, err := computeKontinuitasTrend(ctx, c, q, f)
+	if err != nil {
+		return nil, err
+	}
+	if len(kontTrend) > 0 {
+		if mutuTrend == nil {
+			mutuTrend = make(map[string][]giziTrendPoint, 1)
+		}
+		mutuTrend["kontinuitas"] = kontTrend
+	}
+
 	cat, _, err := giziIndicatorCatalogMap(ctx, q)
 	if err != nil {
 		return nil, err
@@ -466,7 +513,110 @@ func computeQuality(ctx context.Context, c *gin.Context, q *sqlcgen.Queries, f g
 		Composition: composition,
 		M5:          m5,
 		Units:       units,
+		Trend:       mutuTrend,
 	}, nil
+}
+
+// computeMutuTrend sparkline bulanan M1–M4 payload quality (kontrak
+// 2026-12-03): map kode → titik {month, value} HANYA untuk bulan yang punya
+// aktivitas (den>0 di ≥1 indikator dalam bulan itu); value null saat den
+// bulan itu 0 untuk kode tsb (spec §9 — null, bukan 0%).
+func computeMutuTrend(ctx context.Context, q *sqlcgen.Queries, f giziIndicatorFilter) (map[string][]giziTrendPoint, error) {
+	rows, err := q.ListGiziMutuTrend(ctx, sqlcgen.ListGiziMutuTrendParams{
+		MerchantID:   f.MerchantID,
+		RangeStart:   pgtype.Timestamptz{Time: f.DateFrom, Valid: true},
+		RangeEndExcl: pgtype.Timestamptz{Time: f.RangeEndExcl, Valid: true},
+		UnitID:       f.UnitID,
+		RegionCode:   pgtype.Text{String: f.RegionCode, Valid: f.RegionCode != ""},
+	})
+	if err != nil {
+		return nil, err
+	}
+	type nd struct{ num, den float64 }
+	vals := make(map[string]map[string]nd, 4)
+	months := make(map[string]bool, len(rows))
+	for _, r := range rows {
+		m, ok := vals[r.Code]
+		if !ok {
+			m = make(map[string]nd, len(rows))
+			vals[r.Code] = m
+		}
+		m[r.Period] = nd{float64(r.Num), float64(r.Den)}
+		if r.Den > 0 {
+			months[r.Period] = true
+		}
+	}
+	if len(months) == 0 {
+		return nil, nil
+	}
+	ordered := make([]string, 0, len(months))
+	for m := range months {
+		ordered = append(ordered, m)
+	}
+	sort.Strings(ordered)
+	out := make(map[string][]giziTrendPoint, 4)
+	for _, code := range []string{"asesmen", "intervensi", "asupan", "dokumentasi"} {
+		series := make([]giziTrendPoint, 0, len(ordered))
+		for _, m := range ordered {
+			v := vals[code][m]
+			series = append(series, giziTrendPoint{Month: m, Value: pct(v.num, v.den)})
+		}
+		out[code] = series
+	}
+	return out, nil
+}
+
+// computeKontinuitasTrend sparkline bulanan K1 (kontrak 2026-12-03): bucket
+// = bulan JATUH TEMPO siklus (anchor waktu yang dipakai computeKontinuitas);
+// predikat num/den SALIN PERSIS computeKontinuitas (den = siklus jatuh tempo
+// dalam range; num = kunjungan_terakhir ≤ hari jatuh tempo). K1 dihitung
+// resolver Go (giziFollowupComputedAll — cache) sehingga tren ini dihitung di
+// Go, bukan CTE SQL; value null saat den bulan itu 0 (spec §9).
+func computeKontinuitasTrend(ctx context.Context, c *gin.Context, q *sqlcgen.Queries, f giziIndicatorFilter) ([]giziTrendPoint, error) {
+	loc, txDay, err := giziFollowupDayStarts(ctx, q, f.MerchantID)
+	if err != nil {
+		return nil, err
+	}
+	computed, err := giziFollowupComputedAll(ctx, c, q, loc, txDay, f.MerchantID)
+	if err != nil {
+		return nil, err
+	}
+	type nd struct{ num, den float64 }
+	buckets := make(map[string]nd, 4)
+	for _, cm := range computed {
+		if cm.due == nil {
+			continue
+		}
+		dueDay := cm.due.In(loc)
+		if dueDay.Before(f.DateFrom) || !dueDay.Before(f.RangeEndExcl) {
+			continue
+		}
+		m := dueDay.Format("2006-01")
+		b := buckets[m]
+		b.den++
+		kt, _ := cm.item["kunjungan_terakhir"].(string)
+		if kt != "" {
+			kd, perr := time.ParseInLocation("2006-01-02", kt, loc)
+			if perr == nil && !kd.After(time.Date(dueDay.Year(), dueDay.Month(), dueDay.Day(), 0, 0, 0, 0, loc)) {
+				b.num++
+			}
+		}
+		buckets[m] = b
+	}
+	if len(buckets) == 0 {
+		return nil, nil
+	}
+	months := make([]string, 0, len(buckets))
+	for m := range buckets {
+		months = append(months, m)
+	}
+	sort.Strings(months)
+	series := make([]giziTrendPoint, 0, len(months))
+	for _, m := range months {
+		v := buckets[m]
+		series = append(series, giziTrendPoint{Month: m, Value: pct(v.num, v.den)})
+	}
+	return series, nil
 }
 
 // computeUnitBreakdown breakdown per unit (department/ward, spec §6 dim=unit).

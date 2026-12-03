@@ -288,6 +288,205 @@ FROM latest l
 GROUP BY l.m
 ORDER BY l.m;
 
+-- name: ListGiziMutuTrend :many
+-- Tren bulanan M1–M4 untuk sparkline kartu KPI quality (kontrak 2026-12-03):
+-- bucket bulan = bulan acara (admission_at / created_at / started_at) dalam
+-- window quality yang SAMA (range_start..range_end_excl) — hanya bulan yang
+-- punya aktivitas (baris muncul; den dapat 0 bila bulan beraktivitas di kode
+-- lain). Predikat num/den = SALIN persis CountGiziAdmissionsRange (M1),
+-- CountGiziOrdersRange (M2), CountGiziAsupanTarget (M3),
+-- CountGiziEpisodeDocumentation (M4); filter region/unit + RLS tetap.
+-- Timezone bucket mengikuti ListGiziTrendMonthly (date_trunc bulan, tanpa
+-- konversi eksplisit).
+WITH adm AS (
+  SELECT date_trunc('month', adm.admission_at) AS m,
+         count(*) FILTER (WHERE EXISTS (
+           SELECT 1 FROM clinical.nutrition_screening_result s WHERE s.admission_id = adm.id)) AS den,
+         count(*) FILTER (WHERE EXISTS (
+           SELECT 1 FROM clinical.nutrition_screening_result s
+           WHERE s.admission_id = adm.id
+             AND s.calculated_at - adm.admission_at <= interval '24 hours')) AS num
+  FROM operations.admission adm
+  WHERE adm.merchant_id = sqlc.arg('merchant_id')::uuid
+    AND adm.deleted_at IS NULL
+    AND adm.admission_at >= sqlc.arg('range_start')::timestamptz
+    AND adm.admission_at <  sqlc.arg('range_end_excl')::timestamptz
+    AND (sqlc.narg('unit_id')::uuid IS NULL
+         OR adm.department_id = sqlc.narg('unit_id')::uuid
+         OR adm.ward_id = sqlc.narg('unit_id')::uuid)
+    AND (sqlc.narg('region_code')::text IS NULL
+         OR EXISTS (SELECT 1
+                    FROM core.person p
+                    JOIN terminology.concept vc ON vc.id = p.region_village_concept_id
+                    JOIN terminology.code_system cs ON cs.id = vc.code_system_id
+                    WHERE p.id = adm.person_id
+                      AND vc.is_active
+                      AND cs.system_uri = 'http://www.kemendagri.go.id/region/2025'
+                      AND (vc.code = sqlc.narg('region_code')::text
+                           OR vc.code LIKE sqlc.narg('region_code')::text || '.%')))
+  GROUP BY 1
+),
+orders AS (
+  SELECT date_trunc('month', o.created_at) AS m,
+         count(*) AS den,
+         count(*) FILTER (WHERE fx.first_assess IS NOT NULL
+                          AND o.created_at - fx.first_assess <= interval '48 hours') AS num
+  FROM clinical.nutrition_order o
+  JOIN operations.admission adm ON adm.id = o.admission_id
+  LEFT JOIN LATERAL (
+    SELECT LEAST(
+             (SELECT min(s.calculated_at) FROM clinical.nutrition_screening_result s
+              WHERE s.admission_id = o.admission_id),
+             (SELECT min(e.started_at) FROM clinical.nutrition_episode e
+              WHERE e.admission_id = o.admission_id)) AS first_assess
+  ) fx ON true
+  WHERE o.merchant_id = sqlc.arg('merchant_id')::uuid
+    AND o.created_at >= sqlc.arg('range_start')::timestamptz
+    AND o.created_at <  sqlc.arg('range_end_excl')::timestamptz
+    AND (sqlc.narg('unit_id')::uuid IS NULL
+         OR adm.department_id = sqlc.narg('unit_id')::uuid
+         OR adm.ward_id = sqlc.narg('unit_id')::uuid)
+    AND (sqlc.narg('region_code')::text IS NULL
+         OR EXISTS (SELECT 1
+                    FROM core.person p
+                    JOIN terminology.concept vc ON vc.id = p.region_village_concept_id
+                    JOIN terminology.code_system cs ON cs.id = vc.code_system_id
+                    WHERE p.id = adm.person_id
+                      AND vc.is_active
+                      AND cs.system_uri = 'http://www.kemendagri.go.id/region/2025'
+                      AND (vc.code = sqlc.narg('region_code')::text
+                           OR vc.code LIKE sqlc.narg('region_code')::text || '.%')))
+  GROUP BY 1
+),
+pkgnut AS (
+  SELECT op.id AS order_package_id, op.order_id,
+         max(n.value_per_day) FILTER (WHERE n.nutrient_code = 'energi') AS energi,
+         max(n.value_per_day) FILTER (WHERE n.nutrient_code = 'protein') AS protein,
+         max(np.target_age_months) AS target_age_months,
+         max(np.target_gender) AS target_gender
+  FROM clinical.nutrition_order_package op
+  JOIN clinical.nutrition_package np ON np.id = op.package_id
+  JOIN clinical.nutrition_order_package_nutrient n ON n.order_package_id = op.id
+  WHERE np.target_profile IS NOT NULL
+  GROUP BY op.id, op.order_id
+),
+targets AS (
+  SELECT pn.*,
+         r.value  AS energi_target,
+         r2.value AS protein_target
+  FROM pkgnut pn
+  JOIN ref.akg_group g ON (g.gender = 'u' OR g.gender = pn.target_gender)
+       AND g.age_min_months <= pn.target_age_months
+       AND (g.age_max_months IS NULL OR g.age_max_months >= pn.target_age_months)
+  LEFT JOIN ref.nutrient_requirement r ON r.group_key = g.group_key AND r.nutrient_code = 'energi'
+  LEFT JOIN ref.nutrient_requirement r2 ON r2.group_key = g.group_key AND r2.nutrient_code = 'protein'
+),
+per_order AS (
+  SELECT DISTINCT ON (t.order_id) t.order_id, t.energi, t.protein, t.energi_target, t.protein_target
+  FROM targets t
+  ORDER BY t.order_id, t.energi_target NULLS LAST, t.order_package_id
+),
+asupan AS (
+  SELECT date_trunc('month', o.created_at) AS m,
+         count(*) FILTER (WHERE po.order_id IS NOT NULL) AS den,
+         count(*) FILTER (WHERE po.order_id IS NOT NULL
+                          AND po.energi IS NOT NULL AND po.protein IS NOT NULL
+                          AND po.energi_target IS NOT NULL AND po.protein_target IS NOT NULL
+                          AND po.energi >= 0.9 * po.energi_target
+                          AND po.protein >= 0.9 * po.protein_target) AS num
+  FROM clinical.nutrition_order o
+  JOIN operations.admission adm ON adm.id = o.admission_id
+  LEFT JOIN per_order po ON po.order_id = o.id
+  WHERE o.merchant_id = sqlc.arg('merchant_id')::uuid
+    AND o.created_at >= sqlc.arg('range_start')::timestamptz
+    AND o.created_at <  sqlc.arg('range_end_excl')::timestamptz
+    AND (sqlc.narg('unit_id')::uuid IS NULL
+         OR adm.department_id = sqlc.narg('unit_id')::uuid
+         OR adm.ward_id = sqlc.narg('unit_id')::uuid)
+    AND (sqlc.narg('region_code')::text IS NULL
+         OR EXISTS (SELECT 1
+                    FROM core.person p
+                    JOIN terminology.concept vc ON vc.id = p.region_village_concept_id
+                    JOIN terminology.code_system cs ON cs.id = vc.code_system_id
+                    WHERE p.id = adm.person_id
+                      AND vc.is_active
+                      AND cs.system_uri = 'http://www.kemendagri.go.id/region/2025'
+                      AND (vc.code = sqlc.narg('region_code')::text
+                           OR vc.code LIKE sqlc.narg('region_code')::text || '.%')))
+  GROUP BY 1
+),
+doc AS (
+  SELECT date_trunc('month', e.started_at) AS m,
+         count(*) AS den,
+         count(*) FILTER (WHERE EXISTS (
+           SELECT 1 FROM clinical_form.form_instance fi
+           WHERE fi.admission_id = e.admission_id
+             AND fi.form_type = 'asuhan_gizi'
+             AND fi.status = 'signed'
+             AND fi.deleted_at IS NULL)) AS num
+  FROM clinical.nutrition_episode e
+  JOIN operations.admission adm ON adm.id = e.admission_id
+  WHERE e.merchant_id = sqlc.arg('merchant_id')::uuid
+    AND e.started_at >= sqlc.arg('range_start')::timestamptz
+    AND e.started_at <  sqlc.arg('range_end_excl')::timestamptz
+    AND (sqlc.narg('unit_id')::uuid IS NULL
+         OR adm.department_id = sqlc.narg('unit_id')::uuid
+         OR adm.ward_id = sqlc.narg('unit_id')::uuid)
+    AND (sqlc.narg('region_code')::text IS NULL
+         OR EXISTS (SELECT 1
+                    FROM core.person p
+                    JOIN terminology.concept vc ON vc.id = p.region_village_concept_id
+                    JOIN terminology.code_system cs ON cs.id = vc.code_system_id
+                    WHERE p.id = adm.person_id
+                      AND vc.is_active
+                      AND cs.system_uri = 'http://www.kemendagri.go.id/region/2025'
+                      AND (vc.code = sqlc.narg('region_code')::text
+                           OR vc.code LIKE sqlc.narg('region_code')::text || '.%')))
+  GROUP BY 1
+)
+SELECT to_char(t.m, 'YYYY-MM') AS period,
+       t.code,
+       t.num,
+       t.den
+FROM (
+  SELECT m, 'asesmen'::text AS code, num, den FROM adm
+  UNION ALL SELECT m, 'intervensi', num, den FROM orders
+  UNION ALL SELECT m, 'asupan', num, den FROM asupan
+  UNION ALL SELECT m, 'dokumentasi', num, den FROM doc
+) t
+ORDER BY period, code;
+
+-- name: ListGiziSkriningTrend :many
+-- Tren bulanan cakupan skrining (C2) untuk sparkline kartu KPI "Cakupan
+-- Skrining" populasi (kontrak 2026-12-03): bucket bulan = admission_at pola
+-- ListGiziMutuTrend; predikat num/den SALIN PERSIS CountGiziAdmissionsRange
+-- (admission ber-skrining gizi ÷ admission bulan itu) — filter region/unit +
+-- RLS tetap; timezone bucket pola ListGiziMutuTrend (tanpa konversi eksplisit).
+SELECT to_char(date_trunc('month', adm.admission_at), 'YYYY-MM') AS period,
+       count(*) AS den,
+       count(*) FILTER (WHERE EXISTS (
+         SELECT 1 FROM clinical.nutrition_screening_result s WHERE s.admission_id = adm.id)) AS num
+FROM operations.admission adm
+WHERE adm.merchant_id = sqlc.arg('merchant_id')::uuid
+  AND adm.deleted_at IS NULL
+  AND adm.admission_at >= sqlc.arg('range_start')::timestamptz
+  AND adm.admission_at <  sqlc.arg('range_end_excl')::timestamptz
+  AND (sqlc.narg('unit_id')::uuid IS NULL
+       OR adm.department_id = sqlc.narg('unit_id')::uuid
+       OR adm.ward_id = sqlc.narg('unit_id')::uuid)
+  AND (sqlc.narg('region_code')::text IS NULL
+       OR EXISTS (SELECT 1
+                  FROM core.person p
+                  JOIN terminology.concept vc ON vc.id = p.region_village_concept_id
+                  JOIN terminology.code_system cs ON cs.id = vc.code_system_id
+                  WHERE p.id = adm.person_id
+                    AND vc.is_active
+                    AND cs.system_uri = 'http://www.kemendagri.go.id/region/2025'
+                    AND (vc.code = sqlc.narg('region_code')::text
+                         OR vc.code LIKE sqlc.narg('region_code')::text || '.%')))
+GROUP BY 1
+ORDER BY 1;
+
 -- name: ListGiziUnitBreakdown :many
 -- Breakdown per unit (department/ward) — person + kolom band lengkap (Task 4:
 -- nilai per `code` keluarga band sama seperti breakdown wilayah).

@@ -295,6 +295,11 @@ func TestGiziIndicator_QualityIndicators(t *testing.T) {
 	admYAt := base.Add(-80 * time.Hour)
 	_, admX, _ := seedGiziAdmission(t, e, "qx", admXAt)
 	personY, admY, _ := seedGiziAdmission(t, e, "qy", admYAt)
+	// Admission Z −40 hari (SELALU beda bulan vs X/Y — jarak ±36,7 hari):
+	// skrining >24 jam → den M1 bulan lalu naik tanpa naikkan num, dan bulan
+	// itu TANPA order/episode → guard trend bulan tanpa data → value null.
+	_, admZ, _ := seedGiziAdmission(t, e, "qz", base.AddDate(0, 0, -40))
+	admZPerson := personOfAdmissionGizi(t, e, admZ)
 
 	// Skrining: X = +2 jam (≤24 jam), Y = +30 jam (>24 jam).
 	seedScreening := func(admissionID, personID string, at time.Time) {
@@ -309,6 +314,7 @@ func TestGiziIndicator_QualityIndicators(t *testing.T) {
 	}
 	seedScreening(admX, personOfAdmissionGizi(t, e, admX), admXAt.Add(2*time.Hour))
 	seedScreening(admY, personY, admYAt.Add(30*time.Hour))
+	seedScreening(admZ, admZPerson, base.AddDate(0, 0, -40).Add(30*time.Hour))
 
 	// Episode: X = −78 jam (sebelum order X), Y = −49 jam.
 	seedEpisode := func(admissionID, personID string, startedAt time.Time) {
@@ -360,8 +366,13 @@ func TestGiziIndicator_QualityIndicators(t *testing.T) {
 		t.Fatalf("seed form asuhan_gizi signed: %v", err)
 	}
 
+	// Range 71 hari (window trend lintas bulan; date_to +30 hari agar siklus
+	// jatuh tempo K1 admission X/Y — admission −80 jam + interval rule dewasa
+	// 14–28 hari — jatuh DI DALAM range untuk tren kontinuitas).
+	rangeQ := "date_from=" + base.AddDate(0, 0, -40).Format("2006-01-02") +
+		"&date_to=" + base.AddDate(0, 0, 30).Format("2006-01-02")
 	rec := giziIndicatorRequest(e, tok, "", http.MethodGet,
-		"/api/v1/quality/gizi/quality?"+giziIndicatorDatesQuery(), nil)
+		"/api/v1/quality/gizi/quality?"+rangeQ, nil)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("quality = %d: %s", rec.Code, rec.Body.String())
 	}
@@ -373,16 +384,21 @@ func TestGiziIndicator_QualityIndicators(t *testing.T) {
 				Denominator float64 `json:"denominator"`
 				Value       float64 `json:"value"`
 			} `json:"indicators"`
+			Trend map[string][]struct {
+				Month string   `json:"month"`
+				Value *float64 `json:"value"`
+			} `json:"trend"`
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
 		t.Fatalf("decode: %v: %s", err, rec.Body.String())
 	}
 	want := map[string][2]float64{
-		// Definisi kontrak: M1 num = screening ≤24 jam (X) = 1, den = screening = 2;
+		// Definisi kontrak: M1 num = screening ≤24 jam (X) = 1, den = screening
+		// (X, Y, Z) = 3 — Z skrining +30 jam (>24 jam, hanya den);
 		// M2 num = order ≤48 jam dari asesmen pertama (X) = 1, den = order = 2;
 		// M4 num = episode + form signed (X) = 1, den = episode = 2.
-		"mutu_ketepatan_asesmen":     {1, 2},
+		"mutu_ketepatan_asesmen":     {1, 3},
 		"mutu_waktu_intervensi":      {1, 2},
 		"mutu_kepatuhan_dokumentasi": {1, 2},
 	}
@@ -397,6 +413,61 @@ func TestGiziIndicator_QualityIndicators(t *testing.T) {
 		}
 		if g[0] != wd[0] || g[1] != wd[1] {
 			t.Fatalf("%s = %v/%v, ingin %v/%v", code, g[0], g[1], wd[0], wd[1])
+		}
+	}
+
+	// Trend sparkline (kontrak 2026-12-03): asesmen ≥2 titik (admission lintas
+	// bulan: X/Y bulan berjalan, Z bulan lalu); bulan Z tanpa order/episode →
+	// guard titik null di intervensi/dokumentasi (null, bukan 0 — spec §9).
+	ta := resp.Data.Trend["asesmen"]
+	if len(ta) < 2 {
+		t.Fatalf("trend.asesmen = %d titik, ingin ≥2 (admission lintas bulan): %s", len(ta), rec.Body.String())
+	}
+	for _, code := range []string{"intervensi", "dokumentasi"} {
+		hasNull := false
+		for _, p := range resp.Data.Trend[code] {
+			if p.Value == nil {
+				hasNull = true
+			}
+		}
+		if !hasNull {
+			t.Fatalf("trend.%s tidak punya titik null (bulan Z tanpa order/episode): %s", code, rec.Body.String())
+		}
+	}
+
+	// Tren kontinuitas (kontrak 2026-12-03): siklus jatuh tempo X/Y (episode
+	// aktif outpatient dewasa, interval 14–28 hari dari admission_at −80 jam)
+	// jatuh DI DALAM range (date_to +30 hari) → ≥1 titik.
+	kt := resp.Data.Trend["kontinuitas"]
+	if len(kt) < 1 {
+		t.Fatalf("trend.kontinuitas = %d titik, ingin ≥1 (jatuh tempo siklus Z dalam range): %s", len(kt), rec.Body.String())
+	}
+
+	// Tren cakupan skrining populasi (kontrak 2026-12-03): admission X/Y/Z
+	// ber-skrining lintas 2 bulan → ≥1 titik; hanya bulan beraktivitas
+	// (den>0) yang muncul → semua titik non-null (spec §9).
+	recPop := giziIndicatorRequest(e, tok, "", http.MethodGet,
+		"/api/v1/quality/gizi/population?"+rangeQ, nil)
+	if recPop.Code != http.StatusOK {
+		t.Fatalf("population = %d: %s", recPop.Code, recPop.Body.String())
+	}
+	var respPop struct {
+		Data struct {
+			TrendCakupan []struct {
+				Month string   `json:"month"`
+				Value *float64 `json:"value"`
+			} `json:"trend_cakupan"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(recPop.Body.Bytes(), &respPop); err != nil {
+		t.Fatalf("decode population: %v: %s", err, recPop.Body.String())
+	}
+	if len(respPop.Data.TrendCakupan) < 1 {
+		t.Fatalf("trend_cakupan = %d titik, ingin ≥1: %s", len(respPop.Data.TrendCakupan), recPop.Body.String())
+	}
+	for _, p := range respPop.Data.TrendCakupan {
+		if p.Value == nil {
+			t.Fatalf("trend_cakupan punya titik null (bulan tanpa admission ≠ dikirim): %s", recPop.Body.String())
 		}
 	}
 }
