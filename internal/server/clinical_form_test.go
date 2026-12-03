@@ -178,8 +178,9 @@ func TestClinicalFormTemplateSeed(t *testing.T) {
 		t.Fatalf("form-templates = %d: %s", rec.Code, rec.Body.String())
 	}
 	data, _ := resp["data"].([]any)
-	if len(data) != 11 {
-		t.Fatalf("form-templates: got %d items, want 11", len(data))
+	// 34 = 11 bawaan + 23 consent (000116)
+	if len(data) != 34 {
+		t.Fatalf("form-templates: got %d items, want 34", len(data))
 	}
 	var soap, asuhan, mnasf map[string]any
 	for _, it := range data {
