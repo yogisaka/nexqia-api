@@ -9,12 +9,14 @@ package server
 import (
 	"context"
 	"encoding/csv"
+	"errors"
 	"net/http"
 	"regexp"
 	"strconv"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/yogisaka/nexqia-api/internal/db/sqlcgen"
@@ -91,11 +93,16 @@ func parseGiziFilter(c *gin.Context) (giziIndicatorFilter, bool) {
 			return f, false
 		}
 		// Resolve kode → validasi keberadaan di katalog wilayah (Task 4,
-		// GetGiziRegionConceptByCode); unknown → 400. Simpan KODE wilayah
-		// (bukan UUID): filter mencakup turunan (desa di bawah kecamatan/
-		// kabupaten — match text-code, review iterasi-2 API #1).
+		// GetGiziRegionConceptByCode); unknown → 400, error DB lain → 500
+		// (review iterasi-4 rendah). Simpan KODE wilayah (bukan UUID): filter
+		// mencakup turunan (desa di bawah kecamatan/kabupaten — match
+		// text-code, review iterasi-2 API #1).
 		if _, err := q.GetGiziRegionConceptByCode(c.Request.Context(), rc); err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "region_code_unknown"})
+			if errors.Is(err, pgx.ErrNoRows) {
+				c.JSON(http.StatusBadRequest, gin.H{"error": "region_code_unknown"})
+				return f, false
+			}
+			respondInternalError(c, err)
 			return f, false
 		}
 		f.RegionCode = rc
@@ -139,6 +146,7 @@ func giziIndicatorCounts(ctx context.Context, q *sqlcgen.Queries, f giziIndicato
 		RangeStart:   pgtype.Timestamptz{Time: f.DateFrom, Valid: true},
 		RangeEndExcl: pgtype.Timestamptz{Time: f.RangeEndExcl, Valid: true},
 		UnitID:       f.UnitID,
+		RegionCode:   pgtype.Text{String: f.RegionCode, Valid: f.RegionCode != ""},
 	})
 	if err != nil {
 		return 0, 0, err
@@ -445,6 +453,30 @@ func GiziExportCsvHandler(c *gin.Context) {
 	}
 	dimHeader := []string{"dimension_code", "dimension_label"}
 
+	// Validasi view=region SEBELUM BOM/header ditulis: gin meng-commit 200
+	// pada Write pertama — error setelahnya menghasilkan 200 + CSV korup +
+	// JSON tempel (review iterasi-4 BERAT).
+	if view == "region" {
+		switch c.Query("level") {
+		case "kabupaten", "kecamatan", "desa", "":
+		default:
+			c.JSON(http.StatusBadRequest, gin.H{"error": "level_invalid"})
+			return
+		}
+		if p := c.Query("parent_code"); p != "" && !giziRegionCodeRe.MatchString(p) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "parent_code_invalid"})
+			return
+		}
+		code := c.Query("code")
+		if code == "" {
+			code = "prevalensi_stunting_balita"
+		}
+		if giziBreakdownFamilyOf(code) == "" {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "indicator_not_supported_for_breakdown"})
+			return
+		}
+	}
+
 	c.Header("Content-Type", "text/csv; charset=utf-8")
 	c.Header("Content-Disposition", "attachment; filename=\"gizi-"+view+"-"+f.DateFrom.Format("2006-01-02")+"_"+f.DateTo.Format("2006-01-02")+"-"+time.Now().In(loc).Format("20060102T1504")+".csv\"")
 	if _, err := c.Writer.Write([]byte("\xEF\xBB\xBF")); err != nil {
@@ -497,25 +529,14 @@ func GiziExportCsvHandler(c *gin.Context) {
 			}
 		}
 	case "region":
-		// Breakdown wilayah → CSV (spec §6 D-G3-13): param level/parent_code/
-		// code (default stunting balita); level divalidasi persis endpoint
-		// breakdown (review iterasi-2 API #3); baris belum terpetakan tetap ada.
-		level := c.Query("level")
-		switch level {
-		case "kabupaten", "kecamatan", "desa", "":
-		default:
-			c.JSON(http.StatusBadRequest, gin.H{"error": "level_invalid"})
-			return
-		}
+		// Breakdown wilayah → CSV (spec §6 D-G3-13). Validasi level/parent/
+		// code SUDAH dilakukan sebelum BOM (lihat atas handler) — di sini
+		// hanya menulis baris; baris belum terpetakan tetap ada.
 		code := c.Query("code")
 		if code == "" {
 			code = "prevalensi_stunting_balita"
 		}
-		if giziBreakdownFamilyOf(code) == "" {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "indicator_not_supported_for_breakdown"})
-			return
-		}
-		rows, err := computeRegionBreakdown(c.Request.Context(), q, f, giziRegionLevelSegments(level), c.Query("parent_code"), code)
+		rows, err := computeRegionBreakdown(c.Request.Context(), q, f, giziRegionLevelSegments(c.Query("level")), c.Query("parent_code"), code)
 		if err != nil {
 			respondInternalError(c, err)
 			return

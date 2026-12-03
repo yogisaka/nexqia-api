@@ -650,3 +650,89 @@ func TestGiziIndicator_DateRangeValidation(t *testing.T) {
 		t.Fatalf("error = %q, ingin date_range_invalid", body)
 	}
 }
+
+// TestGiziIndicator_RegionFilterDescendant — regresi review iterasi-2/4:
+// (a) region_code kecamatan mencakup desa turunan (A+B terhitung, C luar
+// window tidak); (b) meta unmapped_region_count = 0 saat filter aktif;
+// (c) semua indikator populasi tetap dirender (den 0 → null, bukan hilang);
+// (d) region_code unknown → 400 region_code_unknown; (e) export view=region
+// level invalid → 400 level_invalid SEBELUM BOM (Content-Type tetap JSON);
+// (f) trend_code non-antro → fallback stunting balita (meta echo).
+func TestGiziIndicator_RegionFilterDescendant(t *testing.T) {
+	e, tok := setupGiziIndicatorEnv(t, "gizi.regionfilter.owner")
+	seedGiziRegionFixture(t, e)
+	q := giziIndicatorDatesQuery()
+
+	rec := giziIndicatorRequest(e, tok, "", http.MethodGet,
+		"/api/v1/quality/gizi/population?"+q+"&region_code=33.22.01", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("population kecamatan = %d: %s", rec.Code, rec.Body.String())
+	}
+	var pop struct {
+		Data struct {
+			Indicators []struct {
+				Code        string   `json:"code"`
+				Value       *float64 `json:"value"`
+				Denominator float64  `json:"denominator"`
+			} `json:"indicators"`
+		} `json:"data"`
+		Meta struct {
+			PersonCount float64 `json:"person_count"`
+			Unmapped    int64   `json:"unmapped_region_count"`
+			TrendCode   string  `json:"trend_code"`
+		} `json:"meta"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &pop); err != nil {
+		t.Fatalf("decode population: %v: %s", err, rec.Body.String())
+	}
+	// (a) turunan: A (desa .01, stunting) + B (desa .02, normal) terhitung;
+	// C (tanpa wilayah, luar window) tidak masuk.
+	if pop.Meta.PersonCount != 2 {
+		t.Fatalf("person_count kecamatan = %v, ingin 2 (turunan desa .01+.02)", pop.Meta.PersonCount)
+	}
+	// (b) filter aktif → unmapped 0.
+	if pop.Meta.Unmapped != 0 {
+		t.Fatalf("unmapped_region_count = %d saat filter aktif, ingin 0", pop.Meta.Unmapped)
+	}
+	// (c) baris den 0 tetap dirender (60d135d) — set kinerja lengkap.
+	if len(pop.Data.Indicators) < 10 {
+		t.Fatalf("indicators = %d, ingin ≥ 10 (den 0 tetap dirender)", len(pop.Data.Indicators))
+	}
+
+	// (d) region_code unknown → 400 region_code_unknown.
+	rec = giziIndicatorRequest(e, tok, "", http.MethodGet,
+		"/api/v1/quality/gizi/population?"+q+"&region_code=33.99.99", nil)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("region unknown = %d, ingin 400", rec.Code)
+	}
+	if body := incidentError(t, rec); body != "region_code_unknown" {
+		t.Fatalf("error = %q, ingin region_code_unknown", body)
+	}
+
+	// (e) export view=region level invalid → 400 level_invalid, JSON murni
+	// (validasi SEBELUM BOM — bukan 200 + CSV korup).
+	rec = giziIndicatorRequest(e, tok, "", http.MethodGet,
+		"/api/v1/quality/gizi/export.csv?view=region&level=xyz&"+q, nil)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("export level invalid = %d, ingin 400", rec.Code)
+	}
+	if body := incidentError(t, rec); body != "level_invalid" {
+		t.Fatalf("error = %q, ingin level_invalid", body)
+	}
+	if ct := rec.Header().Get("Content-Type"); ct == "text/csv; charset=utf-8" {
+		t.Fatalf("error level_invalid setelah BOM tertulis (Content-Type %s)", ct)
+	}
+
+	// (f) trend_code non-antro → fallback stunting balita (meta echo).
+	rec = giziIndicatorRequest(e, tok, "", http.MethodGet,
+		"/api/v1/quality/gizi/population?"+q+"&trend_code=mutu_ketepatan_asesmen", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("population trend_code mutu = %d: %s", rec.Code, rec.Body.String())
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &pop); err != nil {
+		t.Fatalf("decode population trend_code: %v", err)
+	}
+	if pop.Meta.TrendCode != "prevalensi_stunting_balita" {
+		t.Fatalf("trend_code = %q, ingin fallback prevalensi_stunting_balita", pop.Meta.TrendCode)
+	}
+}

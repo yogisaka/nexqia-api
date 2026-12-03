@@ -631,9 +631,6 @@ WITH src AS (
   WHERE e.merchant_id = sqlc.arg('merchant_id')::uuid
     AND e.started_at >= sqlc.arg('range_start')::timestamptz
     AND e.started_at <  sqlc.arg('range_end_excl')::timestamptz
-    AND (sqlc.narg('region_code')::text IS NULL
-         OR (v.code = sqlc.narg('region_code')::text
-             OR v.code LIKE sqlc.narg('region_code')::text || '.%'))
     AND (sqlc.narg('parent_code')::text IS NULL OR v.code LIKE sqlc.narg('parent_code')::text || '.%')
 ),
 agg AS (
