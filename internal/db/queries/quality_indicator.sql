@@ -41,7 +41,8 @@ SELECT count(*) AS person_count,
 FROM latest;
 
 -- name: CountGiziLatestBumil :one
--- Skrining pemicu_bumil TERAKHIR per PERSON dalam window.
+-- Skrining pemicu_bumil TERAKHIR per PERSON dalam window. Filter region/unit
+-- ikut P1–P8 (review 2026-12-03 temuan #3) — unit via admission pemicu.
 WITH latest AS (
   SELECT DISTINCT ON (adm.person_id) adm.person_id, s.payload
   FROM clinical.nutrition_screening_result s
@@ -50,6 +51,12 @@ WITH latest AS (
     AND s.instrument = 'pemicu_bumil'
     AND s.calculated_at >= sqlc.arg('window_start')::timestamptz
     AND s.calculated_at <  sqlc.arg('range_end_excl')::timestamptz
+    AND (sqlc.narg('region_village_concept_id')::uuid IS NULL
+         OR adm.person_id IN (SELECT p.id FROM core.person p
+              WHERE p.region_village_concept_id = sqlc.narg('region_village_concept_id')::uuid))
+    AND (sqlc.narg('unit_id')::uuid IS NULL
+         OR adm.department_id = sqlc.narg('unit_id')::uuid
+         OR adm.ward_id = sqlc.narg('unit_id')::uuid)
   ORDER BY adm.person_id, s.calculated_at DESC
 )
 SELECT count(*) AS bumil_count,
@@ -190,11 +197,31 @@ latest AS (
   JOIN core.person p ON p.id = a.person_id
        AND (sqlc.narg('region_village_concept_id')::uuid IS NULL
             OR p.region_village_concept_id = sqlc.narg('region_village_concept_id')::uuid)
+       AND (sqlc.narg('unit_id')::uuid IS NULL OR a.admission_id IN (
+             SELECT adm.id FROM operations.admission adm
+             WHERE adm.department_id = sqlc.narg('unit_id')::uuid OR adm.ward_id = sqlc.narg('unit_id')::uuid))
 )
 SELECT to_char(l.m, 'YYYY-MM') AS period,
        count(*) FILTER (WHERE l.rn = 1 AND l.age_days <= 1825 AND l.status ? 'tbu') AS den_tbu_balita,
+       count(*) FILTER (WHERE l.rn = 1 AND l.age_days <= 1825 AND l.status ? 'bbtb') AS den_bbtb_balita,
+       count(*) FILTER (WHERE l.rn = 1 AND l.age_days <= 1825 AND l.status ? 'bbu') AS den_bbu_balita,
+       count(*) FILTER (WHERE l.rn = 1 AND l.age_days >= 183 AND l.age_days <= 1795 AND l.status ? 'lila_cm') AS den_lila,
+       count(*) FILTER (WHERE l.rn = 1 AND l.age_days > 1825 AND l.status ? 'tbu') AS den_tbu_anak,
+       count(*) FILTER (WHERE l.rn = 1 AND l.age_days > 1825 AND l.status ? 'imtu') AS den_imtu,
        count(*) FILTER (WHERE l.rn = 1 AND l.age_days <= 1825
-                        AND l.status->'tbu'->>'code' IN ('stunting','sangat_pendek')) AS num_stunting_balita
+                        AND l.status->'tbu'->>'code' IN ('stunting','sangat_pendek')) AS num_stunting_balita,
+       count(*) FILTER (WHERE l.rn = 1 AND l.age_days <= 1825 AND l.status->'tbu'->>'code' = 'sangat_pendek') AS num_stunting_berat,
+       count(*) FILTER (WHERE l.rn = 1 AND l.age_days <= 1825
+                        AND l.status->'bbtb'->>'code' IN ('wasting','wasting_berat')) AS num_wasting,
+       count(*) FILTER (WHERE l.rn = 1 AND l.age_days <= 1825 AND l.status->'bbtb'->>'code' = 'wasting_berat') AS num_wasting_berat,
+       count(*) FILTER (WHERE l.rn = 1 AND l.age_days <= 1825
+                        AND l.status->'bbu'->>'code' IN ('gizi_kurang','gizi_buruk')) AS num_underweight,
+       count(*) FILTER (WHERE l.rn = 1 AND l.age_days >= 183 AND l.age_days <= 1795
+                        AND l.status->'lila_cm'->>'code' IN ('gizi_kurang','gizi_buruk')) AS num_lila,
+       count(*) FILTER (WHERE l.rn = 1 AND l.age_days > 1825
+                        AND l.status->'tbu'->>'code' IN ('stunting','sangat_pendek')) AS num_pendek_anak,
+       count(*) FILTER (WHERE l.rn = 1 AND l.age_days > 1825
+                        AND l.status->'imtu'->>'code' IN ('kurus','kurus_berat')) AS num_kurus_anak
 FROM latest l
 GROUP BY l.m
 ORDER BY l.m;

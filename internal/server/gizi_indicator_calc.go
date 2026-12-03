@@ -27,15 +27,19 @@ type giziIndicatorFilter struct {
 	RangeEndExcl           time.Time
 	WindowStart            time.Time
 	RegionVillageConceptID pgtype.UUID // tidak Valid = tanpa filter wilayah
-	UnitID                 pgtype.UUID // tidak Valid = tanpa filter unit
-	Group                  string      // "", balita, anak, bumil
+
+	UnitID    pgtype.UUID // tidak Valid = tanpa filter unit
+	Group     string      // "", balita, anak, bumil
+	TrendCode string      // kode seri tren population ("" → stunting balita)
 }
 
 // IndicatorResult satu baris indikator (kontrak plan Task 2; JSON snake_case).
+// Value = null (pointer nil) saat denominator 0 — "belum ada data", bukan 0%
+// (spec §9: den 0 → null; review 2026-12-03 temuan #2).
 type IndicatorResult struct {
 	Code          string   `json:"code"`
 	Label         string   `json:"label"`
-	Value         float64  `json:"value"`
+	Value         *float64 `json:"value"`
 	Numerator     float64  `json:"numerator"`
 	Denominator   float64  `json:"denominator"`
 	PreviousValue *float64 `json:"previous_value"`
@@ -179,6 +183,16 @@ func calcBumilIndicatorSupports(code string) bool {
 	return false
 }
 
+// giziTrendCodeOf kode seri tren yang dipakai: param trend_code bila kode
+// antropometri (tren bulanan hanya tersedia untuk set antro), selain itu
+// default stunting balita.
+func giziTrendCodeOf(code string) string {
+	if calcIndicatorSupports(code) {
+		return code
+	}
+	return "prevalensi_stunting_balita"
+}
+
 // giziTbuComposition komposisi TB/U balita (normal/stunting/sangat pendek ÷
 // den_tbu_balita — kontrak plan Task 2).
 func giziTbuComposition(row sqlcgen.CountGiziLatestAnthropometryRow) giziComposition {
@@ -219,12 +233,10 @@ func giziIndicatorResult(cat sqlcgen.QualityIndicator, code string, num, den flo
 		Unit:        cat.Unit,
 		Direction:   cat.Direction,
 	}
-	if v := pct(num, den); v != nil {
-		res.Value = *v
-	}
 	if tv, ok := giziNumVal(cat.Target); ok {
 		res.Target = &tv
 	}
+	res.Value = pct(num, den) // den 0 → nil (JSON null)
 	return res
 }
 
@@ -247,9 +259,11 @@ func computePopulation(ctx context.Context, q *sqlcgen.Queries, f giziIndicatorF
 		return nil, err
 	}
 	bumil, err := q.CountGiziLatestBumil(ctx, sqlcgen.CountGiziLatestBumilParams{
-		MerchantID:   f.MerchantID,
-		WindowStart:  pgtype.Timestamptz{Time: f.WindowStart, Valid: true},
-		RangeEndExcl: pgtype.Timestamptz{Time: f.RangeEndExcl, Valid: true},
+		MerchantID:             f.MerchantID,
+		WindowStart:            pgtype.Timestamptz{Time: f.WindowStart, Valid: true},
+		RangeEndExcl:           pgtype.Timestamptz{Time: f.RangeEndExcl, Valid: true},
+		RegionVillageConceptID: f.RegionVillageConceptID,
+		UnitID:                 f.UnitID,
 	})
 	if err != nil {
 		return nil, err
@@ -280,8 +294,9 @@ func computePopulation(ctx context.Context, q *sqlcgen.Queries, f giziIndicatorF
 		indicators = append(indicators, giziIndicatorResult(r, code, num, den))
 	}
 
-	// KPI kartu: stunting, wasting balita + cakupan skrining (spec §6).
-	kpi := make([]IndicatorResult, 0, 3)
+	// KPI kartu: stunting & wasting balita (cakupan skrining di payload
+	// quality — C1/C2; review 2026-12-03: komentar lama menyebut 3 kartu).
+	kpi := make([]IndicatorResult, 0, 2)
 	for _, code := range []string{"prevalensi_stunting_balita", "prevalensi_wasting_balita"} {
 		r, ok := cat[code]
 		if !ok {
@@ -295,15 +310,38 @@ func computePopulation(ctx context.Context, q *sqlcgen.Queries, f giziIndicatorF
 		MerchantID:             f.MerchantID,
 		RangeEndExcl:           pgtype.Timestamptz{Time: f.RangeEndExcl, Valid: true},
 		RegionVillageConceptID: f.RegionVillageConceptID,
+		UnitID:                 f.UnitID,
 	})
 	if err != nil {
 		return nil, err
 	}
+	trendCode := giziTrendCodeOf(f.TrendCode)
 	trend := make([]giziTrendPoint, 0, len(trendRows))
 	for _, t := range trendRows {
+		// Nilai tren mengikuti trend_code (bukan selalu stunting) — kolom
+		// num/den lengkap tersedia di ListGiziTrendMonthly (review 2026-12-03 A1).
+		var num, den float64
+		switch trendCode {
+		case "prevalensi_stunting_berat_balita":
+			num, den = float64(t.NumStuntingBerat), float64(t.DenTbuBalita)
+		case "prevalensi_wasting_balita":
+			num, den = float64(t.NumWasting), float64(t.DenBbtbBalita)
+		case "prevalensi_wasting_berat_balita":
+			num, den = float64(t.NumWastingBerat), float64(t.DenBbtbBalita)
+		case "prevalensi_underweight_balita":
+			num, den = float64(t.NumUnderweight), float64(t.DenBbuBalita)
+		case "prevalensi_lila_balita":
+			num, den = float64(t.NumLila), float64(t.DenLila)
+		case "prevalensi_pendek_anak":
+			num, den = float64(t.NumPendekAnak), float64(t.DenTbuAnak)
+		case "prevalensi_kurus_anak":
+			num, den = float64(t.NumKurusAnak), float64(t.DenImtu)
+		default:
+			num, den = float64(t.NumStuntingBalita), float64(t.DenTbuBalita)
+		}
 		trend = append(trend, giziTrendPoint{
 			Month: t.Period,
-			Value: pct(float64(t.NumStuntingBalita), float64(t.DenTbuBalita)),
+			Value: pct(num, den), // den 0 → null (spec §9)
 		})
 	}
 
@@ -401,8 +439,8 @@ func computeQuality(ctx context.Context, c *gin.Context, q *sqlcgen.Queries, f g
 	avg := 0.0
 	n := 0.0
 	for _, m := range []IndicatorResult{m1, m2, m3, m4} {
-		if m.Denominator > 0 {
-			avg += m.Value
+		if m.Denominator > 0 && m.Value != nil {
+			avg += *m.Value
 			n++
 		}
 	}

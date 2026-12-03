@@ -94,6 +94,7 @@ func giziIndicatorFingerprint(view string, f giziIndicatorFilter, raw sqlcgen.Gi
 		f.WindowStart.Format(time.RFC3339), f.RangeEndExcl.Format(time.RFC3339),
 		f.Group)
 	fmt.Fprintf(h, "reg=%s;unit=%s;", f.RegionVillageConceptID.String(), f.UnitID.String())
+	fmt.Fprintf(h, "tc=%s;", f.TrendCode)
 	fmt.Fprintf(h, "mm=%v;ms=%v;mo=%v;an=%d;ep=%d;sc=%d;od=%d;",
 		raw.MaxMeasuredAt, raw.MaxScreeningAt, raw.MaxOrderCreatedAt,
 		raw.AnthropometryCount, raw.EpisodeCount, raw.ScreeningCount, raw.OrderCount)

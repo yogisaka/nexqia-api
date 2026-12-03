@@ -41,6 +41,8 @@ func RegisterGiziIndicatorRoutes(rg *gin.RouterGroup) {
 type giziIndicatorEnvelope struct {
 	Payload                 any
 	PersonCount, AdmCount   int64
+	Unmapped                int64  // person tanpa kode wilayah (spec §6 meta)
+	TrendCode               string // kode seri tren yang benar-benar dipakai
 	RegionCode, Group, Unit string // echo filter untuk meta
 }
 
@@ -105,6 +107,9 @@ func parseGiziFilter(c *gin.Context) (giziIndicatorFilter, bool) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "group_invalid"})
 		return f, false
 	}
+	// trend_code: seri tren population (review 2026-12-03 A1) — kode di luar
+	// set antro diabaikan (fallback stunting balita, bukan error).
+	f.TrendCode = giziTrendCodeOf(c.Query("trend_code"))
 	if u := c.Query("unit_id"); u != "" {
 		id, ok := parseUUID(u)
 		if !ok {
@@ -161,8 +166,7 @@ func giziApplyPrevious(results []IndicatorResult, prev []IndicatorResult) {
 	}
 	for i := range results {
 		if p, ok := m[results[i].Code]; ok {
-			v := p.Value
-			results[i].PreviousValue = &v
+			results[i].PreviousValue = p.Value
 		}
 	}
 }
@@ -191,7 +195,8 @@ func giziIndicatorMeta(f giziIndicatorFilter, loc *time.Location, env giziIndica
 		"computed_at":           time.Now().In(loc).Format(time.RFC3339),
 		"person_count":          env.PersonCount,
 		"admission_count":       env.AdmCount,
-		"unmapped_region_count": 0,
+		"unmapped_region_count": env.Unmapped,
+		"trend_code":            env.TrendCode,
 	}
 }
 
@@ -255,6 +260,16 @@ func GiziPopulationHandler(c *gin.Context) {
 			RegionCode: c.Query("region_code"), Group: c.Query("group"), Unit: c.Query("unit_id"),
 		}
 		giziIndicatorCachePut(merchantID, fp, env)
+	}
+	// Meta di luar cache-branch (review 2026-12-03 #4): unmapped region +
+	// kode tren aktual terisi di kedua jalur (hit & miss).
+	env.TrendCode = giziTrendCodeOf(f.TrendCode)
+	if regRows, err := computeRegionBreakdown(c.Request.Context(), q, f, giziRegionLevelSegments("kecamatan"), "", "prevalensi_stunting_balita"); err == nil {
+		for _, b := range regRows {
+			if b.Code == nil {
+				env.Unmapped = int64(b.PersonCount)
+			}
+		}
 	}
 	c.JSON(http.StatusOK, gin.H{"data": env.Payload, "meta": giziIndicatorMeta(f, loc, env)})
 }
@@ -362,7 +377,7 @@ func giziExportIndicatorRow(view string, f giziIndicatorFilter, env giziIndicato
 		r.Label,
 		giziFmtCsv(r.Numerator),
 		giziFmtCsv(r.Denominator),
-		giziFmtCsv(r.Value),
+		giziFmtOptCsv(r.Value),
 		window,
 		band,
 	}
@@ -468,19 +483,45 @@ func GiziExportCsvHandler(c *gin.Context) {
 		}
 		for _, u := range rows {
 			r.Numerator, r.Denominator = u.Numerator, u.Denominator
-			if u.Value != nil {
-				v := *u.Value
-				r.Value = v
-			} else {
-				r.Value = 0
-			}
+			r.Value = u.Value
 			if writeErr(w.Write(giziExportIndicatorRow(view, f, env, r, cat, u.Code, u.Label))) {
 				return
 			}
 		}
 	case "region":
-		// Breakdown wilayah (drill + baris belum terpetakan) = Task 4
-		// (gizi_indicator_region.go) — header saja untuk sementara.
+		// Breakdown wilayah → CSV (spec §6 D-G3-13): param level/parent_code/
+		// code (default stunting balita); baris belum terpetakan tetap ada.
+		code := c.Query("code")
+		if code == "" {
+			code = "prevalensi_stunting_balita"
+		}
+		if giziBreakdownFamilyOf(code) == "" {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "indicator_not_supported_for_breakdown"})
+			return
+		}
+		rows, err := computeRegionBreakdown(c.Request.Context(), q, f, giziRegionLevelSegments(c.Query("level")), c.Query("parent_code"), code)
+		if err != nil {
+			respondInternalError(c, err)
+			return
+		}
+		r := IndicatorResult{Code: code, Unit: "percent"}
+		if catR, ok := cat[code]; ok {
+			r.Label = catR.Label
+		}
+		for _, b := range rows {
+			ind, ok := b.Indicators[code]
+			if !ok {
+				continue
+			}
+			r.Numerator, r.Denominator, r.Value = ind.Numerator, ind.Denominator, ind.Value
+			dimCode := ""
+			if b.Code != nil {
+				dimCode = *b.Code
+			}
+			if writeErr(w.Write(giziExportIndicatorRow(view, f, env, r, cat, dimCode, b.Label))) {
+				return
+			}
+		}
 	}
 	w.Flush()
 	if err := w.Error(); err != nil {
