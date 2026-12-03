@@ -21,6 +21,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/yogisaka/nexqia-api/internal/db/sqlcgen"
+	"github.com/yogisaka/nexqia-api/internal/storage"
 )
 
 // Permission codes (migration 000116 §F, UUID …0060/61/62).
@@ -30,8 +31,9 @@ const (
 	PermClinicalProcedurePerform = "clinical.procedure.perform"
 )
 
-// RegisterProcedureRoutes wires the core procedure endpoints (plan kontrak).
-func RegisterProcedureRoutes(rg *gin.RouterGroup) {
+// RegisterProcedureRoutes wires the core procedure endpoints (plan kontrak)
+// plus the Task 3 extra routes (material/finding/photo — registerProcedureExtraRoutes).
+func RegisterProcedureRoutes(rg *gin.RouterGroup, store storage.ObjectStorage) {
 	rg.GET("/admissions/:id/procedures", AccessLog("procedure", "view", "id"), ListProceduresHandler)
 	rg.POST("/admissions/:id/procedures", CreateProcedureRequestHandler)
 	rg.POST("/procedures/:id/start", StartProcedureHandler)
@@ -39,6 +41,7 @@ func RegisterProcedureRoutes(rg *gin.RouterGroup) {
 	rg.POST("/procedures/:id/cancel", CancelProcedureHandler)
 	rg.POST("/procedures/:id/emergency-override", EmergencyOverrideProcedureHandler)
 	rg.PATCH("/procedures/:id", PatchProcedureHandler)
+	registerProcedureExtraRoutes(rg, store)
 }
 
 // ── DTO helpers (spec §6 ProcedureDTO, snake_case) ────────────────────────
@@ -98,6 +101,21 @@ func procedureMaterialJSON(m sqlcgen.ListMaterialsByProcedureIDsRow) gin.H {
 		"unit_cost":  numericJSON(m.UnitCost),
 		"line_total": m.LineTotal,
 		"location":   loc,
+	}
+}
+
+// procedureRowTaken maps the batched read-model row onto the table struct
+// consumed by procedureItemJSON (sqlc flattens `p.*` + joins into one Row).
+func procedureRowTaken(r sqlcgen.ListProceduresByAdmissionRow) sqlcgen.ClinicalProcedureTaken {
+	return sqlcgen.ClinicalProcedureTaken{
+		ID: r.ID, CompanyID: r.CompanyID, MerchantID: r.MerchantID,
+		AdmissionID: r.AdmissionID, Status: r.Status, ServiceItemID: r.ServiceItemID,
+		ProcedureConceptID: r.ProcedureConceptID, RequestedBy: r.RequestedBy,
+		RequestedAt: r.RequestedAt, PerformedBy: r.PerformedBy,
+		StartedAt: r.StartedAt, PerformedAt: r.PerformedAt, Cito: r.Cito,
+		Note: r.Note, CancelReason: r.CancelReason, ResultNote: r.ResultNote,
+		EmergencyOverrideAt: r.EmergencyOverrideAt, TarifSnapshot: r.TarifSnapshot,
+		CreatedBy: r.CreatedBy,
 	}
 }
 
@@ -202,7 +220,7 @@ func procedureSingleDTO(ctx context.Context, q *sqlcgen.Queries, p sqlcgen.Clini
 		return nil, err
 	}
 	return procedureItemJSON(ctx, q, p, si.Name, conceptCode, conceptDisplay,
-		si.RequiresConsent, procedureConsentStatus(signed.Has, anyConsent.Has), ch), nil
+		si.RequiresConsent, procedureConsentStatus(signed, anyConsent), ch), nil
 }
 
 // consentStatusMap batches consent statuses for the list read-model.
@@ -319,7 +337,7 @@ func ListProceduresHandler(c *gin.Context) {
 	// P①, migration 000095:64-74) mapped to source:'soap'.
 	items := make([]gin.H, 0, len(rows))
 	for _, r := range rows {
-		items = append(items, procedureItemJSON(ctx, q, r.ClinicalProcedureTaken,
+		items = append(items, procedureItemJSON(ctx, q, procedureRowTaken(r),
 			r.ServiceItemName, r.ConceptCode, r.ConceptDisplay, r.RequiresConsent,
 			statuses[r.ID], ch))
 	}
@@ -531,7 +549,7 @@ func StartProcedureHandler(c *gin.Context) {
 			respondInternalError(c, err)
 			return
 		}
-		if !signed.Has {
+		if !signed {
 			c.JSON(http.StatusConflict, gin.H{
 				"error": "consent_required",
 				"data":  gin.H{"procedure_id": p.ID.String()},
@@ -725,7 +743,7 @@ func EmergencyOverrideProcedureHandler(c *gin.Context) {
 		respondInternalError(c, err)
 		return
 	}
-	if p.Status != "requested" || !si.RequiresConsent || signed.Has {
+	if p.Status != "requested" || !si.RequiresConsent || signed {
 		c.JSON(http.StatusConflict, gin.H{"error": "override_not_allowed", "message": "override emergensi tidak berlaku untuk prosedur ini"})
 		return
 	}

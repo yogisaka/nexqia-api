@@ -173,6 +173,47 @@ func GetClinicalTimelineHandler(c *gin.Context) {
 			"diet_type_name": o.DietTypeName,
 		}})
 	}
+	// Procedures (plan 2026-12-03-cppt-tindakan-consent-api Task 3, spec
+	// §5.5): 1 item per non-deleted procedure_taken; at = performed → started
+	// → requested (coalesce, waktu kejadian terakhir dulu).
+	procs, err := q.ListProcedureTimeline(ctx, id)
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	for _, p := range procs {
+		at := p.PerformedAt
+		if !at.Valid {
+			at = p.StartedAt
+		}
+		if !at.Valid {
+			at = p.RequestedAt
+		}
+		si, err := q.GetServiceItemByID(ctx, p.ServiceItemID)
+		if err != nil {
+			respondInternalError(c, err)
+			return
+		}
+		var code any
+		if p.ProcedureConceptID.Valid {
+			cc, err := q.GetConceptCodeDisplay(ctx, p.ProcedureConceptID)
+			if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+				respondInternalError(c, err)
+				return
+			}
+			if err == nil {
+				code = cc.Code
+			}
+		}
+		items = append(items, timelineItem{at: at.Time, data: gin.H{
+			"kind":         "procedure_taken",
+			"procedure_id": uuidJSON(p.ID),
+			"status":       p.Status,
+			"cito":         p.Cito,
+			"name":         si.Name,
+			"code":         code,
+		}})
+	}
 	for _, d := range docs {
 		items = append(items, timelineItem{at: d.CreatedAt.Time, data: gin.H{
 			"kind":               "person_document",

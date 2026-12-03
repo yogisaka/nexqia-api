@@ -94,7 +94,7 @@ RETURNING *;
 -- name: PatchProcedureResultNote :one
 UPDATE clinical.procedure_taken
 SET result_note = $2,
-    result_note_revisions = result_note_revisions || $3::jsonb
+    result_note_revisions = result_note_revisions || sqlc.arg('result_note_revisions')::jsonb
 WHERE id = $1
 RETURNING *;
 
@@ -137,3 +137,56 @@ ORDER BY ml.created_at, ml.id;
 -- Concept code/display for the ProcedureDTO service_item block.
 -- name: GetConceptCodeDisplay :one
 SELECT code, display FROM terminology.concept WHERE id = $1;
+
+-- ── Task 3: material (BHP), finding, foto, timeline ───────────────────────
+
+-- name: CreateMaterialUsed :one
+INSERT INTO clinical.material_used (
+    company_id, merchant_id, procedure_taken_id, item_id, item_unit_id,
+    qty_base, qty_input, allocations, location_id, created_by)
+VALUES ($1, $2, $3, $4, $5, $6, $7, sqlc.arg('allocations')::jsonb, $8, $9)
+RETURNING *;
+
+-- unit_cost = weighted average over the FEFO allocations; allocations snapshot.
+-- name: UpdateMaterialUsedCost :one
+UPDATE clinical.material_used SET unit_cost = $2, allocations = sqlc.arg('allocations')::jsonb
+WHERE id = $1
+RETURNING *;
+
+-- FOR UPDATE so a concurrent delete cannot double-reverse.
+-- name: GetMaterialUsedForUpdate :one
+SELECT * FROM clinical.material_used WHERE id = $1 AND deleted_at IS NULL
+FOR UPDATE;
+
+-- name: SoftDeleteMaterialUsed :exec
+UPDATE clinical.material_used SET deleted_at = now() WHERE id = $1;
+
+-- Original issue moves of one material_used row (delete = reversal per
+-- allocation; matched by lot/source — stock_move has no supplier dimension,
+-- it lives on stock_balance).
+-- name: ListStockMovesByRef :many
+SELECT id, lot_id, source, status, quantity, unit_cost
+FROM inventory.stock_move
+WHERE ref_type = $1 AND ref_id = $2
+ORDER BY created_at, id;
+
+-- name: CreateProcedureFinding :one
+INSERT INTO clinical.procedure_finding (
+    company_id, merchant_id, procedure_taken_id, is_template, finding_text,
+    created_by)
+VALUES ($1, $2, $3, false, $4, $5)
+RETURNING *;
+
+-- name: ListProcedureFindings :many
+SELECT * FROM clinical.procedure_finding
+WHERE procedure_taken_id = $1 AND deleted_at IS NULL
+ORDER BY created_at, id;
+
+-- Timeline loop (plan kontrak): one row per non-deleted procedure of the
+-- admission, chronological by requested_at.
+-- name: ListProcedureTimeline :many
+SELECT id, status, cito, requested_at, started_at, performed_at,
+       service_item_id, procedure_concept_id
+FROM clinical.procedure_taken
+WHERE admission_id = $1 AND deleted_at IS NULL
+ORDER BY requested_at;
