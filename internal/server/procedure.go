@@ -406,7 +406,7 @@ func CreateProcedureRequestHandler(c *gin.Context) {
 	if !bindJSONOrFields(c, &req) {
 		return
 	}
-	if !RequireAnyPermissionForMerchant(c, merchantID, PermClinicalProcedureRequest, PermClinicalProcedurePerform) {
+	if !RequirePermissionForMerchant(c, PermClinicalProcedureRequest, merchantID) {
 		return
 	}
 	if req.RequestedAt == "" {
