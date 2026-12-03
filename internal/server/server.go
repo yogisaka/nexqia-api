@@ -161,7 +161,7 @@ func NewRouter(pool *pgxpool.Pool, redisClient *redis.Client, cfg config.Config)
 	RegisterAdmissionRoutes(locked)
 	// CPPT fase 1: clinical form templates + draft entry CRUD (spec
 	// 2026-10-21-cppt-rajal-fase1-design §9).
-	RegisterClinicalRoutes(locked)
+	RegisterClinicalRoutes(locked, objStore)
 	// Template konten pribadi "Jadikan template" (fase 2a plan Task 3, spec §7).
 	RegisterClinicalContentTemplateRoutes(locked)
 	// Person-forms "Salin dari catatan lalu" + drawer Ringkasan Pasien (fase 2a plan Task 4, spec §7).
