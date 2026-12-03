@@ -20,6 +20,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/yogisaka/nexqia-api/internal/db/sqlcgen"
+	"github.com/yogisaka/nexqia-api/internal/storage"
 )
 
 // Clinical module permissions (migration 000089; pattern queue.go).
@@ -36,11 +37,12 @@ const (
 	PermMasterFoodCatalogView = "master.food_catalog.view"
 )
 
-func RegisterClinicalRoutes(rg *gin.RouterGroup) {
+func RegisterClinicalRoutes(rg *gin.RouterGroup, store storage.ObjectStorage) {
 	rg.GET("/clinical/form-templates", ListClinicalFormTemplatesHandler)
 	rg.POST("/clinical/forms", CreateClinicalFormHandler)
 	rg.GET("/clinical/forms", AccessLog("clinical_form", "list", ""), ListClinicalFormsHandler)
 	rg.GET("/clinical/forms/:id", AccessLog("clinical_form", "view", "id"), GetClinicalFormHandler)
+	rg.GET("/clinical/forms/:id/print-payload", AccessLog("clinical_form", "print", "id"), PrintClinicalFormPayloadHandler)
 	rg.PATCH("/clinical/forms/:id", UpdateClinicalFormHandler)
 	rg.DELETE("/clinical/forms/:id", DeleteClinicalFormHandler)
 	// Sign/counter-sign/addendum (plan A Task 3, spec §9:184-186).
@@ -64,9 +66,9 @@ func RegisterClinicalRoutes(rg *gin.RouterGroup) {
 	RegisterKebidananCareRoutes(rg)
 	// Imunisasi anak per jenjang (plan 2026-11-24-anak-a2-imunisasi Task 2).
 	RegisterImunisasiRoutes(rg)
-	// Tindakan prosedur inti + gate consent (plan 2026-12-03-cppt-tindakan-
-	// consent-api Task 2; material/finding/foto menyusul Task 3).
-	RegisterProcedureRoutes(rg)
+	// Tindakan prosedur inti + gate consent + material/finding/foto Task 3
+	// (plan 2026-12-03-cppt-tindakan-consent-api Task 2–3).
+	RegisterProcedureRoutes(rg, store)
 	// Gizi G2: katalog pangan TKPI list + detail (plan 2026-11-28 Task 2).
 	RegisterGiziCatalogRoutes(rg)
 }
@@ -122,6 +124,10 @@ var clinicalSectionKinds = map[string]bool{
 	// multiselect = JSON array of non-empty strings; dengan options di
 	// template → tiap string wajib anggota options, tanpa options → bebas.
 	"multiselect": true,
+	// Consent ttd (plan 2026-12-03-cppt-tindakan-consent-api Task 4, spec
+	// §5.1/§5.5): signature = {strokes:[MarkingStroke], name, at} — kanvas
+	// boleh kosong saat draft; kelengkapan ttd dipaksa guard saksi saat sign.
+	"signature": true,
 	// SOAP v3 kinds (spec 2026-11-10-cppt-pemeriksaan-v3 §Kontrak data).
 	"radio_conditional": true, "antropometri": true, "physical_exam": true,
 	"consciousness": true, "rtl": true, "rekomendasi": true,
@@ -345,6 +351,24 @@ func validateClinicalFormData(c *gin.Context, formType string, defs clinicalSect
 					clinicalInvalidSection(c, d.Key)
 					return nil, false
 				}
+			}
+		case "signature":
+			// {strokes:[…], name, at} (spec §5.5): nama+waktu wajib (Ps 296(4));
+			// strokes array boleh kosong saat draft (validator hanya dijalankan
+			// pada draft — lengkap dipaksa guard saksi di SignClinicalFormHandler).
+			var sig struct {
+				Strokes []json.RawMessage `json:"strokes"`
+				Name    string            `json:"name"`
+				At      string            `json:"at"`
+			}
+			if err := json.Unmarshal(rawVal, &sig); err != nil || sig.Strokes == nil ||
+				strings.TrimSpace(sig.Name) == "" {
+				clinicalInvalidSection(c, d.Key)
+				return nil, false
+			}
+			if _, err := time.Parse(time.RFC3339, sig.At); err != nil {
+				clinicalInvalidSection(c, d.Key)
+				return nil, false
 			}
 		case "number":
 			var n json.Number
@@ -954,32 +978,17 @@ func formInstanceFromListByAdmission(r sqlcgen.ListClinicalFormInstancesByAdmiss
 	}
 }
 
-func formInstanceFromGet(r sqlcgen.GetClinicalFormInstanceRow) sqlcgen.ClinicalFormFormInstance {
-	return sqlcgen.ClinicalFormFormInstance{
-		ID: r.ID, CompanyID: r.CompanyID, MerchantID: r.MerchantID,
-		AdmissionID: r.AdmissionID, FormType: r.FormType, TemplateID: r.TemplateID,
-		TemplateVersion: r.TemplateVersion, FormData: r.FormData, Status: r.Status,
-		FilledBy: r.FilledBy, FilledAt: r.FilledAt, SignedBy: r.SignedBy,
-		SignedAt: r.SignedAt, SignatureHash: r.SignatureHash,
-		CounterSignedBy: r.CounterSignedBy, CounterSignedAt: r.CounterSignedAt,
-		AddendumToID: r.AddendumToID, AddendumReason: r.AddendumReason,
-		CreatedAt: r.CreatedAt, UpdatedAt: r.UpdatedAt, DeletedAt: r.DeletedAt,
-		DeletedBy: r.DeletedBy, RowVersion: r.RowVersion,
-	}
+// Dengan procedure_taken_id ikut diseleksi (Task 4), kolom eksplisit Get/
+// GetForUpdate kini sama dengan seluruh kolom tabel — sqlc memakai model
+// ClinicalFormFormInstance langsung, jadi kedua adapter GET menjadi identitas
+// (dipertahankan agar call-site tidak berubah).
+
+func formInstanceFromGet(r sqlcgen.ClinicalFormFormInstance) sqlcgen.ClinicalFormFormInstance {
+	return r
 }
 
-func formInstanceFromGetForUpdate(r sqlcgen.GetClinicalFormInstanceForUpdateRow) sqlcgen.ClinicalFormFormInstance {
-	return sqlcgen.ClinicalFormFormInstance{
-		ID: r.ID, CompanyID: r.CompanyID, MerchantID: r.MerchantID,
-		AdmissionID: r.AdmissionID, FormType: r.FormType, TemplateID: r.TemplateID,
-		TemplateVersion: r.TemplateVersion, FormData: r.FormData, Status: r.Status,
-		FilledBy: r.FilledBy, FilledAt: r.FilledAt, SignedBy: r.SignedBy,
-		SignedAt: r.SignedAt, SignatureHash: r.SignatureHash,
-		CounterSignedBy: r.CounterSignedBy, CounterSignedAt: r.CounterSignedAt,
-		AddendumToID: r.AddendumToID, AddendumReason: r.AddendumReason,
-		CreatedAt: r.CreatedAt, UpdatedAt: r.UpdatedAt, DeletedAt: r.DeletedAt,
-		DeletedBy: r.DeletedBy, RowVersion: r.RowVersion,
-	}
+func formInstanceFromGetForUpdate(r sqlcgen.ClinicalFormFormInstance) sqlcgen.ClinicalFormFormInstance {
+	return r
 }
 
 func formInstanceFromListByIDs(r sqlcgen.ListClinicalFormInstancesByAdmissionIDsRow) sqlcgen.ClinicalFormFormInstance {
@@ -1056,6 +1065,9 @@ type createClinicalFormRequest struct {
 	AdmissionID string          `json:"admission_id" binding:"required"`
 	FormType    string          `json:"form_type" binding:"required"`
 	FormData    json.RawMessage `json:"form_data"`
+	// Pengait consent ↔ prosedur (Task 4, spec §5.3 #11): opsional; saat
+	// terisi divalidasi (prosedur ada, satu merchant, satu admission).
+	ProcedureTakenID *string `json:"procedure_taken_id"`
 }
 
 // CreateClinicalFormHandler godoc
@@ -1133,6 +1145,29 @@ func CreateClinicalFormHandler(c *gin.Context) {
 	if len(formData) == 0 {
 		formData = json.RawMessage(`{"sections":{}}`)
 	}
+	// Validasi pengait prosedur (Task 4): prosedur ada, satu merchant,
+	// belum soft-delete, dan admission-nya = admission form (mencegah
+	// consent lintas admission menutup gate, spec §5.1).
+	var procID pgtype.UUID
+	if req.ProcedureTakenID != nil && strings.TrimSpace(*req.ProcedureTakenID) != "" {
+		pid, okProc := parseUUID(*req.ProcedureTakenID)
+		if !okProc {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_procedure"})
+			return
+		}
+		proc, err := q.GetProcedureTaken(ctx, pid)
+		if errors.Is(err, pgx.ErrNoRows) ||
+			(err == nil && (proc.MerchantID != merchantID || proc.DeletedAt.Valid ||
+				proc.AdmissionID != admissionID)) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_procedure"})
+			return
+		}
+		if err != nil {
+			respondInternalError(c, err)
+			return
+		}
+		procID = pid
+	}
 	if err := validateTindakanConcepts(c, formData); err != nil && !c.Writer.Written() {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
@@ -1142,7 +1177,7 @@ func CreateClinicalFormHandler(c *gin.Context) {
 	entry, err := q.CreateClinicalFormInstance(ctx, sqlcgen.CreateClinicalFormInstanceParams{
 		CompanyID: AuthCompanyID(c), MerchantID: merchantID, AdmissionID: admissionID,
 		FormType: req.FormType, TemplateID: tpl.TemplateID, TemplateVersion: tpl.Version,
-		FormData: formData, FilledBy: AuthUserID(c),
+		FormData: formData, FilledBy: AuthUserID(c), ProcedureTakenID: procID,
 	})
 	if err != nil {
 		respondInternalError(c, err)
@@ -1204,6 +1239,9 @@ func ListClinicalFormsHandler(c *gin.Context) {
 	}
 	rows, err := q.ListClinicalFormInstancesByAdmission(ctx, sqlcgen.ListClinicalFormInstancesByAdmissionParams{
 		AdmissionID: admissionID, Column2: false,
+		// Filter opsional form_type_prefix (Task 4, spec §5.3 #11):
+		// mis. 'consent_' untuk rail Consent.
+		Column3: c.Query("form_type_prefix"),
 	})
 	if err != nil {
 		respondInternalError(c, err)
@@ -1434,4 +1472,185 @@ func DeleteClinicalFormHandler(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"data": gin.H{"id": id.String(), "deleted": true}, "meta": gin.H{}})
+}
+
+// ── Print-payload consent (Task 4, spec §6 literal) ───────────────────────
+
+// consentSigValue parses a flat form_data signature value ({strokes, name, at}).
+func consentSigValue(raw json.RawMessage) (strokes json.RawMessage, name, at string) {
+	var sig struct {
+		Strokes json.RawMessage `json:"strokes"`
+		Name    string          `json:"name"`
+		At      string          `json:"at"`
+	}
+	if len(raw) > 0 {
+		_ = json.Unmarshal(raw, &sig)
+	}
+	return sig.Strokes, sig.Name, sig.At
+}
+
+// consentTextValue reads a flat top-level string value ("", never null).
+func consentTextValue(raw json.RawMessage) string {
+	var s string
+	if len(raw) > 0 {
+		_ = json.Unmarshal(raw, &s)
+	}
+	return s
+}
+
+// PrintClinicalFormPayloadHandler godoc
+// @Summary Print payload of a signed consent form (spec §6)
+// @Tags clinical
+// @Produce json
+// @Security BearerAuth
+// @Param X-Merchant-ID header string true "Active merchant UUID"
+// @Param id path string true "Form entry UUID"
+// @Success 200 {object} apiResponse
+// @Failure 404 {object} apiErrorResponse
+// @Failure 409 {object} apiErrorResponse
+// @Router /clinical/forms/{id}/print-payload [get]
+func PrintClinicalFormPayloadHandler(c *gin.Context) {
+	id, ok := parseUUID(c.Param("id"))
+	if !ok {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid id"})
+		return
+	}
+	merchantID, ok := requireMerchantHeader(c)
+	if !ok {
+		return
+	}
+	if !RequirePermissionForMerchant(c, PermClinicalRecordView, merchantID) {
+		return
+	}
+	q := sqlcgen.New(TxFromContext(c))
+	ctx := c.Request.Context()
+	entry, err := q.GetClinicalFormInstance(ctx, id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		c.JSON(http.StatusNotFound, gin.H{"error": "entri tidak ditemukan"})
+		return
+	}
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	if !strings.HasPrefix(entry.FormType, "consent_") {
+		c.JSON(http.StatusNotFound, gin.H{"error": "payload cetak hanya untuk form consent"})
+		return
+	}
+	if entry.Status != "signed" {
+		c.JSON(http.StatusConflict, gin.H{"error": "not_signed"})
+		return
+	}
+	tpl, found, err := resolveClinicalFormTemplate(ctx, q, entry.CompanyID, merchantID, entry.FormType)
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	if !found {
+		c.JSON(http.StatusNotFound, gin.H{"error": "template form tidak ditemukan"})
+		return
+	}
+	admission, err := q.GetAdmissionByID(ctx, entry.AdmissionID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		c.JSON(http.StatusNotFound, gin.H{"error": "entri tidak ditemukan"})
+		return
+	}
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	person, err := q.GetPersonByID(ctx, admission.PersonID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		c.JSON(http.StatusNotFound, gin.H{"error": "entri tidak ditemukan"})
+		return
+	}
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	merchantName, err := q.GetMerchantDisplayName(ctx, merchantID)
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	// 7 butir + checklist dibaca dari form_data — bentuk FLAT top-level untuk
+	// consent (spec §5.5:124; pola konsisten consentWitnessGuardMessage).
+	var fd map[string]json.RawMessage
+	_ = json.Unmarshal(entry.FormData, &fd)
+	butir := []string{"diagnosis", "indikasi", "tindakan_tujuan", "risiko_komplikasi",
+		"alternatif_risiko", "risiko_tidak_dilakukan", "prognosis"}
+	sections := gin.H{}
+	for _, k := range butir {
+		sections[k] = consentTextValue(fd[k])
+	}
+	var checklist []string
+	if raw := fd["checklist_risiko"]; len(raw) > 0 {
+		_ = json.Unmarshal(raw, &checklist)
+	}
+	if checklist == nil {
+		checklist = []string{}
+	}
+	pasienStrokes, pasienName, pasienAt := consentSigValue(fd["ttd_pasien"])
+	saksiStrokes, _, saksiAt := consentSigValue(fd["ttd_saksi"])
+	// Nama dokter penanda tangan: person terkait user, fallback username.
+	dokterName := ""
+	if user, err := q.GetAppUserByID(ctx, entry.SignedBy); err != nil {
+		respondInternalError(c, err)
+		return
+	} else if user.PersonID.Valid {
+		if p, err := q.GetPersonByID(ctx, user.PersonID); err != nil {
+			respondInternalError(c, err)
+			return
+		} else {
+			dokterName = p.FullName
+		}
+	} else {
+		dokterName = user.Username
+	}
+	hashShort := ""
+	if h := entry.SignatureHash.String; len(h) >= 8 {
+		hashShort = h[:8]
+	}
+	// Prosedur terkait (bila consent terkait tindakan): name = service_item,
+	// code = concept (spec §6 procedure{name,code}).
+	procName, procCode := "", ""
+	if entry.ProcedureTakenID.Valid {
+		info, err := q.GetProcedurePrintInfo(ctx, entry.ProcedureTakenID)
+		if err == nil {
+			procName, procCode = info.ProcedureName, consentTextOrEmpty(info.ProcedureCode)
+		} else if !errors.Is(err, pgx.ErrNoRows) {
+			respondInternalError(c, err)
+			return
+		}
+	}
+	c.JSON(http.StatusOK, gin.H{"data": gin.H{
+		"kind":  "consent",
+		"title": tpl.Name,
+		"patient": gin.H{"name": person.FullName, "record_no": textJSON(person.MedicalRecordNo),
+			"birth_date": dateJSON(person.BirthDate), "gender": textJSON(person.Gender)},
+		"merchant_name": merchantName,
+		"form": gin.H{"form_type": entry.FormType, "signed_at": tsJSON(entry.SignedAt),
+			"signed_by_name": dokterName},
+		"sections":  sections,
+		"checklist": checklist,
+		"signatures": gin.H{
+			"pasien": gin.H{"name": pasienName, "at": pasienAt,
+				"strokes": pasienStrokes},
+			"saksi": gin.H{"name": consentTextValue(fd["saksi_nama"]), "role": consentTextValue(fd["saksi_user_id"]),
+				"at": saksiAt, "strokes": saksiStrokes},
+			"dokter": gin.H{"name": dokterName, "at": tsJSON(entry.SignedAt), "hash_short": hashShort},
+		},
+		"procedure": gin.H{"name": procName, "code": procCode},
+	}, "meta": gin.H{}})
+}
+
+// consentTextOrEmpty narrows a sqlc scalar (string | pgtype.Text) to string.
+func consentTextOrEmpty(v any) string {
+	switch t := v.(type) {
+	case string:
+		return t
+	case pgtype.Text:
+		return t.String
+	}
+	return ""
 }

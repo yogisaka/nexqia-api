@@ -12,11 +12,13 @@ WHERE t.kind = 'clinical_form' AND t.is_active
   AND (t.merchant_id IS NULL OR t.merchant_id = $2)
 ORDER BY t.code, f.form_type;
 
+-- procedure_taken_id: pengait consent ↔ prosedur (migration 000116 blok E,
+-- plan 2026-12-03-cppt-tindakan-consent-api Task 4).
 -- name: CreateClinicalFormInstance :one
 INSERT INTO clinical_form.form_instance
     (company_id, merchant_id, admission_id, form_type, template_id, template_version,
-     form_data, filled_by, addendum_to_id, addendum_reason)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+     form_data, filled_by, addendum_to_id, addendum_reason, procedure_taken_id)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
 RETURNING *;
 
 -- name: GetClinicalFormInstance :one
@@ -24,7 +26,7 @@ SELECT id, company_id, merchant_id, admission_id, form_type, template_id,
        template_version, form_data, status, filled_by, filled_at, signed_by,
        signed_at, signature_hash, counter_signed_by, counter_signed_at,
        addendum_to_id, addendum_reason, created_at, updated_at, deleted_at,
-       deleted_by, row_version
+       deleted_by, row_version, procedure_taken_id
 FROM clinical_form.form_instance
 WHERE id = $1 AND deleted_at IS NULL;
 
@@ -33,11 +35,13 @@ SELECT id, company_id, merchant_id, admission_id, form_type, template_id,
        template_version, form_data, status, filled_by, filled_at, signed_by,
        signed_at, signature_hash, counter_signed_by, counter_signed_at,
        addendum_to_id, addendum_reason, created_at, updated_at, deleted_at,
-       deleted_by, row_version
+       deleted_by, row_version, procedure_taken_id
 FROM clinical_form.form_instance
 WHERE id = $1 AND deleted_at IS NULL
 FOR UPDATE;
 
+-- Filter form_type_prefix (opsional, Task 4): mis. 'consent_' untuk rail
+-- Consent. Prefix kosong = tanpa filter.
 -- name: ListClinicalFormInstancesByAdmission :many
 SELECT id, company_id, merchant_id, admission_id, form_type, template_id,
        template_version, form_data, status, filled_by, filled_at, signed_by,
@@ -46,7 +50,17 @@ SELECT id, company_id, merchant_id, admission_id, form_type, template_id,
        deleted_by, row_version
 FROM clinical_form.form_instance
 WHERE admission_id = $1 AND ($2 OR deleted_at IS NULL)
+  AND ($3::text = '' OR form_type LIKE $3::text || '%')
 ORDER BY filled_at, id;
+
+-- Nama + kode prosedur untuk print-payload consent (Task 4, spec §6):
+-- name = service_item, code = concept (pola ListProceduresByAdmission).
+-- name: GetProcedurePrintInfo :one
+SELECT si.name AS procedure_name, pc.code AS procedure_code
+FROM clinical.procedure_taken p
+JOIN core.service_item si ON si.id = p.service_item_id
+LEFT JOIN terminology.concept pc ON pc.id = p.procedure_concept_id
+WHERE p.id = $1;
 
 -- name: UpdateClinicalFormInstanceDraft :one
 UPDATE clinical_form.form_instance

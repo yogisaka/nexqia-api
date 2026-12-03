@@ -144,6 +144,17 @@ func SignClinicalFormHandler(c *gin.Context) {
 			return
 		}
 	}
+	// Guard saksi consent (Ps 293(8), plan 2026-12-03-cppt-tindakan-consent-api
+	// Task 4, spec §5.5): form consent_% wajib ttd pasien + saksi (nama, id,
+	// ttd) — consent_dnr juga saksi 2 (lampiran §4 #6). Bentuk FLAT top-level
+	// form_data (seed saksi); dijalankan sebelum tulis pertama — 400 tidak
+	// menulis apa pun. Draft tetap boleh disimpan tanpa lengkap.
+	if strings.HasPrefix(entry.FormType, "consent_") {
+		if msg, blocked := consentWitnessGuardMessage(entry.FormType, entry.FormData); blocked {
+			c.JSON(http.StatusBadRequest, gin.H{"error": msg})
+			return
+		}
+	}
 	var formData map[string]any
 	if err := json.Unmarshal(entry.FormData, &formData); err != nil {
 		respondInternalError(c, err)
@@ -235,6 +246,42 @@ func soapSignGuardMessage(formData json.RawMessage) (string, bool) {
 		return "", false
 	}
 	return "bagian wajib belum terisi: " + strings.Join(missing, ", "), true
+}
+
+// consentWitnessGuardMessage evaluates the consent sign-time witness
+// requirements on the stored form_data (flat top-level keys, spec §5.5):
+// saksi_nama, saksi_user_id non-empty ∧ ttd_pasien/ttd_saksi strokes ≥1;
+// consent_dnr adds saksi 2 (lampiran §4 #6 "saksi 2 wajib"). Missing/odd
+// shapes count as empty — never panics.
+func consentWitnessGuardMessage(formType string, formData json.RawMessage) (string, bool) {
+	var fd map[string]json.RawMessage
+	_ = json.Unmarshal(formData, &fd)
+	text := func(key string) string {
+		var s string
+		if raw, ok := fd[key]; ok {
+			_ = json.Unmarshal(raw, &s)
+		}
+		return strings.TrimSpace(s)
+	}
+	strokes := func(key string) int {
+		var sig struct {
+			Strokes []json.RawMessage `json:"strokes"`
+		}
+		if raw, ok := fd[key]; ok {
+			_ = json.Unmarshal(raw, &sig)
+		}
+		return len(sig.Strokes)
+	}
+	if text("saksi_nama") == "" || text("saksi_user_id") == "" ||
+		strokes("ttd_pasien") < 1 || strokes("ttd_saksi") < 1 {
+		return "consent_witness_required", true
+	}
+	if formType == "consent_dnr" {
+		if strokes("ttd_saksi_2") < 1 || text("saksi_2_nama") == "" || text("saksi_2_user_id") == "" {
+			return "consent_witness_required", true
+		}
+	}
+	return "", false
 }
 
 // CountersignClinicalFormHandler godoc
@@ -394,8 +441,11 @@ func AddendumClinicalFormHandler(c *gin.Context) {
 		AdmissionID: target.AdmissionID, FormType: target.FormType,
 		TemplateID: target.TemplateID, TemplateVersion: target.TemplateVersion,
 		FormData: req.FormData, FilledBy: AuthUserID(c),
-		AddendumToID:   target.ID,
-		AddendumReason: pgtype.Text{String: strings.TrimSpace(req.Reason), Valid: true},
+		// Addendum tidak mengaitkan ulang prosedur (Task 4): kolom baru
+		// procedure_taken_id dibiarkan NULL untuk addendum.
+		ProcedureTakenID: pgtype.UUID{},
+		AddendumToID:     target.ID,
+		AddendumReason:   pgtype.Text{String: strings.TrimSpace(req.Reason), Valid: true},
 	})
 	if err != nil {
 		respondInternalError(c, err)
