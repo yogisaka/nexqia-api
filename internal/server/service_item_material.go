@@ -27,12 +27,7 @@ func RegisterServiceItemMaterialRoutes(rg *gin.RouterGroup) {
 	rg.PUT("/merchants/:id/service-items/:serviceItemId/kit", PutServiceItemKitHandler)
 }
 
-// RegisterMaterialRequestRoutes wires the material request endpoints; the
-// prepare/issue lifecycle endpoints land with the order tasks (Task 3/4) —
-// the gudang worklist route is registered there.
-func RegisterMaterialRequestRoutes(rg *gin.RouterGroup) {
-	_ = rg // routes: Task 3/4 (order create/cancel + gudang prepare)
-}
+// RegisterMaterialRequestRoutes lives in material_request.go (Task 4).
 
 // kitOriginLocation returns the first merchant location carrying the origin
 // function of the item kind; cached per function within one request.

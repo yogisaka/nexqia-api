@@ -9,3 +9,9 @@ sql:
         out: "internal/db/sqlcgen"
         sql_package: "pgx/v5"
         emit_empty_slices: true
+        overrides:
+          # Status material request bisa NULL di read-model ListProceduresByAdmission
+          # (prosedur tanpa request) — literal subquery skalar plan 2026-12-04 Task 3
+          # tanpa COALESCE, jadi tipe Go harus nullable (pgtype.Text).
+          - column: "inventory.material_request.status"
+            go_type: "github.com/jackc/pgx/v5/pgtype.Text"
