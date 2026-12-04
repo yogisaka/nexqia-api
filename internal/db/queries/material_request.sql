@@ -24,17 +24,66 @@ SELECT * FROM inventory.material_request
 WHERE admission_id = $1
 ORDER BY requested_at DESC;
 
--- ListMaterialRequestsByMerchant — status null = semua status.
+-- ListMaterialRequestsByMerchant — statuses null = semua status (status bisa
+-- koma-ganda di handler); default urut requested_at naik (plan Task 4).
+-- Kolom tampilan: nama pasien + no. RM (tanpa data klinis lain), nama
+-- prosedur + cito, nama lokasi asal/tujuan.
 -- name: ListMaterialRequestsByMerchant :many
-SELECT * FROM inventory.material_request
-WHERE merchant_id = $1
-  AND (sqlc.narg('status')::text IS NULL OR status = sqlc.narg('status')::text)
-ORDER BY requested_at DESC;
+SELECT r.*,
+       p.full_name       AS patient_name,
+       p.medical_record_no AS patient_rm,
+       si.name           AS procedure_name,
+       pt.cito           AS cito,
+       lo.name           AS origin_location_name,
+       lt.name           AS target_location_name
+FROM inventory.material_request r
+JOIN operations.admission a ON a.id = r.admission_id
+JOIN core.person p ON p.id = a.person_id
+JOIN clinical.procedure_taken pt ON pt.id = r.procedure_taken_id
+JOIN core.service_item si ON si.id = pt.service_item_id
+JOIN core.location lo ON lo.id = r.origin_location_id
+JOIN core.location lt ON lt.id = r.target_location_id
+WHERE r.merchant_id = $1
+  AND (sqlc.narg('statuses')::text[] IS NULL OR r.status = ANY(sqlc.narg('statuses')::text[]))
+  AND (sqlc.narg('admission_id')::uuid IS NULL OR r.admission_id = sqlc.narg('admission_id')::uuid)
+ORDER BY r.requested_at, r.id;
 
 -- name: ListMaterialRequestLines :many
 SELECT * FROM inventory.material_request_line
 WHERE material_request_id = $1
 ORDER BY created_at, id;
+
+-- ListMaterialRequestLinesWithItem — lines with display names (plan Task 4
+-- respons: item_name + unit_name per baris).
+-- name: ListMaterialRequestLinesWithItem :many
+SELECT rl.*, i.name AS item_name, u.name AS unit_name
+FROM inventory.material_request_line rl
+JOIN inventory.item i ON i.id = rl.item_id
+JOIN inventory.item_unit iu ON iu.id = rl.unit_id
+JOIN inventory.unit u ON u.id = iu.unit_id
+WHERE rl.material_request_id = $1
+ORDER BY rl.created_at, rl.id;
+
+-- SetMaterialRequestNote — catatan request manual (kolom note diisi setelah
+-- create karena helper Task 2 tidak membawa note).
+-- name: SetMaterialRequestNote :execrows
+UPDATE inventory.material_request SET note = sqlc.arg('note')::text
+WHERE id = sqlc.arg('id')::uuid;
+
+-- ListAvailableLotsFEFO — saldo available satu item di satu lokasi urut FEFO
+-- (ED ASC NULLS LAST, lalu FIFO received_first_at, konsinyasi terakhir, id),
+-- terkunci FOR UPDATE (spec §13 K9: alokasi BACA saldo tanpa menulis move;
+-- applyStockMove memindahkan lot terpilih sesudahnya).
+-- name: ListAvailableLotsFEFO :many
+SELECT b.id, b.lot_id, b.source, b.supplier_id, b.quantity, b.received_first_at, l.expiry_date
+FROM inventory.stock_balance b
+JOIN inventory.lot l ON l.id = b.lot_id
+WHERE b.merchant_id = $1 AND b.location_id = $2 AND b.item_id = $3
+  AND b.status = 'available' AND b.quantity > 0
+  AND NOT l.is_recalled
+ORDER BY l.expiry_date ASC NULLS LAST, b.received_first_at ASC NULLS LAST,
+         (b.source = 'consignment') ASC, b.id
+FOR UPDATE OF b;
 
 -- UpdateMaterialRequestStatus — one guarded transition: only applies when the
 -- current status still equals expected_status; actor columns are filled by

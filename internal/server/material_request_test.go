@@ -19,6 +19,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/yogisaka/nexqia-api/internal/auth"
@@ -362,5 +363,518 @@ func TestMaterialRequest_AutoCreatedPerOrigin(t *testing.T) {
 	}
 	if notifCount != 2 {
 		t.Fatalf("expected 2 gudang notifications, got %d", notifCount)
+	}
+}
+
+// ── Task 4: request lifecycle (plan 2026-12-04 Task 4) ──────────────────
+
+// mreqSeedLot plants a lot for one item (stockSeedLot needs only companyStr
+// + item on the stockWorld).
+func mreqSeedLot(t *testing.T, ctx context.Context, e *mreqEnv, itemID, batch string, expiry time.Time) pgtype.UUID {
+	t.Helper()
+	tx := stockRuntimeTx(t, ctx, e.pool, e.companyID, e.merchantID)
+	w := &stockWorld{pool: e.pool, companyStr: e.companyID, item: pgtypeUUID(itemID)}
+	lot := stockSeedLot(t, ctx, tx, w, batch, &expiry, false)
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("commit lot: %v", err)
+	}
+	return lot
+}
+
+// mreqSeedBalance adds qty (milli) of one lot at the pharmacy via the ledger
+// (production receipt path).
+func mreqSeedBalance(t *testing.T, ctx context.Context, e *mreqEnv, itemID string, lotID pgtype.UUID, qtyMilli int64) {
+	t.Helper()
+	tx := stockRuntimeTx(t, ctx, e.pool, e.companyID, e.merchantID)
+	q := sqlcgen.New(tx)
+	if _, err := applyStockMove(ctx, q, pgtypeUUID(e.merchantID), pgtypeUUID(e.companyID), pgtypeUUID(e.userID), stockMoveInput{
+		Key:      stockKey{LocationID: pgtypeUUID(e.pharmacyID), LotID: lotID, Source: "purchase", Status: "available"},
+		ItemID:   pgtypeUUID(itemID),
+		Qty:      numericFromMilli(qtyMilli),
+		UnitCost: pgtype.Numeric{Valid: true},
+		MoveType: "receipt",
+		MoveDate: time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("seed balance: %v", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("commit balance: %v", err)
+	}
+}
+
+// mreqBalanceQty reads the available purchase balance of one lot at one
+// location ("" when the balance row does not exist).
+func mreqBalanceQty(t *testing.T, ctx context.Context, e *mreqEnv, locID string, lotID pgtype.UUID) string {
+	t.Helper()
+	var qty *string
+	err := e.pool.QueryRow(ctx, `
+		SELECT quantity::text FROM inventory.stock_balance
+		WHERE merchant_id = $1::uuid AND location_id = $2::uuid AND lot_id = $3
+		  AND source = 'purchase' AND status = 'available'`,
+		e.merchantID, locID, lotID).Scan(&qty)
+	if err != nil && err.Error() != "no rows in result set" {
+		t.Fatalf("read balance: %v", err)
+	}
+	if qty == nil {
+		return ""
+	}
+	return *qty
+}
+
+// mreqRequestStatus reads the live status of one request.
+func mreqRequestStatus(t *testing.T, ctx context.Context, e *mreqEnv, id string) string {
+	t.Helper()
+	var s string
+	if err := e.pool.QueryRow(ctx, `SELECT status FROM inventory.material_request WHERE id = $1::uuid`, id).Scan(&s); err != nil {
+		t.Fatalf("read request status: %v", err)
+	}
+	return s
+}
+
+// mreqNotifRead reports whether the gudang notification of one request is
+// read (fails when no notification exists).
+func mreqNotifRead(t *testing.T, ctx context.Context, e *mreqEnv, id string) bool {
+	t.Helper()
+	var isRead bool
+	if err := e.pool.QueryRow(ctx, `
+		SELECT is_read FROM core.notification
+		WHERE reference_table = 'inventory.material_request' AND reference_id = $1::uuid`,
+		id).Scan(&isRead); err != nil {
+		t.Fatalf("read notification: %v", err)
+	}
+	return isRead
+}
+
+// mreqSeedPackUnit adds a packaging item_unit with the given factor for one
+// item, reusing a SEEDED unit (inventory.unit tidak bisa di-INSERT dari
+// sesi runtime test — permission denied) — qty_base = quantity × factor.
+func mreqSeedPackUnit(t *testing.T, ctx context.Context, e *mreqEnv, itemID, code, factor string) string {
+	t.Helper()
+	tx := stockRuntimeTx(t, ctx, e.pool, e.companyID, e.merchantID)
+	var unitID, itemUnitID string
+	if err := tx.QueryRow(ctx, `SELECT id::text FROM inventory.unit WHERE code = $1`, code).Scan(&unitID); err != nil {
+		t.Fatalf("resolve unit %s: %v", code, err)
+	}
+	if err := tx.QueryRow(ctx, `
+		INSERT INTO inventory.item_unit (company_id, item_id, unit_id, factor)
+		VALUES ($1,$2,$3,$4::numeric) RETURNING id::text`,
+		e.companyID, itemID, unitID, factor).Scan(&itemUnitID); err != nil {
+		t.Fatalf("insert pack item_unit: %v", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("commit pack unit: %v", err)
+	}
+	return itemUnitID
+}
+
+// mreqSeedProcedure inserts person → department → admission →
+// procedure_taken (status default requested). The procedure's location is
+// the WAREHOUSE so the request transfers pharmacy → warehouse.
+func mreqSeedProcedure(t *testing.T, ctx context.Context, e *mreqEnv, siID, visit string) (admissionID, procID string) {
+	t.Helper()
+	tx := stockRuntimeTx(t, ctx, e.pool, e.companyID, e.merchantID)
+	var personID, departmentID string
+	if err := tx.QueryRow(ctx, `
+		INSERT INTO core.person (company_id, full_name, gender, medical_record_no)
+		VALUES ($1,'Pasien Uji Request','male',$2) RETURNING id::text`,
+		e.companyID, "RM-"+visit).Scan(&personID); err != nil {
+		t.Fatalf("insert person: %v", err)
+	}
+	if err := tx.QueryRow(ctx, `
+		INSERT INTO core.department (company_id, merchant_id, code, name)
+		VALUES ($1,$2,$3,'Dept Uji') RETURNING id::text`,
+		e.companyID, e.merchantID, "DP-"+visit).Scan(&departmentID); err != nil {
+		t.Fatalf("insert department: %v", err)
+	}
+	if err := tx.QueryRow(ctx, `
+		INSERT INTO operations.admission (company_id, merchant_id, visit_no, person_id, admission_type, department_id, status)
+		VALUES ($1,$2,$3,$4,'inpatient',$5,'admitted') RETURNING id::text`,
+		e.companyID, e.merchantID, visit, personID, departmentID).Scan(&admissionID); err != nil {
+		t.Fatalf("insert admission: %v", err)
+	}
+	if err := tx.QueryRow(ctx, `
+		INSERT INTO clinical.procedure_taken (company_id, merchant_id, admission_id, service_item_id, requested_by, assigned_to, assigned_at, assigned_by, location_id)
+		VALUES ($1,$2,$3,$4,$5,$5,now(),$5,$6) RETURNING id::text`,
+		e.companyID, e.merchantID, admissionID, siID, e.userID, e.warehouseID).Scan(&procID); err != nil {
+		t.Fatalf("insert procedure_taken: %v", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("commit procedure seed: %v", err)
+	}
+	return admissionID, procID
+}
+
+// mreqCreateRequest POSTs a manual material request (one drug line).
+func mreqCreateRequest(t *testing.T, e *mreqEnv, procID, itemID, unitID, qty string) (int, map[string]any) {
+	t.Helper()
+	base := "/api/v1/merchants/" + e.merchantID + "/material-requests"
+	rec, out := mreqDo(t, e.router, http.MethodPost, base, e.token, e.companyID, e.merchantID, map[string]any{
+		"procedure_taken_id": procID,
+		"lines": []map[string]string{
+			{"item_id": itemID, "quantity": qty, "unit_id": unitID},
+		},
+	})
+	return rec.Code, out
+}
+
+func mreqFirstID(t *testing.T, out map[string]any) string {
+	t.Helper()
+	data, _ := out["data"].([]any)
+	if len(data) == 0 {
+		t.Fatalf("no created request in response: %v", out)
+	}
+	first, _ := data[0].(map[string]any)
+	id, _ := first["id"].(string)
+	if id == "" {
+		t.Fatalf("missing id: %v", first)
+	}
+	return id
+}
+
+// mreqAction POSTs one lifecycle action on a request.
+func mreqAction(t *testing.T, e *mreqEnv, token, id, action string, body map[string]any) (int, map[string]any) {
+	t.Helper()
+	path := "/api/v1/merchants/" + e.merchantID + "/material-requests/" + id + "/" + action
+	rec, out := mreqDo(t, e.router, http.MethodPost, path, token, e.companyID, e.merchantID, body)
+	return rec.Code, out
+}
+
+// mreqToReady drives one request to the ready state.
+func mreqToReady(t *testing.T, ctx context.Context, e *mreqEnv, reqID string) {
+	t.Helper()
+	for _, action := range []string{"prepare", "ready"} {
+		code, out := mreqAction(t, e, e.token, reqID, action, nil)
+		if code != http.StatusOK {
+			t.Fatalf("%s expected 200, got %d: %v", action, code, out)
+		}
+	}
+}
+
+// mreqCancelProcedure flips the procedure to cancelled (prasyarat return).
+func mreqCancelProcedure(t *testing.T, ctx context.Context, e *mreqEnv, procID string) {
+	t.Helper()
+	if _, err := e.pool.Exec(ctx, `
+		UPDATE clinical.procedure_taken
+		SET status = 'cancelled', cancel_reason = 'order dibatalkan',
+		    cancelled_by = $2::uuid, cancelled_at = now()
+		WHERE id = $1::uuid`, procID, e.userID); err != nil {
+		t.Fatalf("cancel procedure: %v", err)
+	}
+}
+
+// TestMaterialRequest_Lifecycle — requested→preparing→ready→issue: FEFO
+// transfer origin→target, qty kemasan × factor (2 pak × 10 = 20 base),
+// saldo origin turun & target naik TEPAT SEKALI per lot, status issued,
+// notifikasi is_read (G5).
+func TestMaterialRequest_Lifecycle(t *testing.T) {
+	ctx := context.Background()
+	e := mreqEnvSeed(t, ctx, "life")
+	si, itemDrug, _, _, _ := mreqSeedKit(t, ctx, e, "drug", "material")
+	packUnit := mreqSeedPackUnit(t, ctx, e, itemDrug, "kaplet", "10")
+	_, procID := mreqSeedProcedure(t, ctx, e, si, "MRQ-L1")
+	edNear, edFar := opsED(30), opsED(90)
+	lotNear := mreqSeedLot(t, ctx, e, itemDrug, "L-NEAR", edNear)
+	lotFar := mreqSeedLot(t, ctx, e, itemDrug, "L-FAR", edFar)
+	mreqSeedBalance(t, ctx, e, itemDrug, lotNear, 15_000)
+	mreqSeedBalance(t, ctx, e, itemDrug, lotFar, 15_000)
+
+	code, out := mreqCreateRequest(t, e, procID, itemDrug, packUnit, "2")
+	if code != http.StatusCreated {
+		t.Fatalf("create expected 201, got %d: %v", code, out)
+	}
+	reqID := mreqFirstID(t, out)
+
+	// prepare: requested → preparing + notification read (G5).
+	code, out = mreqAction(t, e, e.token, reqID, "prepare", nil)
+	if code != http.StatusOK || mreqRequestStatus(t, ctx, e, reqID) != "preparing" {
+		t.Fatalf("prepare expected 200 preparing, got %d: %v", code, out)
+	}
+	if !mreqNotifRead(t, ctx, e, reqID) {
+		t.Fatal("notification not read after prepare")
+	}
+
+	code, out = mreqAction(t, e, e.token, reqID, "ready", nil)
+	if code != http.StatusOK || mreqRequestStatus(t, ctx, e, reqID) != "ready" {
+		t.Fatalf("ready expected 200 ready, got %d: %v", code, out)
+	}
+
+	// issue: qty_base = 2 × 10 = 20 → FEFO near lot 15 lalu far lot 5.
+	code, out = mreqAction(t, e, e.token, reqID, "issue", nil)
+	if code != http.StatusOK {
+		t.Fatalf("issue expected 200, got %d: %v", code, out)
+	}
+	if s := mreqRequestStatus(t, ctx, e, reqID); s != "issued" {
+		t.Fatalf("status = %s, want issued", s)
+	}
+	// Origin (pharmacy): near 15.000 → 0.000, far 15.000 → 10.000 — TEPAT
+	// SEKALI per lot.
+	if got := mreqBalanceQty(t, ctx, e, e.pharmacyID, lotNear); got != "0.000" {
+		t.Fatalf("origin near = %s, want 0.000", got)
+	}
+	if got := mreqBalanceQty(t, ctx, e, e.pharmacyID, lotFar); got != "10.000" {
+		t.Fatalf("origin far = %s, want 10.000", got)
+	}
+	// Target (warehouse): near 0 → 15.000, far 0 → 5.000.
+	if got := mreqBalanceQty(t, ctx, e, e.warehouseID, lotNear); got != "15.000" {
+		t.Fatalf("target near = %s, want 15.000", got)
+	}
+	if got := mreqBalanceQty(t, ctx, e, e.warehouseID, lotFar); got != "5.000" {
+		t.Fatalf("target far = %s, want 5.000", got)
+	}
+	if !mreqNotifRead(t, ctx, e, reqID) {
+		t.Fatal("notification not read after issue")
+	}
+}
+
+// TestMaterialRequest_IssueInsufficient — stok kurang → 409
+// insufficient_stock (shortage per baris), saldo TIDAK berubah, status
+// tetap ready.
+func TestMaterialRequest_IssueInsufficient(t *testing.T) {
+	ctx := context.Background()
+	e := mreqEnvSeed(t, ctx, "insuf")
+	si, itemDrug, _, unitDrug, _ := mreqSeedKit(t, ctx, e, "drug", "material")
+	_, procID := mreqSeedProcedure(t, ctx, e, si, "MRQ-I1")
+	lot := mreqSeedLot(t, ctx, e, itemDrug, "L-INS", opsED(60))
+	mreqSeedBalance(t, ctx, e, itemDrug, lot, 5_000)
+
+	code, out := mreqCreateRequest(t, e, procID, itemDrug, unitDrug, "10")
+	if code != http.StatusCreated {
+		t.Fatalf("create expected 201, got %d: %v", code, out)
+	}
+	reqID := mreqFirstID(t, out)
+	mreqToReady(t, ctx, e, reqID)
+
+	code, out = mreqAction(t, e, e.token, reqID, "issue", nil)
+	if code != http.StatusConflict {
+		t.Fatalf("issue expected 409, got %d: %v", code, out)
+	}
+	if errCode, _ := out["error"].(string); errCode != "insufficient_stock" {
+		t.Fatalf("error = %v, want insufficient_stock", out)
+	}
+	data, _ := out["data"].(map[string]any)
+	lines, _ := data["lines"].([]any)
+	if len(lines) != 1 {
+		t.Fatalf("expected 1 shortage line, got %v", data)
+	}
+	line, _ := lines[0].(map[string]any)
+	if line["shortage"] != "5.000" {
+		t.Fatalf("shortage = %v, want 5.000 (10 requested − 5 available)", line)
+	}
+	// Saldo TIDAK berubah, status tetap ready.
+	if got := mreqBalanceQty(t, ctx, e, e.pharmacyID, lot); got != "5.000" {
+		t.Fatalf("balance changed after failed issue: %s", got)
+	}
+	if s := mreqRequestStatus(t, ctx, e, reqID); s != "ready" {
+		t.Fatalf("status = %s, want ready", s)
+	}
+}
+
+// TestMaterialRequest_ReceiveThenReturn — receive dari issued → received
+// (received_by terisi); receive dari preparing → 409; return bila prosedur
+// cancelled → returned + saldo kembali ke origin.
+func TestMaterialRequest_ReceiveThenReturn(t *testing.T) {
+	ctx := context.Background()
+	e := mreqEnvSeed(t, ctx, "recv")
+	si, itemDrug, _, unitDrug, _ := mreqSeedKit(t, ctx, e, "drug", "material")
+	_, procID := mreqSeedProcedure(t, ctx, e, si, "MRQ-R1")
+	lot := mreqSeedLot(t, ctx, e, itemDrug, "L-RCV", opsED(60))
+	mreqSeedBalance(t, ctx, e, itemDrug, lot, 10_000)
+
+	code, out := mreqCreateRequest(t, e, procID, itemDrug, unitDrug, "3")
+	if code != http.StatusCreated {
+		t.Fatalf("create expected 201, got %d: %v", code, out)
+	}
+	reqID := mreqFirstID(t, out)
+	mreqToReady(t, ctx, e, reqID)
+	code, out = mreqAction(t, e, e.token, reqID, "issue", nil)
+	if code != http.StatusOK {
+		t.Fatalf("issue expected 200, got %d: %v", code, out)
+	}
+
+	// receive dari issued → received + received_by.
+	code, out = mreqAction(t, e, e.token, reqID, "receive", nil)
+	if code != http.StatusOK || mreqRequestStatus(t, ctx, e, reqID) != "received" {
+		t.Fatalf("receive expected 200 received, got %d: %v", code, out)
+	}
+	var receivedBy *string
+	if err := e.pool.QueryRow(ctx, `SELECT received_by::text FROM inventory.material_request WHERE id = $1::uuid`, reqID).Scan(&receivedBy); err != nil {
+		t.Fatalf("read received_by: %v", err)
+	}
+	if receivedBy == nil || *receivedBy != e.userID {
+		t.Fatalf("received_by = %v, want %s", receivedBy, e.userID)
+	}
+	// receive lagi (dari received) → 409.
+	code, _ = mreqAction(t, e, e.token, reqID, "receive", nil)
+	if code != http.StatusConflict {
+		t.Fatalf("re-receive expected 409, got %d", code)
+	}
+
+	// receive dari preparing (request kedua) → 409 invalid_transition.
+	code, out = mreqCreateRequest(t, e, procID, itemDrug, unitDrug, "1")
+	if code != http.StatusCreated {
+		t.Fatalf("create 2 expected 201, got %d: %v", code, out)
+	}
+	req2 := mreqFirstID(t, out)
+	if code, _ := mreqAction(t, e, e.token, req2, "prepare", nil); code != http.StatusOK {
+		t.Fatalf("prepare 2 failed")
+	}
+	if code, out := mreqAction(t, e, e.token, req2, "receive", nil); code != http.StatusConflict {
+		t.Fatalf("receive from preparing expected 409, got %d: %v", code, out)
+	}
+	_, _ = mreqAction(t, e, e.token, req2, "cancel", map[string]any{"reason": "uji"})
+
+	// return: prosedur belum cancelled → 409.
+	code, _ = mreqAction(t, e, e.token, reqID, "return", map[string]any{"reason": "order batal"})
+	if code != http.StatusConflict {
+		t.Fatalf("return before procedure cancel expected 409, got %d", code)
+	}
+
+	// prosedur cancelled → return: saldo target balik ke origin.
+	mreqCancelProcedure(t, ctx, e, procID)
+	code, out = mreqAction(t, e, e.token, reqID, "return", map[string]any{"reason": "order batal"})
+	if code != http.StatusOK || mreqRequestStatus(t, ctx, e, reqID) != "returned" {
+		t.Fatalf("return expected 200 returned, got %d: %v", code, out)
+	}
+	if got := mreqBalanceQty(t, ctx, e, e.warehouseID, lot); got != "0.000" {
+		t.Fatalf("target after return = %s, want 0.000", got)
+	}
+	if got := mreqBalanceQty(t, ctx, e, e.pharmacyID, lot); got != "10.000" {
+		t.Fatalf("origin after return = %s, want 10.000", got)
+	}
+	if !mreqNotifRead(t, ctx, e, reqID) {
+		t.Fatal("notification not read after return")
+	}
+}
+
+// TestMaterialRequest_CancelAndReturn — cancel tanpa alasan → 400; cancel
+// dari ready → 200 cancelled; issue dari cancelled → 409; return tanpa
+// prosedur cancelled → 409.
+func TestMaterialRequest_CancelAndReturn(t *testing.T) {
+	ctx := context.Background()
+	e := mreqEnvSeed(t, ctx, "canc")
+	si, itemDrug, _, unitDrug, _ := mreqSeedKit(t, ctx, e, "drug", "material")
+	_, procID := mreqSeedProcedure(t, ctx, e, si, "MRQ-C1")
+	lot := mreqSeedLot(t, ctx, e, itemDrug, "L-CAN", opsED(60))
+	mreqSeedBalance(t, ctx, e, itemDrug, lot, 10_000)
+
+	code, out := mreqCreateRequest(t, e, procID, itemDrug, unitDrug, "2")
+	if code != http.StatusCreated {
+		t.Fatalf("create expected 201, got %d: %v", code, out)
+	}
+	reqID := mreqFirstID(t, out)
+	mreqToReady(t, ctx, e, reqID)
+
+	// alasan kosong → 400 cancel_reason_required.
+	code, out = mreqAction(t, e, e.token, reqID, "cancel", map[string]any{"reason": "  "})
+	if code != http.StatusBadRequest {
+		t.Fatalf("cancel empty reason expected 400, got %d: %v", code, out)
+	}
+	if errCode, _ := out["error"].(string); errCode != "cancel_reason_required" {
+		t.Fatalf("error = %v, want cancel_reason_required", out)
+	}
+	// cancel dari ready → 200 cancelled.
+	code, out = mreqAction(t, e, e.token, reqID, "cancel", map[string]any{"reason": "stok habis"})
+	if code != http.StatusOK || mreqRequestStatus(t, ctx, e, reqID) != "cancelled" {
+		t.Fatalf("cancel expected 200 cancelled, got %d: %v", code, out)
+	}
+	var reason *string
+	if err := e.pool.QueryRow(ctx, `SELECT cancelled_reason FROM inventory.material_request WHERE id = $1::uuid`, reqID).Scan(&reason); err != nil {
+		t.Fatalf("read cancelled_reason: %v", err)
+	}
+	if reason == nil || *reason != "stok habis" {
+		t.Fatalf("cancelled_reason = %v, want stok habis", reason)
+	}
+	// issue dari cancelled → 409; saldo tak berubah.
+	code, _ = mreqAction(t, e, e.token, reqID, "issue", nil)
+	if code != http.StatusConflict {
+		t.Fatalf("issue from cancelled expected 409, got %d", code)
+	}
+	if got := mreqBalanceQty(t, ctx, e, e.pharmacyID, lot); got != "10.000" {
+		t.Fatalf("balance changed by cancelled request: %s", got)
+	}
+	if !mreqNotifRead(t, ctx, e, reqID) {
+		t.Fatal("notification not read after cancel")
+	}
+
+	// issued + prosedur belum cancelled → return 409.
+	code, out = mreqCreateRequest(t, e, procID, itemDrug, unitDrug, "1")
+	if code != http.StatusCreated {
+		t.Fatalf("create 2 expected 201, got %d: %v", code, out)
+	}
+	req2 := mreqFirstID(t, out)
+	mreqToReady(t, ctx, e, req2)
+	code, out = mreqAction(t, e, e.token, req2, "issue", nil)
+	if code != http.StatusOK {
+		t.Fatalf("issue 2 expected 200, got %d: %v", code, out)
+	}
+	code, _ = mreqAction(t, e, e.token, req2, "return", map[string]any{"reason": "batal"})
+	if code != http.StatusConflict {
+		t.Fatalf("return without cancelled procedure expected 409, got %d", code)
+	}
+}
+
+// TestMaterialRequest_InvalidTransitions — ready dari requested → 409
+// invalid_transition.
+func TestMaterialRequest_InvalidTransitions(t *testing.T) {
+	ctx := context.Background()
+	e := mreqEnvSeed(t, ctx, "inv")
+	si, itemDrug, _, unitDrug, _ := mreqSeedKit(t, ctx, e, "drug", "material")
+	_, procID := mreqSeedProcedure(t, ctx, e, si, "MRQ-V1")
+
+	code, out := mreqCreateRequest(t, e, procID, itemDrug, unitDrug, "1")
+	if code != http.StatusCreated {
+		t.Fatalf("create expected 201, got %d: %v", code, out)
+	}
+	reqID := mreqFirstID(t, out)
+
+	code, out = mreqAction(t, e, e.token, reqID, "ready", nil)
+	if code != http.StatusConflict {
+		t.Fatalf("ready from requested expected 409, got %d: %v", code, out)
+	}
+	if errCode, _ := out["error"].(string); errCode != "invalid_transition" {
+		t.Fatalf("error = %v, want invalid_transition", out)
+	}
+	// issue dari requested juga 409.
+	code, _ = mreqAction(t, e, e.token, reqID, "issue", nil)
+	if code != http.StatusConflict {
+		t.Fatalf("issue from requested expected 409, got %d", code)
+	}
+}
+
+// TestMaterialRequest_RoutesRequirePermission — tanpa `inventory.stock.prepare`
+// → 403 di prepare/ready/issue/return/cancel.
+func TestMaterialRequest_RoutesRequirePermission(t *testing.T) {
+	ctx := context.Background()
+	e := mreqEnvSeed(t, ctx, "perm4")
+	si, itemDrug, _, unitDrug, _ := mreqSeedKit(t, ctx, e, "drug", "material")
+	_, procID := mreqSeedProcedure(t, ctx, e, si, "MRQ-P1")
+
+	code, out := mreqCreateRequest(t, e, procID, itemDrug, unitDrug, "1")
+	if code != http.StatusCreated {
+		t.Fatalf("create expected 201, got %d: %v", code, out)
+	}
+	reqID := mreqFirstID(t, out)
+
+	restrictedUserID := mreqSeedNoPermUser(t, ctx, e.pool, e.companyID, e.merchantID, "mr.perm4.none")
+	restrictedToken, err := auth.GenerateToken(stockTestConfig().JWTSecret, restrictedUserID, e.companyID, e.merchantID, "", "mr.perm4.none", "mr-perm4-device", time.Hour)
+	if err != nil {
+		t.Fatalf("generate restricted token: %v", err)
+	}
+
+	cases := []struct {
+		action string
+		body   map[string]any
+	}{
+		{"prepare", nil},
+		{"ready", nil},
+		{"issue", nil},
+		{"cancel", map[string]any{"reason": "x"}},
+		{"return", map[string]any{"reason": "x"}},
+	}
+	for _, tc := range cases {
+		code, out := mreqAction(t, e, restrictedToken, reqID, tc.action, tc.body)
+		if code != http.StatusForbidden {
+			t.Fatalf("%s without .prepare expected 403, got %d: %v", tc.action, code, out)
+		}
 	}
 }
