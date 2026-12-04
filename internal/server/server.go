@@ -140,6 +140,11 @@ func NewRouter(pool *pgxpool.Pool, redisClient *redis.Client, cfg config.Config)
 	// Procurement: PR lifecycle, contract prices, procurement settings
 	// (spec 2026-10-20-inventory-17b §4.3, migration 000080).
 	RegisterProcurementRoutes(locked)
+	// Kit bahan standar + request bahan tindakan (spec
+	// 2026-12-04-cppt-tindakan-revisi-design §4.2–4.3, migration 000117),
+	// grup merchant inventory yang sama dengan procurement.
+	RegisterServiceItemMaterialRoutes(locked)
+	RegisterMaterialRequestRoutes(locked)
 	// Stock outbound value flows: supplier returns, destructions and
 	// inter-merchant transfers (spec 2026-10-20-inventory-17b §5.3,
 	// migration 000081).
