@@ -251,7 +251,8 @@ func soapSignGuardMessage(formData json.RawMessage) (string, bool) {
 // consentWitnessGuardMessage evaluates the consent sign-time witness
 // requirements on the stored form_data (flat top-level keys, spec §5.5):
 // saksi_nama, saksi_user_id non-empty ∧ ttd_pasien/ttd_saksi strokes ≥1;
-// consent_dnr adds saksi 2 (lampiran §4 #6 "saksi 2 wajib"). Missing/odd
+// consent_dnr dan consent_transfusi_darah menambahkan saksi 2 (lampiran §4 #6;
+// PMK 91/2015 — plan 2026-12-04-cppt-tindakan-revisi-api Task 5). Missing/odd
 // shapes count as empty — never panics.
 func consentWitnessGuardMessage(formType string, formData json.RawMessage) (string, bool) {
 	var fd map[string]json.RawMessage
@@ -276,7 +277,7 @@ func consentWitnessGuardMessage(formType string, formData json.RawMessage) (stri
 		strokes("ttd_pasien") < 1 || strokes("ttd_saksi") < 1 {
 		return "consent_witness_required", true
 	}
-	if formType == "consent_dnr" {
+	if formType == "consent_dnr" || formType == "consent_transfusi_darah" {
 		if strokes("ttd_saksi_2") < 1 || text("saksi_2_nama") == "" || text("saksi_2_user_id") == "" {
 			return "consent_witness_required", true
 		}

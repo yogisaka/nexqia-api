@@ -124,6 +124,11 @@ var clinicalSectionKinds = map[string]bool{
 	// multiselect = JSON array of non-empty strings; dengan options di
 	// template → tiap string wajib anggota options, tanpa options → bebas.
 	"multiselect": true,
+	// Consent per-topik (plan 2026-12-04-cppt-tindakan-revisi-api Task 5, spec
+	// §4.5/§5.1b/§6.4): split = pilihan tunggal (nilai ∈ options[].value;
+	// template tanpa ≥2 opsi ditolak), datetime = RFC3339, statement = blok
+	// teks tetap dari template (tidak divalidasi).
+	"split": true, "datetime": true, "statement": true,
 	// Consent ttd (plan 2026-12-03-cppt-tindakan-consent-api Task 4, spec
 	// §5.1/§5.5): signature = {strokes:[MarkingStroke], name, at} — kanvas
 	// boleh kosong saat draft; kelengkapan ttd dipaksa guard saksi saat sign.
@@ -279,6 +284,12 @@ func validateClinicalFormData(c *gin.Context, formType string, defs clinicalSect
 			c.JSON(http.StatusBadRequest, gin.H{"error": "unsupported section kind: calc"})
 			return nil, false
 		}
+		// split tanpa ≥2 opsi = template rusak — tolak bentuknya, jangan
+		// diam-diam lolos (pola calc; plan Task 5, spec §6.4).
+		if d.Kind == "split" && len(d.Options) < 2 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "unsupported section kind: split"})
+			return nil, false
+		}
 		byKey[d.Key] = d
 	}
 	var payload struct {
@@ -352,6 +363,39 @@ func validateClinicalFormData(c *gin.Context, formType string, defs clinicalSect
 					return nil, false
 				}
 			}
+		case "split":
+			// Nilai tunggal ∈ options[].value (spec §5.1b); soft_required
+			// berlaku seperti textarea (empty = warning, blok atas).
+			var s string
+			if err := json.Unmarshal(rawVal, &s); err != nil {
+				clinicalInvalidSection(c, d.Key)
+				return nil, false
+			}
+			matched := false
+			for _, o := range d.Options {
+				if o.Value == s {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				clinicalInvalidSection(c, d.Key)
+				return nil, false
+			}
+		case "datetime":
+			// RFC3339 (Zona merchant dikirim FE sebagai offset — spec §4.5).
+			var s string
+			if err := json.Unmarshal(rawVal, &s); err != nil {
+				clinicalInvalidSection(c, d.Key)
+				return nil, false
+			}
+			if _, err := time.Parse(time.RFC3339, s); err != nil {
+				clinicalInvalidSection(c, d.Key)
+				return nil, false
+			}
+		case "statement":
+			// Blok teks tetap dari template (spec §6.4) — tidak divalidasi;
+			// nilai apa pun yang dikirim klien diabaikan.
 		case "signature":
 			// {strokes:[…], name, at} (spec §5.5): nama+waktu wajib (Ps 296(4));
 			// strokes array boleh kosong saat draft (validator hanya dijalankan
@@ -1633,6 +1677,11 @@ func PrintClinicalFormPayloadHandler(c *gin.Context) {
 			"signed_by_name": dokterName},
 		"sections":  sections,
 		"checklist": checklist,
+		// Per-topik (plan 2026-12-04-cppt-tindakan-revisi-api Task 5, spec
+		// §6.4): sections template urut + form_data mentah untuk cetak v2.
+		// Key "sections" lama (map butir 7, FE cetak v1) TIDAK diubah.
+		"template_sections": tplSectionsArray(tpl.Sections),
+		"data":              json.RawMessage(entry.FormData),
 		"signatures": gin.H{
 			"pasien": gin.H{"name": pasienName, "at": pasienAt,
 				"strokes": pasienStrokes},
@@ -1642,6 +1691,18 @@ func PrintClinicalFormPayloadHandler(c *gin.Context) {
 		},
 		"procedure": gin.H{"name": procName, "code": procCode},
 	}, "meta": gin.H{}})
+}
+
+// tplSectionsArray unwraps the template sections column
+// ({"sections":[…]}) into the ordered array of section defs; unparseable
+// templates render as an empty array (print payload never 500s on shape).
+func tplSectionsArray(raw []byte) []clinicalSectionDef {
+	var defs clinicalSectionsDef
+	_ = json.Unmarshal(raw, &defs)
+	if defs.Sections == nil {
+		return []clinicalSectionDef{}
+	}
+	return defs.Sections
 }
 
 // consentTextOrEmpty narrows a sqlc scalar (string | pgtype.Text) to string.

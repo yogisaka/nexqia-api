@@ -1515,3 +1515,234 @@ func TestClinicalFormPemicuValidation(t *testing.T) {
 		t.Fatalf("valid = %d: %s", rec.Code, rec.Body.String())
 	}
 }
+
+// ── Consent per-topik (plan 2026-12-04-cppt-tindakan-revisi-api Task 5, ───
+// spec 2026-12-04-cppt-tindakan-revisi-design §4.5/§5.1b/§6.4/§13).
+
+// TestClinicalForm_ConsentTemplatesPerTopic — migration 000118: tiap 23
+// varian membawa seluruh key BLOK UMUM yang berlaku + key spesifik varian +
+// BLOK TTD; `keputusan` TIDAK ada pada 3 varian pernyataan; saksi_2_*
+// soft_required hanya consent_dnr & consent_transfusi_darah.
+func TestClinicalForm_ConsentTemplatesPerTopic(t *testing.T) {
+	ctx := context.Background()
+	pool := newTestPostgresPool(t, ctx)
+
+	common := []string{"dokter_pemberi_informasi", "penerima_informasi",
+		"wakili_nama", "wakili_hubungan", "wakili_alamat", "tanggal_persetujuan"}
+	ttd := []string{"ttd_pasien", "saksi_nama", "saksi_user_id", "ttd_saksi",
+		"saksi_2_nama", "saksi_2_user_id", "ttd_saksi_2"}
+	// varian → (key spesifik wajib ada, punya `keputusan`).
+	variants := []struct {
+		formType  string
+		mustHave  string
+		keputusan bool
+	}{
+		{"consent_tindakan_umum", "pernyataan_verbatim", true},
+		{"consent_tindakan_prosedur", "kait_prosedur", true},
+		{"consent_transfusi_darah", "komponen_darah", true},
+		{"consent_monitoring_transfusi", "unit_ke", false},
+		{"consent_anestesi_lokal", "jenis_anestesi", true},
+		{"consent_dnr", "cakupan", true},
+		{"consent_ventilasi_mekanik", "perkiraan_durasi", true},
+		{"consent_kateter", "evaluasi_harian", true},
+		{"consent_restrain", "durasi_jam", true},
+		{"consent_ortodonti", "skema_pembayaran", true},
+		{"penolakan_tindakan", "tanggung_jawab", true},
+		{"consent_privasi", "pilihan_privasi", true},
+		{"consent_second_opinion", "rekam_dibawa", true},
+		{"consent_kerohanian", "petugas_kerohanian", true},
+		{"consent_vaksin_tidak_halal", "nama_vaksin", true},
+		{"permohonan_rawat_inap", "preferensi_kamar", true},
+		{"consent_pulang_ats", "discharge_plan", true},
+		{"consent_pulang_diri", "kapasitas", true},
+		{"consent_penolakan_pulang", "risiko_menetap", true},
+		{"consent_identifikasi_bayi", "gelang_dipasang", true},
+		{"consent_penitipan_barang", "daftar_barang", false},
+		{"consent_transportasi", "biaya_penanggung", false},
+		{"consent_izin_sementara", "rencana_kembali", true},
+	}
+	if len(variants) != 23 {
+		t.Fatalf("variants = %d, want 23", len(variants))
+	}
+
+	rows, err := pool.Query(ctx,
+		"SELECT form_type, sections FROM core.template_clinical_form WHERE category='consent'")
+	if err != nil {
+		t.Fatalf("query consent templates: %v", err)
+	}
+	defer rows.Close()
+	keysByType := map[string]map[string]bool{}
+	softByType := map[string]map[string]bool{}
+	for rows.Next() {
+		var ft string
+		var sections []byte
+		if err := rows.Scan(&ft, &sections); err != nil {
+			t.Fatalf("scan template: %v", err)
+		}
+		var defs struct {
+			Sections []struct {
+				Key          string `json:"key"`
+				SoftRequired bool   `json:"soft_required"`
+			} `json:"sections"`
+		}
+		if err := json.Unmarshal(sections, &defs); err != nil {
+			t.Fatalf("%s decode sections: %v", ft, err)
+		}
+		keysByType[ft] = map[string]bool{}
+		softByType[ft] = map[string]bool{}
+		for _, d := range defs.Sections {
+			keysByType[ft][d.Key] = true
+			softByType[ft][d.Key] = d.SoftRequired
+		}
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("iterate templates: %v", err)
+	}
+
+	for _, v := range variants {
+		keys := keysByType[v.formType]
+		if keys == nil {
+			t.Fatalf("%s: template tidak ditemukan", v.formType)
+		}
+		for _, k := range append(append([]string{}, common...), ttd...) {
+			if !keys[k] {
+				t.Fatalf("%s: key BLOK UMUM/TTD '%s' hilang", v.formType, k)
+			}
+		}
+		if !keys[v.mustHave] {
+			t.Fatalf("%s: key spesifik '%s' hilang", v.formType, v.mustHave)
+		}
+		if v.keputusan != keys["keputusan"] {
+			t.Fatalf("%s: keputusan ada=%v, want %v", v.formType, keys["keputusan"], v.keputusan)
+		}
+		wantTwo := v.formType == "consent_dnr" || v.formType == "consent_transfusi_darah"
+		gotTwo := softByType[v.formType]["saksi_2_nama"] && softByType[v.formType]["saksi_2_user_id"]
+		if gotTwo != wantTwo {
+			t.Fatalf("%s: saksi_2_* soft_required=%v, want %v", v.formType, gotTwo, wantTwo)
+		}
+	}
+}
+
+// TestClinicalForm_ConsentKindsSplitDatetimeStatement — validator kinds baru
+// (spec §5.1b): split di luar options → 400; datetime bukan RFC3339 → 400;
+// payload valid → 201.
+func TestClinicalForm_ConsentKindsSplitDatetimeStatement(t *testing.T) {
+	ctx := context.Background()
+	pool := newTestPostgresPool(t, ctx)
+	router := newTestRouter(t, ctx, pool)
+	companyID, merchantID, _, token := cfSeedEnv(t, ctx, pool, router, "cnskind")
+	_, admissionID := cfSeedAdmission(t, ctx, pool, router, token, companyID, merchantID, "cnskind")
+
+	post := func(form string) *httptest.ResponseRecorder {
+		rec, _ := cfDo(t, router, http.MethodPost, "/api/v1/clinical/forms", token, companyID, merchantID, map[string]any{
+			"admission_id": admissionID, "form_type": "consent_transfusi_darah",
+			"form_data": cfRawJSON(t, form),
+		})
+		return rec
+	}
+
+	// (a) split di luar options[].value → 400.
+	if rec := post(`{"sections":{"penerima_informasi":"orang_tua"}}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("split di luar opsi = %d, want 400: %s", rec.Code, rec.Body.String())
+	}
+	// (b) datetime bukan RFC3339 → 400.
+	if rec := post(`{"sections":{"tanggal_persetujuan":"04/12/2026 09:00"}}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("datetime bukan RFC3339 = %d, want 400: %s", rec.Code, rec.Body.String())
+	}
+	// (c) valid → 201.
+	rec := post(`{"sections":{"penerima_informasi":"pasien","tanggal_persetujuan":"2026-12-04T08:00:00+07:00"}}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("valid = %d, want 201: %s", rec.Code, rec.Body.String())
+	}
+}
+
+// TestClinicalForm_ConsentSignTransfusiRequiresTwoWitnesses — guard saksi 2
+// berlaku untuk consent_transfusi_darah (spec §13 K11, PMK 91/2015): tanpa
+// saksi 2 → 400 consent_witness_required; dengan saksi 2 → signed.
+func TestClinicalForm_ConsentSignTransfusiRequiresTwoWitnesses(t *testing.T) {
+	ctx := context.Background()
+	pool := newTestPostgresPool(t, ctx)
+	router := newTestRouter(t, ctx, pool)
+	companyID, merchantID, _, token := cfSeedEnv(t, ctx, pool, router, "cnswit2")
+	_, admissionID := cfSeedAdmission(t, ctx, pool, router, token, companyID, merchantID, "cnswit2")
+
+	create := func(witness string) string {
+		rec, resp := cfDo(t, router, http.MethodPost, "/api/v1/clinical/forms", token, companyID, merchantID, map[string]any{
+			"admission_id": admissionID, "form_type": "consent_transfusi_darah",
+			"form_data": cfRawJSON(t, `{"sections":{},`+witness+`}`),
+		})
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("create consent draft = %d: %s", rec.Code, rec.Body.String())
+		}
+		return resp["data"].(map[string]any)["entry"].(map[string]any)["id"].(string)
+	}
+	sign := func(id string) (*httptest.ResponseRecorder, map[string]any) {
+		return cfDo(t, router, http.MethodPost, "/api/v1/clinical/forms/"+id+"/sign", token, companyID, merchantID,
+			map[string]any{"password": ownerPassword})
+	}
+	w1 := `"saksi_nama":"Saksi Satu","saksi_user_id":"u1",` +
+		`"ttd_pasien":{"strokes":[{"x":1}]},"ttd_saksi":{"strokes":[{"x":1}]}`
+
+	// Tanpa saksi 2 → 400 consent_witness_required.
+	id := create(w1)
+	if rec, resp := sign(id); rec.Code != http.StatusBadRequest || resp["error"] != "consent_witness_required" {
+		t.Fatalf("sign transfusi tanpa saksi 2 = %d %v, want 400 consent_witness_required: %s",
+			rec.Code, resp["error"], rec.Body.String())
+	}
+	// Dengan saksi 2 → 200 signed.
+	id2 := create(w1 + `,"saksi_2_nama":"Saksi Dua","saksi_2_user_id":"u2","ttd_saksi_2":{"strokes":[{"x":1}]}`)
+	rec, resp := sign(id2)
+	if rec.Code != http.StatusOK || resp["data"].(map[string]any)["entry"].(map[string]any)["status"] != "signed" {
+		t.Fatalf("sign transfusi dengan saksi 2 = %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+// TestClinicalForm_PrintPayloadIncludesSections — print-payload consent
+// signed memuat template_sections (array urut) + data (form_data mentah);
+// key "sections" lama (map butir 7) tetap ada (spec §6.4).
+func TestClinicalForm_PrintPayloadIncludesSections(t *testing.T) {
+	ctx := context.Background()
+	pool := newTestPostgresPool(t, ctx)
+	router := newTestRouter(t, ctx, pool)
+	companyID, merchantID, _, token := cfSeedEnv(t, ctx, pool, router, "cnsprint")
+	_, admissionID := cfSeedAdmission(t, ctx, pool, router, token, companyID, merchantID, "cnsprint")
+
+	witness := `"saksi_nama":"Saksi Satu","saksi_user_id":"u1",` +
+		`"ttd_pasien":{"strokes":[{"x":1}]},"ttd_saksi":{"strokes":[{"x":1}]},` +
+		`"saksi_2_nama":"Saksi Dua","saksi_2_user_id":"u2","ttd_saksi_2":{"strokes":[{"x":1}]}`
+	rec, resp := cfDo(t, router, http.MethodPost, "/api/v1/clinical/forms", token, companyID, merchantID, map[string]any{
+		"admission_id": admissionID, "form_type": "consent_transfusi_darah",
+		"form_data": cfRawJSON(t, `{"sections":{"komponen_darah":["prc"]},`+witness+`}`),
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create consent draft = %d: %s", rec.Code, rec.Body.String())
+	}
+	id := resp["data"].(map[string]any)["entry"].(map[string]any)["id"].(string)
+	if rec, _ := cfDo(t, router, http.MethodPost, "/api/v1/clinical/forms/"+id+"/sign", token, companyID, merchantID,
+		map[string]any{"password": ownerPassword}); rec.Code != http.StatusOK {
+		t.Fatalf("sign = %d: %s", rec.Code, rec.Body.String())
+	}
+
+	rec, resp = cfDo(t, router, http.MethodGet, "/api/v1/clinical/forms/"+id+"/print-payload", token, companyID, merchantID, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("print-payload = %d: %s", rec.Code, rec.Body.String())
+	}
+	payload := resp["data"].(map[string]any)
+	ts, ok := payload["template_sections"].([]any)
+	if !ok || len(ts) == 0 {
+		t.Fatalf("template_sections harus array tidak kosong, got %T", payload["template_sections"])
+	}
+	data, ok := payload["data"].(map[string]any)
+	if !ok {
+		t.Fatalf("data harus objek form_data mentah, got %T", payload["data"])
+	}
+	// form_data mentah: nilai sections ada di dalam wrapper "sections"
+	// (pola consent — sections + key flat saksi/ttd setara).
+	raw, ok := data["sections"].(map[string]any)
+	if !ok || raw["komponen_darah"] == nil {
+		t.Fatalf("data harus form_data mentah dengan sections.komponen_darah, got %v", data)
+	}
+	if _, ok := payload["sections"].(map[string]any); !ok {
+		t.Fatalf("sections lama (map butir 7) harus tetap ada, got %T", payload["sections"])
+	}
+}
