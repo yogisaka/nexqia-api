@@ -37,6 +37,7 @@ type procEnv struct {
 	userID      string
 	token       string
 	admissionID string
+	locationID  string
 	label       string
 }
 
@@ -58,7 +59,17 @@ func procEnvSeed(t *testing.T, ctx context.Context, pool *pgxpool.Pool, router *
 		"SELECT id::text FROM core.app_user WHERE username = $1", username).Scan(&userID); err != nil {
 		t.Fatalf("lookup actor user: %v", err)
 	}
-	return procEnv{companyID, merchantID, userID, token, admissionID, label}
+	// One merchant location carrying BOTH functions: create validates
+	// location_id ownership (Task 3) and kit material requests need a
+	// pharmacy origin (drug) and a warehouse origin (material).
+	var locID string
+	if err := pool.QueryRow(ctx, `
+		INSERT INTO core.location (company_id, merchant_id, kind, code, name, functions)
+		VALUES ($1,$2,'room',$3,$3, ARRAY['warehouse','pharmacy']::text[]) RETURNING id::text`,
+		companyID, merchantID, "LOC-"+label).Scan(&locID); err != nil {
+		t.Fatalf("insert location: %v", err)
+	}
+	return procEnv{companyID, merchantID, userID, token, admissionID, locID, label}
 }
 
 // procSeedItem inserts a procedure service_item (requires_consent flag).
@@ -107,6 +118,7 @@ func procCreate(t *testing.T, router *gin.Engine, token string, e procEnv, itemI
 		"service_item_id": itemID,
 		"requested_at":    "2026-12-03T08:00:00+07:00",
 		"cito":            cito,
+		"location_id":     e.locationID,
 	})
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("create procedure = %d: %s", rec.Code, rec.Body.String())
@@ -166,7 +178,7 @@ func procSeedStock(t *testing.T, ctx context.Context, pool *pgxpool.Pool, e proc
 	if err := pool.QueryRow(ctx, `
 		INSERT INTO core.location (company_id, merchant_id, kind, code, name, functions)
 		VALUES ($1,$2,'room',$3,$3, ARRAY['warehouse']::text[]) RETURNING id::text`,
-		e.companyID, e.merchantID, "LOC-"+e.label).Scan(&locID); err != nil {
+		e.companyID, e.merchantID, "STK-"+e.label).Scan(&locID); err != nil {
 		t.Fatalf("insert location: %v", err)
 	}
 	var itemID string
@@ -246,7 +258,7 @@ func TestProcedure_RoutesRequirePermission(t *testing.T) {
 	}{
 		{"list", http.MethodGet, "/api/v1/admissions/" + e.admissionID + "/procedures", noPerm, nil},
 		{"create", http.MethodPost, "/api/v1/admissions/" + e.admissionID + "/procedures", noPerm, map[string]any{
-			"service_item_id": itemID, "requested_at": "2026-12-03T08:00:00+07:00"}},
+			"service_item_id": itemID, "requested_at": "2026-12-03T08:00:00+07:00", "location_id": e.locationID}},
 		{"start", http.MethodPost, "/api/v1/procedures/" + procID + "/start", noPerm, map[string]any{
 			"started_at": "2026-12-03T09:00:00+07:00"}},
 	} {
@@ -263,7 +275,7 @@ func TestProcedure_RoutesRequirePermission(t *testing.T) {
 
 	// perform-only user must NOT create (guard fixed to .request only).
 	if rec, _ := cfDo(t, router, http.MethodPost, "/api/v1/admissions/"+e.admissionID+"/procedures", perfOnly, e.companyID, e.merchantID, map[string]any{
-		"service_item_id": itemID, "requested_at": "2026-12-03T08:00:00+07:00"}); rec.Code != http.StatusForbidden {
+		"service_item_id": itemID, "requested_at": "2026-12-03T08:00:00+07:00", "location_id": e.locationID}); rec.Code != http.StatusForbidden {
 		t.Fatalf("create with .perform only = %d, want 403: %s", rec.Code, rec.Body.String())
 	}
 }
@@ -305,6 +317,7 @@ func TestProcedure_RequestCreatesRequested(t *testing.T) {
 		"requested_at":    "2026-12-03T08:00:00+07:00",
 		"cito":            true,
 		"note":            "segera",
+		"location_id":     e.locationID,
 	})
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("create = %d: %s", rec.Code, rec.Body.String())
@@ -700,5 +713,378 @@ func TestClinicalForm_ConsentSignRequiresWitness(t *testing.T) {
 
 	if rec, resp := cfDo(t, router, http.MethodPost, "/api/v1/clinical/forms/"+id+"/sign", e.token, e.companyID, e.merchantID, map[string]any{"password": ownerPassword}); rec.Code != http.StatusBadRequest || resp["error"] != "consent_witness_required" {
 		t.Fatalf("sign without witness = %d %v, want 400 consent_witness_required: %s", rec.Code, resp["error"], rec.Body.String())
+	}
+}
+
+// ── Task 3 v3 (plan 2026-12-04-cppt-tindakan-revisi): batch atomik, ───────
+// penugasan wajib, claim, re-assign, aktor akhir, cancel cascade, consent.
+
+// procSeedActor seeds one extra user with permission codes and returns
+// (token, userID) — typically the assigned PJ.
+func procSeedActor(t *testing.T, ctx context.Context, pool *pgxpool.Pool, router *gin.Engine, e procEnv, name string, codes ...string) (string, string) {
+	t.Helper()
+	token := cfSeedUserWithPerms(t, ctx, pool, router, e.companyID, e.merchantID, name, codes...)
+	var id string
+	if err := pool.QueryRow(ctx,
+		"SELECT id::text FROM core.app_user WHERE username = $1", name).Scan(&id); err != nil {
+		t.Fatalf("lookup %s: %v", name, err)
+	}
+	return token, id
+}
+
+// procProcCount counts the admission's procedure rows (atomicity assertion).
+func procProcCount(t *testing.T, ctx context.Context, pool *pgxpool.Pool, e procEnv) int {
+	t.Helper()
+	var n int
+	if err := pool.QueryRow(ctx,
+		"SELECT count(*) FROM clinical.procedure_taken WHERE admission_id::text = $1", e.admissionID).Scan(&n); err != nil {
+		t.Fatalf("count procedures: %v", err)
+	}
+	return n
+}
+
+// TestProcedure_BatchAtomic — 2 valid items → 2 orders (PJ + lokasi terisi);
+// batch with 1 invalid item → 400 and NO new order (satu tx, rollback semua).
+func TestProcedure_BatchAtomic(t *testing.T) {
+	ctx := context.Background()
+	pool := newTestPostgresPool(t, ctx)
+	router := newTestRouter(t, ctx, pool)
+	e := procEnvSeed(t, ctx, pool, router, "procbatch")
+	itemA := procSeedItem(t, ctx, pool, e, "PRC-BA", false)
+	itemB := procSeedItem(t, ctx, pool, e, "PRC-BB", false)
+
+	rec, resp := cfDo(t, router, http.MethodPost, "/api/v1/admissions/"+e.admissionID+"/procedures/batch", e.token, e.companyID, e.merchantID, map[string]any{
+		"location_id": e.locationID,
+		"cito":        true,
+		"items": []map[string]any{
+			{"service_item_id": itemA, "requested_at": "2026-12-03T08:00:00+07:00"},
+			{"service_item_id": itemB},
+		},
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("batch create = %d: %s", rec.Code, rec.Body.String())
+	}
+	data := resp["data"].(map[string]any)
+	created, _ := data["created"].([]any)
+	if len(created) != 2 {
+		t.Fatalf("created = %d, want 2", len(created))
+	}
+	for _, o := range created {
+		order := o.(map[string]any)
+		if order["status"] != "requested" {
+			t.Fatalf("order status = %v, want requested", order["status"])
+		}
+		if order["assigned_to"] != e.userID {
+			t.Fatalf("order assigned_to = %v, want %s (default AuthUserID)", order["assigned_to"], e.userID)
+		}
+		loc := order["location"].(map[string]any)
+		if loc["id"] != e.locationID {
+			t.Fatalf("order location = %v, want %s", loc["id"], e.locationID)
+		}
+	}
+	if ids, _ := data["material_request_ids"].([]any); len(ids) != 0 {
+		t.Fatalf("material_request_ids = %v, want empty (tanpa kit)", data["material_request_ids"])
+	}
+	if n := procProcCount(t, ctx, pool, e); n != 2 {
+		t.Fatalf("procedures = %d, want 2", n)
+	}
+
+	// 1 item invalid → seluruh batch rollback (tetap 2 order lama).
+	rec, resp = cfDo(t, router, http.MethodPost, "/api/v1/admissions/"+e.admissionID+"/procedures/batch", e.token, e.companyID, e.merchantID, map[string]any{
+		"location_id": e.locationID,
+		"items": []map[string]any{
+			{"service_item_id": itemA, "requested_at": "2026-12-03T08:00:00+07:00"},
+			{"service_item_id": "bukan-uuid"},
+		},
+	})
+	if rec.Code != http.StatusBadRequest || resp["error"] != "invalid_service_item" {
+		t.Fatalf("invalid batch = %d %v, want 400 invalid_service_item: %s", rec.Code, resp["error"], rec.Body.String())
+	}
+	if n := procProcCount(t, ctx, pool, e); n != 2 {
+		t.Fatalf("procedures after failed batch = %d, want 2 (rollback semua)", n)
+	}
+}
+
+// TestProcedure_CreateRequiresLocationAndAssignee — tanpa location_id → 400
+// location_required; assigned_to bukan anggota merchant → 400
+// invalid_assignee; assigned_to anggota aktif → 201.
+func TestProcedure_CreateRequiresLocationAndAssignee(t *testing.T) {
+	ctx := context.Background()
+	pool := newTestPostgresPool(t, ctx)
+	router := newTestRouter(t, ctx, pool)
+	e := procEnvSeed(t, ctx, pool, router, "procloc")
+	itemID := procSeedItem(t, ctx, pool, e, "PRC-LOC", false)
+
+	if rec, resp := cfDo(t, router, http.MethodPost, "/api/v1/admissions/"+e.admissionID+"/procedures", e.token, e.companyID, e.merchantID, map[string]any{
+		"service_item_id": itemID, "requested_at": "2026-12-03T08:00:00+07:00",
+	}); rec.Code != http.StatusBadRequest || resp["error"] != "location_required" {
+		t.Fatalf("create tanpa lokasi = %d %v, want 400 location_required: %s", rec.Code, resp["error"], rec.Body.String())
+	}
+	if rec, resp := cfDo(t, router, http.MethodPost, "/api/v1/admissions/"+e.admissionID+"/procedures", e.token, e.companyID, e.merchantID, map[string]any{
+		"service_item_id": itemID, "requested_at": "2026-12-03T08:00:00+07:00",
+		"location_id": e.locationID,
+		// Valid UUID, tapi bukan anggota merchant ini.
+		"assigned_to": "00000000-0000-0000-0000-0000000000de",
+	}); rec.Code != http.StatusBadRequest || resp["error"] != "invalid_assignee" {
+		t.Fatalf("create assignee asing = %d %v, want 400 invalid_assignee: %s", rec.Code, resp["error"], rec.Body.String())
+	}
+	pjToken, pjID := procSeedActor(t, ctx, pool, router, e, "proc_pj_"+e.label, "clinical.procedure.request", "clinical.procedure.perform")
+	rec, resp := cfDo(t, router, http.MethodPost, "/api/v1/admissions/"+e.admissionID+"/procedures", pjToken, e.companyID, e.merchantID, map[string]any{
+		"service_item_id": itemID, "requested_at": "2026-12-03T08:00:00+07:00",
+		"location_id": e.locationID, "assigned_to": pjID,
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create with member assignee = %d: %s", rec.Code, rec.Body.String())
+	}
+	data := resp["data"].(map[string]any)
+	if data["assigned_to"] != pjID {
+		t.Fatalf("assigned_to = %v, want %s", data["assigned_to"], pjID)
+	}
+}
+
+// TestProcedure_StartRequiresAssignee — non-PJ start → 409 not_assignee;
+// PJ start → 200 in_progress (payload performed_by diabaikan).
+func TestProcedure_StartRequiresAssignee(t *testing.T) {
+	ctx := context.Background()
+	pool := newTestPostgresPool(t, ctx)
+	router := newTestRouter(t, ctx, pool)
+	e := procEnvSeed(t, ctx, pool, router, "procclaim")
+	itemID := procSeedItem(t, ctx, pool, e, "PRC-CLAIM", false)
+	pjToken, pjID := procSeedActor(t, ctx, pool, router, e, "proc_claim_pj_"+e.label, "clinical.procedure.perform")
+
+	rec, resp := cfDo(t, router, http.MethodPost, "/api/v1/admissions/"+e.admissionID+"/procedures", e.token, e.companyID, e.merchantID, map[string]any{
+		"service_item_id": itemID, "requested_at": "2026-12-03T08:00:00+07:00",
+		"location_id": e.locationID, "assigned_to": pjID,
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create = %d: %s", rec.Code, rec.Body.String())
+	}
+	procID := resp["data"].(map[string]any)["id"].(string)
+
+	if rec, resp := procStart(t, router, e.token, e, procID); rec.Code != http.StatusConflict || resp["error"] != "not_assignee" {
+		t.Fatalf("non-PJ start = %d %v, want 409 not_assignee: %s", rec.Code, resp["error"], rec.Body.String())
+	}
+	if rec, resp := procStart(t, router, pjToken, e, procID); rec.Code != http.StatusOK || resp["data"].(map[string]any)["status"] != "in_progress" {
+		t.Fatalf("PJ start = %d: %s", rec.Code, rec.Body.String())
+	}
+	var performedBy string
+	if err := pool.QueryRow(ctx,
+		"SELECT performed_by::text FROM clinical.procedure_taken WHERE id::text = $1", procID).Scan(&performedBy); err != nil {
+		t.Fatalf("read performed_by: %v", err)
+	}
+	if performedBy != pjID {
+		t.Fatalf("performed_by = %s, want %s (payload diabaikan)", performedBy, pjID)
+	}
+}
+
+// TestProcedure_ReassignOnlyRequested — re-assign requested → 200 +
+// reassign_log 1 entri + timeline kind procedure_reassigned; re-assign
+// in_progress → 409 not_requested.
+func TestProcedure_ReassignOnlyRequested(t *testing.T) {
+	ctx := context.Background()
+	pool := newTestPostgresPool(t, ctx)
+	router := newTestRouter(t, ctx, pool)
+	e := procEnvSeed(t, ctx, pool, router, "procreasg")
+	itemID := procSeedItem(t, ctx, pool, e, "PRC-REASG", false)
+	_, pjID := procSeedActor(t, ctx, pool, router, e, "proc_re_pj_"+e.label, "clinical.procedure.perform")
+
+	procID := procCreate(t, router, e.token, e, itemID, false)
+	rec, resp := cfDo(t, router, http.MethodPost, "/api/v1/procedures/"+procID+"/reassign", e.token, e.companyID, e.merchantID, map[string]any{
+		"assigned_to": pjID,
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("reassign requested = %d: %s", rec.Code, rec.Body.String())
+	}
+	if logs, _ := resp["data"].(map[string]any)["reassign_log"].([]any); len(logs) != 1 {
+		t.Fatalf("reassign_log = %v, want 1 entri", resp["data"].(map[string]any)["reassign_log"])
+	}
+	var n int
+	var from, to string
+	if err := pool.QueryRow(ctx, `
+		SELECT jsonb_array_length(reassign_log),
+		       reassign_log->0->>'from', reassign_log->0->>'to'
+		FROM clinical.procedure_taken WHERE id::text = $1`, procID).Scan(&n, &from, &to); err != nil {
+		t.Fatalf("read reassign_log: %v", err)
+	}
+	if n != 1 || from != e.userID || to != pjID {
+		t.Fatalf("reassign_log n=%d from=%s to=%s, want 1/%s/%s", n, from, to, e.userID, pjID)
+	}
+
+	// Timeline memuat kind procedure_reassigned untuk prosedur ini.
+	rec, resp = cfDo(t, router, http.MethodGet, "/api/v1/admissions/"+e.admissionID+"/clinical-timeline", e.token, e.companyID, e.merchantID, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("timeline = %d: %s", rec.Code, rec.Body.String())
+	}
+	items, _ := resp["data"].(map[string]any)["items"].([]any)
+	found := false
+	for _, it := range items {
+		item := it.(map[string]any)
+		if item["kind"] == "procedure_reassigned" && item["procedure_id"] == procID {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("timeline has no procedure_reassigned item for %s", procID)
+	}
+
+	// in_progress → 409 not_requested.
+	procID2 := procCreate(t, router, e.token, e, itemID, false)
+	procStartOK(t, router, e.token, e, procID2)
+	if rec, resp := cfDo(t, router, http.MethodPost, "/api/v1/procedures/"+procID2+"/reassign", e.token, e.companyID, e.merchantID, map[string]any{
+		"assigned_to": pjID,
+	}); rec.Code != http.StatusConflict || resp["error"] != "not_requested" {
+		t.Fatalf("reassign in_progress = %d %v, want 409 not_requested: %s", rec.Code, resp["error"], rec.Body.String())
+	}
+}
+
+// TestProcedure_CompleteRecordsActor — PJ memulai, user lain (perm perform)
+// menyelesaikan: completed_by = penyelesai ≠ performed_by (K7).
+func TestProcedure_CompleteRecordsActor(t *testing.T) {
+	ctx := context.Background()
+	pool := newTestPostgresPool(t, ctx)
+	router := newTestRouter(t, ctx, pool)
+	e := procEnvSeed(t, ctx, pool, router, "procactor")
+	itemID := procSeedItem(t, ctx, pool, e, "PRC-ACTOR", false)
+	pjToken, pjID := procSeedActor(t, ctx, pool, router, e, "proc_act_pj_"+e.label, "clinical.procedure.perform")
+
+	rec, resp := cfDo(t, router, http.MethodPost, "/api/v1/admissions/"+e.admissionID+"/procedures", e.token, e.companyID, e.merchantID, map[string]any{
+		"service_item_id": itemID, "requested_at": "2026-12-03T08:00:00+07:00",
+		"location_id": e.locationID, "assigned_to": pjID,
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create = %d: %s", rec.Code, rec.Body.String())
+	}
+	procID := resp["data"].(map[string]any)["id"].(string)
+	procStartOK(t, router, pjToken, e, procID)
+
+	if rec, _ := cfDo(t, router, http.MethodPost, "/api/v1/procedures/"+procID+"/complete", e.token, e.companyID, e.merchantID, map[string]any{
+		"completed_at": "2026-12-03T10:00:00+07:00", "result_note": "selesai oleh user lain",
+	}); rec.Code != http.StatusOK {
+		t.Fatalf("complete = %d", rec.Code)
+	}
+	var completedBy, performedBy string
+	if err := pool.QueryRow(ctx, `
+		SELECT completed_by::text, performed_by::text
+		FROM clinical.procedure_taken WHERE id::text = $1`, procID).Scan(&completedBy, &performedBy); err != nil {
+		t.Fatalf("read actors: %v", err)
+	}
+	if completedBy != e.userID {
+		t.Fatalf("completed_by = %s, want %s (penyelesai)", completedBy, e.userID)
+	}
+	if performedBy != pjID || performedBy == completedBy {
+		t.Fatalf("performed_by = %s, want %s dan ≠ completed_by", performedBy, pjID)
+	}
+}
+
+// TestProcedure_CancelCascadesMaterialRequests — order ber-kit: create
+// membuat material_request 'requested' + notif gudang; cancel order →
+// request ikut 'cancelled' (alasan = alasan order) dan notif terbaca.
+func TestProcedure_CancelCascadesMaterialRequests(t *testing.T) {
+	ctx := context.Background()
+	pool := newTestPostgresPool(t, ctx)
+	router := newTestRouter(t, ctx, pool)
+	e := procEnvSeed(t, ctx, pool, router, "proccasc")
+	itemID := procSeedItem(t, ctx, pool, e, "PRC-CASC", false)
+	st := procSeedStock(t, ctx, pool, e) // inventory item 'drug' + lokasi stok
+	// Kit lines reference inventory.item_unit (NOT inventory.unit): insert the
+	// base-unit purchase item_unit for the seeded item, then use its id.
+	var unitID string
+	if err := pool.QueryRow(ctx, `
+		INSERT INTO inventory.item_unit (company_id, item_id, unit_id, factor, is_default_purchase, is_default_issue)
+		VALUES ($1,$2,(SELECT id FROM inventory.unit WHERE code = 'tablet' LIMIT 1),1.000,true,true)
+		RETURNING id::text`, e.companyID, st.itemID).Scan(&unitID); err != nil {
+		t.Fatalf("insert item_unit: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO core.service_item_material (company_id, merchant_id, service_item_id, item_id, quantity, unit_id)
+		VALUES ($1,$2,$3,$4,1.000,$5)`,
+		e.companyID, e.merchantID, itemID, st.itemID, unitID); err != nil {
+		t.Fatalf("insert kit line: %v", err)
+	}
+
+	rec, resp := cfDo(t, router, http.MethodPost, "/api/v1/admissions/"+e.admissionID+"/procedures", e.token, e.companyID, e.merchantID, map[string]any{
+		"service_item_id": itemID, "requested_at": "2026-12-03T08:00:00+07:00",
+		"location_id": e.locationID,
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create = %d: %s", rec.Code, rec.Body.String())
+	}
+	data := resp["data"].(map[string]any)
+	reqIDs, _ := data["material_request_ids"].([]any)
+	if len(reqIDs) != 1 {
+		t.Fatalf("material_request_ids = %v, want 1 (kit → 1 lokasi asal farmasi)", data["material_request_ids"])
+	}
+	reqID := reqIDs[0].(string)
+	var status string
+	if err := pool.QueryRow(ctx,
+		"SELECT status FROM inventory.material_request WHERE id::text = $1", reqID).Scan(&status); err != nil {
+		t.Fatalf("read material_request: %v", err)
+	}
+	if status != "requested" {
+		t.Fatalf("request status = %s, want requested", status)
+	}
+
+	if rec, resp := cfDo(t, router, http.MethodPost, "/api/v1/procedures/"+procIDOf(t, resp)+"/cancel", e.token, e.companyID, e.merchantID, map[string]any{
+		"reason": "pasien batal",
+	}); rec.Code != http.StatusOK || resp["data"].(map[string]any)["status"] != "cancelled" {
+		t.Fatalf("cancel = %d: %s", rec.Code, rec.Body.String())
+	}
+	var cancelledBy, reason string
+	if err := pool.QueryRow(ctx, `
+		SELECT status, cancelled_by::text, cancelled_reason
+		FROM inventory.material_request WHERE id::text = $1`, reqID).Scan(&status, &cancelledBy, &reason); err != nil {
+		t.Fatalf("read cancelled request: %v", err)
+	}
+	if status != "cancelled" || cancelledBy != e.userID || reason != "pasien batal" {
+		t.Fatalf("cascade status=%s by=%s reason=%s, want cancelled/%s/pasien batal", status, cancelledBy, e.userID, reason)
+	}
+	var unread int
+	if err := pool.QueryRow(ctx, `
+		SELECT count(*) FROM core.notification
+		WHERE reference_table = 'inventory.material_request'
+		  AND reference_id::text = $1 AND NOT is_read`, reqID).Scan(&unread); err != nil {
+		t.Fatalf("read notifications: %v", err)
+	}
+	if unread != 0 {
+		t.Fatalf("unread gudang notifications = %d, want 0 (is_read)", unread)
+	}
+}
+
+// procIDOf extracts the created procedure id from a create response.
+func procIDOf(t *testing.T, resp map[string]any) string {
+	t.Helper()
+	id, ok := resp["data"].(map[string]any)["id"].(string)
+	if !ok || id == "" {
+		t.Fatalf("create response has no data.id")
+	}
+	return id
+}
+
+// TestProcedure_RefusedConsentKeepsGate — consent signed dengan keputusan
+// 'tidak_setuju' → start 409 consent_refused (K6).
+func TestProcedure_RefusedConsentKeepsGate(t *testing.T) {
+	ctx := context.Background()
+	pool := newTestPostgresPool(t, ctx)
+	router := newTestRouter(t, ctx, pool)
+	e := procEnvSeed(t, ctx, pool, router, "procrefus")
+	itemID := procSeedItem(t, ctx, pool, e, "PRC-REFUS", true)
+	procID := procCreate(t, router, e.token, e, itemID, false)
+
+	rec, resp := cfDo(t, router, http.MethodPost, "/api/v1/clinical/forms", e.token, e.companyID, e.merchantID, map[string]any{
+		"admission_id":       e.admissionID,
+		"form_type":          "consent_tindakan_prosedur",
+		"procedure_taken_id": procID,
+		"form_data": cfRawJSON(t, fmt.Sprintf(`{"sections":{},"keputusan":"tidak_setuju",`+
+			`"saksi_nama":"Saksi Satu","saksi_user_id":%q,`+
+			`"ttd_pasien":{"strokes":[{"x":1}]},"ttd_saksi":{"strokes":[{"x":1}]}}`, e.userID)),
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create consent draft = %d: %s", rec.Code, rec.Body.String())
+	}
+	id := resp["data"].(map[string]any)["entry"].(map[string]any)["id"].(string)
+	cfSignEntry(t, router, e.token, e.companyID, e.merchantID, id)
+
+	if rec, resp := procStart(t, router, e.token, e, procID); rec.Code != http.StatusConflict || resp["error"] != "consent_refused" {
+		t.Fatalf("start refused consent = %d %v, want 409 consent_refused: %s", rec.Code, resp["error"], rec.Body.String())
 	}
 }

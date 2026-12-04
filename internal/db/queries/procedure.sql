@@ -2,13 +2,21 @@
 -- 2026-12-03-cppt-tindakan-consent-api Task 2, spec §5.2–§5.4).
 -- Material/finding/photo extra routes live in Task 3.
 
--- Consent gate (plan literal 1:1).
+-- Consent gate (plan literal 1:1). A signed form with keputusan
+-- 'tidak_setuju' (K6) counts as REFUSED: has excludes it, has_refused marks it.
 -- name: ProcedureHasSignedConsent :one
 SELECT EXISTS (
   SELECT 1 FROM clinical_form.form_instance f
   WHERE f.procedure_taken_id = $1 AND f.status = 'signed'
     AND f.form_type LIKE 'consent_%' AND f.deleted_at IS NULL
-) AS has;
+    AND COALESCE(f.form_data->>'keputusan', 'setuju') <> 'tidak_setuju'
+) AS has,
+EXISTS (
+  SELECT 1 FROM clinical_form.form_instance f
+  WHERE f.procedure_taken_id = $1 AND f.status = 'signed'
+    AND f.form_type LIKE 'consent_%' AND f.deleted_at IS NULL
+    AND f.form_data->>'keputusan' = 'tidak_setuju'
+) AS has_refused;
 
 -- consent_status derivation (none|draft|signed, spec §5.4).
 -- name: ProcedureHasAnyConsent :one
@@ -20,7 +28,10 @@ SELECT EXISTS (
 
 -- name: ListProcedureConsentStatuses :many
 SELECT f.procedure_taken_id,
-       bool_or(f.status = 'signed') AS has_signed,
+       bool_or(f.status = 'signed'
+               AND COALESCE(f.form_data->>'keputusan', 'setuju') <> 'tidak_setuju') AS has_signed,
+       bool_or(f.status = 'signed'
+               AND f.form_data->>'keputusan' = 'tidak_setuju') AS has_refused,
        count(*) > 0 AS has_any
 FROM clinical_form.form_instance f
 WHERE f.procedure_taken_id = ANY($1::uuid[]) AND f.deleted_at IS NULL
@@ -28,12 +39,26 @@ WHERE f.procedure_taken_id = ANY($1::uuid[]) AND f.deleted_at IS NULL
 GROUP BY f.procedure_taken_id;
 
 -- Read-model exec rows (spec §5.4): all statuses, order created_at DESC.
+-- material_request = LAST request per procedure (a procedure may spawn ≥2
+-- requests across origins — the scalar subquery needs LIMIT 1 or it errors
+-- on multi-row). Assignee name via app_user → person (pola rbac.sql).
 -- name: ListProceduresByAdmission :many
 SELECT p.*, si.name AS service_item_name, si.requires_consent,
-       pc.code AS concept_code, pc.display AS concept_display
+       pc.code AS concept_code, pc.display AS concept_display,
+       l.name AS location_name,
+       assignee.full_name AS assignee_name,
+       (SELECT r.id FROM inventory.material_request r
+        WHERE r.procedure_taken_id = p.id
+        ORDER BY r.requested_at DESC LIMIT 1) AS material_request_id,
+       (SELECT r.status FROM inventory.material_request r
+        WHERE r.procedure_taken_id = p.id
+        ORDER BY r.requested_at DESC LIMIT 1) AS material_request_status
 FROM clinical.procedure_taken p
 JOIN core.service_item si ON si.id = p.service_item_id
 LEFT JOIN terminology.concept pc ON pc.id = p.procedure_concept_id
+LEFT JOIN core.location l ON l.id = p.location_id
+LEFT JOIN core.app_user au ON au.id = p.assigned_to
+LEFT JOIN core.person assignee ON assignee.id = au.person_id
 WHERE p.admission_id = $1 AND p.deleted_at IS NULL
 ORDER BY p.created_at DESC;
 
@@ -49,8 +74,9 @@ FOR UPDATE;
 INSERT INTO clinical.procedure_taken (
     company_id, merchant_id, admission_id, service_item_id,
     procedure_concept_id, requested_by, requested_at, cito, note,
-    tarif_snapshot, created_by)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $6)
+    tarif_snapshot, assigned_to, assigned_at, assigned_by, location_id,
+    created_by)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $6)
 RETURNING *;
 
 -- requested → in_progress (spec §5.2).
@@ -62,17 +88,31 @@ WHERE id = $1
 RETURNING *;
 
 -- in_progress → performed (result_note required, checked in handler).
+-- completed_by = final actor (K7), may differ from performed_by.
 -- name: CompleteProcedureTaken :one
 UPDATE clinical.procedure_taken
-SET status = 'performed', performed_at = COALESCE($2, now()), result_note = $3
+SET status = 'performed', performed_at = COALESCE($2, now()), completed_by = $3,
+    result_note = $4
 WHERE id = $1
 RETURNING *;
 
 -- requested → cancelled (cancel_reason required, checked in handler).
+-- cancelled_by/at = final actor (K11).
 -- name: CancelProcedureTaken :one
 UPDATE clinical.procedure_taken
-SET status = 'cancelled', cancel_reason = $2
+SET status = 'cancelled', cancel_reason = $2,
+    cancelled_by = $3, cancelled_at = now()
 WHERE id = $1
+RETURNING *;
+
+-- Re-assign (only requested, handler-checked): new assignee + reassign_log
+-- entry {from,to,by,at}.
+-- name: PatchProcedureAssignee :one
+UPDATE clinical.procedure_taken
+SET assigned_to = $2, assigned_at = now(), assigned_by = $3,
+    reassign_log = reassign_log || jsonb_build_object(
+        'from', sqlc.arg('from_user')::uuid, 'to', $2::uuid, 'by', $3::uuid, 'at', now())
+WHERE id = $1 AND status = 'requested'
 RETURNING *;
 
 -- requested → in_progress via emergency override (spec §5.2 last row):
@@ -186,7 +226,15 @@ ORDER BY created_at, id;
 -- admission, chronological by requested_at.
 -- name: ListProcedureTimeline :many
 SELECT id, status, cito, requested_at, started_at, performed_at,
-       service_item_id, procedure_concept_id
+       service_item_id, procedure_concept_id, assigned_to, assigned_at,
+       reassign_log
 FROM clinical.procedure_taken
 WHERE admission_id = $1 AND deleted_at IS NULL
 ORDER BY requested_at;
+
+-- Last material request of one procedure (any status) for the single-order
+-- DTO; list read-model uses the same LIMIT 1 scalar subquery inline.
+-- name: GetLastMaterialRequestByProcedure :one
+SELECT * FROM inventory.material_request
+WHERE procedure_taken_id = $1
+ORDER BY requested_at DESC LIMIT 1;

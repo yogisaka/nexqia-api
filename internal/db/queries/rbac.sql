@@ -235,3 +235,16 @@ UPDATE core.app_user
 SET email = sqlc.narg(email), phone = sqlc.narg(phone), updated_by = sqlc.arg(id)
 WHERE id = sqlc.arg(id) AND deleted_at IS NULL
 RETURNING *;
+
+-- IsUserActiveInMerchant — assignee validation for procedure order/reassign
+-- (plan 2026-12-04-cppt-tindakan-revisi Task 3): user must hold a
+-- user_merchant_role in the merchant AND the app_user row must be active.
+-- name: IsUserActiveInMerchant :one
+SELECT EXISTS (
+    SELECT 1
+    FROM core.user_merchant_role umr
+    JOIN core.app_user au ON au.id = umr.user_id
+    WHERE umr.user_id = sqlc.arg(user_id)
+      AND umr.merchant_id = sqlc.arg(merchant_id)
+      AND au.is_active
+) AS active;

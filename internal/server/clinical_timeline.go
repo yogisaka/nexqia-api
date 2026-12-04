@@ -7,6 +7,7 @@
 package server
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -18,6 +19,14 @@ import (
 
 	"github.com/yogisaka/nexqia-api/internal/db/sqlcgen"
 )
+
+// textOrRaw passes a decoded JSON value through: strings as-is, others raw.
+func textOrRaw(v any) any {
+	if s, ok := v.(string); ok {
+		return s
+	}
+	return v
+}
 
 // timelineItem is one merged entry of the newest-first `items` feed.
 type timelineItem struct {
@@ -212,7 +221,34 @@ func GetClinicalTimelineHandler(c *gin.Context) {
 			"cito":         p.Cito,
 			"name":         si.Name,
 			"code":         code,
+			"assigned_to":  uuidJSON(p.AssignedTo),
+			"assigned_at":  tsJSON(p.AssignedAt),
 		}})
+		// Re-assign history (plan 2026-12-04-cppt-tindakan-revisi Task 3):
+		// each reassign_log entry becomes its own kind at the entry's `at`.
+		var relogs []map[string]any
+		if len(p.ReassignLog) > 0 {
+			if err := json.Unmarshal(p.ReassignLog, &relogs); err != nil {
+				respondInternalError(c, err)
+				return
+			}
+		}
+		for _, rl := range relogs {
+			atStr, _ := rl["at"].(string)
+			rlAt, err := time.Parse(time.RFC3339, atStr)
+			if err != nil {
+				rlAt = at.Time
+			}
+			items = append(items, timelineItem{at: rlAt, data: gin.H{
+				"kind":         "procedure_reassigned",
+				"procedure_id": uuidJSON(p.ID),
+				"from":         textOrRaw(rl["from"]),
+				"to":           textOrRaw(rl["to"]),
+				"by":           textOrRaw(rl["by"]),
+				"at":           atStr,
+				"title":        si.Name + " — penugasan diganti",
+			}})
+		}
 	}
 	for _, d := range docs {
 		items = append(items, timelineItem{at: d.CreatedAt.Time, data: gin.H{
