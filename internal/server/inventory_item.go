@@ -468,6 +468,9 @@ func RegisterInventoryRoutes(rg *gin.RouterGroup) {
 	rg.POST("/inventory/manufacturers", CreateInventoryManufacturerHandler)
 	rg.GET("/inventory/completeness", GetInventoryCompletenessHandler)
 	rg.GET("/inventory/duplicates", ListInventoryItemDuplicatesHandler)
+	rg.GET("/inventory/items-export.csv", ExportInventoryItemsCSVHandler)
+	rg.GET("/inventory/items-import/template", DownloadItemsImportTemplateHandler)
+	registerInventoryImportRoutes(rg)
 }
 
 // ListInventoryUnitsHandler godoc

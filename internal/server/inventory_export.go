@@ -36,7 +36,7 @@ var inventoryImportTemplateExample = []string{
 	"ITEM-CONTOH", "Paracetamol 500 mg Tablet", "drug",
 	"Obat > Analgesik–Antipiretik", "tablet",
 	"tablet:1;strip:10;box:100", "true", "false", "Kalbe Farma",
-	"10215000011", "", "", "bebas_terbatas", "room", "1", "15000",
+	"931502100011", "", "", "bebas_terbatas", "room", "1", "15000",
 }
 
 // writeInventoryCSV streams the header + rows as text/csv with an
