@@ -422,6 +422,73 @@ func itemIDByCode(t *testing.T, ctx context.Context, pool *pgxpool.Pool, code st
 	return id
 }
 
+// TestInventoryItems_ImportValidateNewRules — dry-run rules beyond the
+// pola a/b/c: (chk_item_kfa) drug row without kfa_code is a row error;
+// duplicate code between rows in one file errors the later row mentioning
+// the first row, so valid_count matches the actual import result.
+func TestInventoryItems_ImportValidateNewRules(t *testing.T) {
+	ctx := context.Background()
+	pool := newTestPostgresPool(t, ctx)
+	redisClient := newTestRedisClient(t, ctx)
+	router := server.NewRouter(pool, redisClient, testConfig())
+
+	companyID, merchantID, token := invSeed(t, ctx, pool, router, "impnew", "081234620004")
+	invCreateCategory(t, router, token, companyID, merchantID, "", "Obat")
+
+	header := []string{"code", "name", "item_kind", "category_path", "base_unit", "packages",
+		"is_prescribable", "is_consumable", "manufacturer", "kfa_code",
+		"kfa_pov_code", "nie", "drug_class", "storage_temp", "min_fraction", "het_amount"}
+
+	// Case 1 (chk_item_kfa): drug tanpa kfa_code → error baris.
+	csvNoKfa := invCSV(t, [][]string{header,
+		{"IMP-NEW-1", "Tanpa KFA", "drug", "Obat", "tablet", "tablet:1",
+			"true", "false", "", "", "", "", "keras", "room", "1", "10000"}})
+	status, out := invUpload(t, router, http.MethodPost, "/api/v1/inventory/items-import/validate",
+		token, companyID, merchantID, csvNoKfa, "")
+	if status != http.StatusOK {
+		t.Fatalf("validate no-kfa expected 200, got %d: %v", status, out)
+	}
+	data := invDataMap(t, out)
+	if data["valid_count"] != float64(0) {
+		t.Fatalf("no-kfa valid_count = %v, want 0", data["valid_count"])
+	}
+	errs, _ := data["errors"].([]any)
+	if len(errs) != 1 {
+		t.Fatalf("no-kfa errors = %d, want 1: %v", len(errs), errs)
+	}
+	er, _ := errs[0].(map[string]any)
+	if er["message"] != "Kode KFA wajib untuk obat, vaksin, dan alat kesehatan." {
+		t.Fatalf("no-kfa message = %v", er["message"])
+	}
+
+	// Case 2: kode sama dua baris → baris kedua error, baris pertama valid.
+	csvDupInFile := invCSV(t, [][]string{header,
+		{"IMP-NEW-DUP", "Baris Pertama", "drug", "Obat", "tablet", "tablet:1",
+			"true", "false", "", "930000051", "", "", "keras", "room", "1", "10000"},
+		{"IMP-NEW-DUP", "Baris Kedua", "drug", "Obat", "tablet", "tablet:1",
+			"true", "false", "", "930000052", "", "", "keras", "room", "1", "10000"}})
+	status, out = invUpload(t, router, http.MethodPost, "/api/v1/inventory/items-import/validate",
+		token, companyID, merchantID, csvDupInFile, "")
+	if status != http.StatusOK {
+		t.Fatalf("validate dup-in-file expected 200, got %d: %v", status, out)
+	}
+	data = invDataMap(t, out)
+	if data["valid_count"] != float64(1) {
+		t.Fatalf("dup-in-file valid_count = %v, want 1: %v", data["valid_count"], data["errors"])
+	}
+	errs, _ = data["errors"].([]any)
+	if len(errs) != 1 {
+		t.Fatalf("dup-in-file errors = %d, want 1: %v", len(errs), errs)
+	}
+	er, _ = errs[0].(map[string]any)
+	if er["row"] != float64(3) {
+		t.Fatalf("dup-in-file row = %v, want 3", er["row"])
+	}
+	if er["message"] != "Kode 'IMP-NEW-DUP' duplikat dengan baris 2 pada file yang sama." {
+		t.Fatalf("dup-in-file message = %v", er["message"])
+	}
+}
+
 // TestFormulary_FiltersTotal — three formulary entries (2 at location A
 // active, 1 at location B inactive) with meta.total reflecting the
 // q / default_location_id / is_active filters and rows carrying code and

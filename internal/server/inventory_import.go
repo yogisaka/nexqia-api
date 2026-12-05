@@ -18,6 +18,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
@@ -59,7 +60,7 @@ const invalidTemplateMsg = "Header CSV tidak sesuai template — unduh template 
 // itemsCSVRow is one parsed data row; cells are looked up by header name
 // so column order in the file does not matter (§5.6).
 type itemsCSVRow struct {
-	num   int // 1-based data row number reported to the user
+	num   int // 1-based FILE row number reported to the user (row 1 = header)
 	cells map[string]string
 }
 
@@ -125,7 +126,7 @@ func parseItemsCSV(fh *multipart.FileHeader) ([]itemsCSVRow, error) {
 		for col, j := range idx {
 			cells[col] = strings.TrimSpace(rec[j])
 		}
-		rows = append(rows, itemsCSVRow{num: i + 1, cells: cells})
+		rows = append(rows, itemsCSVRow{num: i + 2, cells: cells})
 	}
 	return rows, nil
 }
@@ -164,6 +165,14 @@ func inSet(s string, set []string) bool {
 	return false
 }
 
+// textOrNilParam maps an optional CSV cell to pgtype.Text (kosong = NULL).
+func textOrNilParam(s string) pgtype.Text {
+	if s == "" {
+		return pgtype.Text{}
+	}
+	return pgtype.Text{String: s, Valid: true}
+}
+
 // validateItemRow resolves and validates one CSV row: enum CHECK values,
 // units dictionary lookup by KODE (lowercase, fallback nama), category
 // path " > " resolution (no auto-create), packages syntax and boolean
@@ -177,6 +186,12 @@ func validateItemRow(c *gin.Context, q *sqlcgen.Queries, row itemsCSVRow) (*item
 	// Template CSV 16 kolom tidak membawa pricing_category (§9.4) — kolom
 	// NOT NULL tanpa default (000067:59) → default netral "other".
 	res.params.PricingCategory = "other"
+	// Kolom identitas opsional dari CSV: kfa_code wajib ter-wire agar
+	// chk_item_kfa lolos untuk drug/vaccine/medical_device; kfa_pov_code dan
+	// nie nullable (000067:62/:65) — kosong = NULL.
+	res.params.KfaCode = textOrNilParam(row.get("kfa_code"))
+	res.params.KfaPovCode = textOrNilParam(row.get("kfa_pov_code"))
+	res.params.Nie = textOrNilParam(row.get("nie"))
 	if res.params.Code == "" {
 		return nil, &rowError{row.num, "Kode wajib diisi."}, nil
 	}
@@ -186,6 +201,12 @@ func validateItemRow(c *gin.Context, q *sqlcgen.Queries, row itemsCSVRow) (*item
 	// (d) enum kolom tak sah.
 	if !inSet(res.params.ItemKind, itemKindValues) {
 		return nil, &rowError{row.num, fmt.Sprintf("Nilai '%s' tidak sah untuk item_kind.", res.params.ItemKind)}, nil
+	}
+	// chk_item_kfa (000067:94): drug/vaccine/medical_device tanpa kfa_code
+	// gagal di DB — cek lebih awal agar dry-run melaporkannya sebagai error
+	// baris (CSV tidak membawa jalur non_kfa + reason).
+	if inSet(res.params.ItemKind, []string{"drug", "vaccine", "medical_device"}) && row.get("kfa_code") == "" {
+		return nil, &rowError{row.num, "Kode KFA wajib untuk obat, vaksin, dan alat kesehatan."}, nil
 	}
 	if v := row.get("drug_class"); v != "" {
 		if !inSet(v, drugClassValues) {
@@ -236,6 +257,17 @@ func validateItemRow(c *gin.Context, q *sqlcgen.Queries, row itemsCSVRow) (*item
 		hetAmount = centsToNumeric(cents)
 	}
 	res.params.HetAmount = hetAmount
+	// het_effective_from = hari kalender impor, zona waktu default merchant
+	// (impor company-level tanpa merchant → fallback Asia/Jakarta, pola
+	// merchantLocation + localDayStart merchant_day.go — bukan CURRENT_DATE
+	// mentah). chk_item_het_pair: het_amount tak pernah travel sendirian.
+	if hetAmount.Valid {
+		loc, errLoc := merchantLocation(c.Request.Context(), q, pgtype.UUID{})
+		if errLoc != nil {
+			return nil, nil, errLoc
+		}
+		res.params.HetEffectiveFrom = pgtype.Date{Time: localDayStart(time.Now(), loc), Valid: true}
+	}
 	// (b) satuan dasar dari kamus (lookup KODE lowercase, fallback nama).
 	baseUnitID, err := lookupUnit(c, q, row.get("base_unit"))
 	if err != nil {
@@ -372,12 +404,25 @@ func registerInventoryImportRoutes(rg *gin.RouterGroup) {
 // @Produce json
 // @Security BearerAuth
 // @Param file formData file true "CSV file (16-column template)"
+// @Param skip_existing query boolean false "Do not report rows whose code already exists"
 // @Success 200 {object} apiResponse
 // @Failure 400 {object} apiErrorResponse
 // @Failure 403 {object} apiErrorResponse
 // @Router /inventory/items-import/validate [post]
 func ValidateItemsImportHandler(c *gin.Context) {
 	if !RequireCompanyLevelPermission(c, PermInventoryItemManage) {
+		return
+	}
+	// skip_existing=true menyelaraskan dry-run dengan impor skip_existing:
+	// kode yang sudah ada tidak dilaporkan sebagai duplikat (default false
+	// tidak mengubah perilaku lama).
+	var skipExisting bool
+	switch c.Query("skip_existing") {
+	case "true":
+		skipExisting = true
+	case "", "false":
+	default:
+		c.JSON(http.StatusBadRequest, gin.H{"error": "skip_existing harus true atau false"})
 		return
 	}
 	fh, err := c.FormFile("file")
@@ -396,8 +441,13 @@ func ValidateItemsImportHandler(c *gin.Context) {
 		return
 	}
 	q := sqlcgen.New(TxFromContext(c))
+	ctx := c.Request.Context()
 	valid := 0
 	errs := make([]gin.H, 0)
+	// Kode duplikat ANTAR-BARIS dalam satu file: baris berikutnya tidak akan
+	// bisa ditulis (23505) → dilaporkan sebagai error baris agar valid_count
+	// dry-run = hasil impor aktual.
+	firstRowByCode := make(map[string]int, len(rows))
 	for _, row := range rows {
 		res, rerr, ierr := validateItemRow(c, q, row)
 		if ierr != nil {
@@ -408,7 +458,24 @@ func ValidateItemsImportHandler(c *gin.Context) {
 			errs = append(errs, gin.H{"row": rerr.row, "message": rerr.message})
 			continue
 		}
-		_ = res
+		if first, dup := firstRowByCode[res.code]; dup {
+			errs = append(errs, gin.H{"row": row.num, "message": fmt.Sprintf("Kode '%s' duplikat dengan baris %d pada file yang sama.", res.code, first)})
+			continue
+		}
+		firstRowByCode[res.code] = row.num
+		// (c) dry-run juga mendeteksi kode duplikat — pesan sama dengan impor.
+		if _, err := q.GetInventoryItemByCode(ctx, sqlcgen.GetInventoryItemByCodeParams{
+			CompanyID: AuthCompanyID(c), Code: res.code,
+		}); err == nil {
+			if skipExisting {
+				continue
+			}
+			errs = append(errs, gin.H{"row": row.num, "message": fmt.Sprintf("Kode '%s' sudah ada (duplikat).", res.code)})
+			continue
+		} else if !errors.Is(err, pgx.ErrNoRows) {
+			respondInternalError(c, err)
+			return
+		}
 		valid++
 	}
 	c.JSON(http.StatusOK, gin.H{"data": gin.H{"valid_count": valid, "errors": errs}, "meta": gin.H{}})

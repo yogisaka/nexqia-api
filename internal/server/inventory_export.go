@@ -115,7 +115,16 @@ func ExportInventoryItemsCSVHandler(c *gin.Context) {
 			het,
 		})
 	}
-	writeInventoryCSV(c, fmt.Sprintf("master-barang-%s.csv", time.Now().Format("20060102")), data)
+	// Nama file memakai hari kalinder zona waktu default merchant (fallback
+	// Asia/Jakarta) — pola het_effective_from inventory_import.go — bukan
+	// zona waktu server.
+	loc, errLoc := merchantLocation(c.Request.Context(), q, pgtype.UUID{})
+	if errLoc != nil {
+		respondInternalError(c, errLoc)
+		return
+	}
+	day := localDayStart(time.Now(), loc)
+	writeInventoryCSV(c, fmt.Sprintf("master-barang-%s.csv", day.Format("20060102")), data)
 }
 
 // DownloadItemsImportTemplateHandler godoc
