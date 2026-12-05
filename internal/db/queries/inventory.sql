@@ -206,6 +206,89 @@ LEFT JOIN inventory.item_unit riu ON riu.id = mi.reference_item_unit_id
 LEFT JOIN inventory.unit ru ON ru.id = riu.unit_id
 WHERE mi.id = $1 AND mi.deleted_at IS NULL;
 
+-- Formulary paged + count (spec 2026-12-05-barang-obat-fondasi §5.2/Plan E).
+-- Kolom sama dengan ListMerchantFormulary + is_prescribable/is_consumable +
+-- lokasi default (kode + nama).
+-- name: ListMerchantFormularyPaged :many
+SELECT mi.id, mi.service_item_id, mi.default_location_id, mi.is_active,
+       mi.reference_amount, mi.reference_item_unit_id, mi.reference_factor,
+       mi.reference_updated_at, mi.row_version,
+       i.id AS item_id, i.code AS item_code, i.name AS item_name,
+       i.item_kind AS item_kind, i.pricing_category AS item_pricing_category,
+       i.drug_class AS item_drug_class, i.het_amount AS item_het_amount,
+       i.is_prescribable AS is_prescribable, i.is_consumable AS is_consumable,
+       u.code AS base_unit_code, ru.code AS reference_unit_code,
+       loc.code AS location_code, loc.name AS location_name
+FROM inventory.merchant_item mi
+JOIN inventory.item i ON i.id = mi.item_id
+JOIN inventory.unit u ON u.id = i.base_unit_id
+LEFT JOIN inventory.item_unit riu ON riu.id = mi.reference_item_unit_id
+LEFT JOIN inventory.unit ru ON ru.id = riu.unit_id
+LEFT JOIN core.location loc ON loc.id = mi.default_location_id
+WHERE mi.merchant_id = sqlc.arg('merchant_id')::uuid AND mi.deleted_at IS NULL
+  AND (sqlc.narg('q')::text IS NULL OR i.code ILIKE '%' || sqlc.narg('q')::text || '%' OR i.name ILIKE '%' || sqlc.narg('q')::text || '%')
+  AND (sqlc.narg('default_location_id')::uuid IS NULL OR mi.default_location_id = sqlc.narg('default_location_id')::uuid)
+  AND (sqlc.narg('is_active')::boolean IS NULL OR mi.is_active = sqlc.narg('is_active')::boolean)
+ORDER BY i.name
+LIMIT sqlc.arg('row_limit')::integer OFFSET sqlc.arg('row_offset')::integer;
+
+-- name: CountMerchantFormulary :one
+SELECT COUNT(*)
+FROM inventory.merchant_item mi
+JOIN inventory.item i ON i.id = mi.item_id
+WHERE mi.merchant_id = sqlc.arg('merchant_id')::uuid AND mi.deleted_at IS NULL
+  AND (sqlc.narg('q')::text IS NULL OR i.code ILIKE '%' || sqlc.narg('q')::text || '%' OR i.name ILIKE '%' || sqlc.narg('q')::text || '%')
+  AND (sqlc.narg('default_location_id')::uuid IS NULL OR mi.default_location_id = sqlc.narg('default_location_id')::uuid)
+  AND (sqlc.narg('is_active')::boolean IS NULL OR mi.is_active = sqlc.narg('is_active')::boolean);
+
+-- Impor/ekspor helper (spec §5.6/§9.4). category_path = nama per level
+-- dipisah literal " > " (root dulu); packages = "unit:factor;…" urut factor.
+-- name: ListInventoryItemsExport :many
+WITH RECURSIVE cat_path(node_id, cat_id, parent_id, depth, name) AS (
+    SELECT c.id, c.id, c.parent_id, 0, c.name
+      FROM inventory.category c
+     WHERE c.company_id = sqlc.arg('company_id')::uuid AND c.deleted_at IS NULL
+    UNION ALL
+    SELECT cp.node_id, c.id, c.parent_id, cp.depth + 1, c.name
+      FROM cat_path cp
+      JOIN inventory.category c ON c.id = cp.parent_id
+     WHERE c.deleted_at IS NULL
+)
+SELECT i.code, i.name, i.item_kind,
+       (SELECT string_agg(cp.name, ' > ' ORDER BY cp.depth DESC)
+          FROM cat_path cp
+         WHERE cp.node_id = i.category_id) AS category_path,
+       u.code AS base_unit_code,
+       (SELECT string_agg(u2.code || ':' || iu.factor::text, ';' ORDER BY iu.factor)
+          FROM inventory.item_unit iu
+          JOIN inventory.unit u2 ON u2.id = iu.unit_id
+         WHERE iu.item_id = i.id AND iu.is_active) AS packages,
+       i.is_prescribable, i.is_consumable,
+       m.name AS manufacturer_name,
+       i.kfa_code, i.kfa_pov_code, i.nie, i.drug_class,
+       i.storage_temp, i.min_fraction, i.het_amount
+FROM inventory.item i
+JOIN inventory.unit u ON u.id = i.base_unit_id
+LEFT JOIN inventory.manufacturer m ON m.id = i.manufacturer_id
+WHERE i.company_id = sqlc.arg('company_id')::uuid
+  AND i.deleted_at IS NULL AND i.is_active
+ORDER BY i.code;
+
+-- Lookup unit untuk impor/ekspor: template/CSV memakai KODE unit
+-- (tablet, kapsul) — cocokkan code lowercase dulu, fallback nama
+-- (migrasi 000067:14 — code UNIQUE).
+-- name: GetInventoryUnitByCode :one
+SELECT u.* FROM inventory.unit u
+WHERE LOWER(u.code) = LOWER(sqlc.arg('unit_code')::text)
+   OR LOWER(u.name) = LOWER(sqlc.arg('unit_code')::text)
+ORDER BY (LOWER(u.code) = LOWER(sqlc.arg('unit_code')::text)) DESC, u.sort_order
+LIMIT 1;
+
+-- name: GetInventoryItemByCode :one
+SELECT i.* FROM inventory.item i
+WHERE i.company_id = sqlc.arg('company_id')::uuid AND i.code = sqlc.arg('code')::text
+  AND i.deleted_at IS NULL;
+
 -- name: GetMerchantItemByID :one
 SELECT mi.* FROM inventory.merchant_item mi
 WHERE mi.id = $1 AND mi.deleted_at IS NULL;

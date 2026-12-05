@@ -64,6 +64,28 @@ SELECT COUNT(*) FROM inventory.category
 SELECT COUNT(*) FROM inventory.item
  WHERE category_id = $1 AND deleted_at IS NULL;
 
+-- ResolveCategoryPath: path kategori dari daftar nama per level (dipisah
+-- literal " > " di pemanggil) → id kategori terdalam, NULL bila tidak cocok
+-- (impor CSV §5.6 — kategori HARUS sudah terdaftar, tidak auto-buat).
+-- name: ResolveCategoryPath :one
+WITH RECURSIVE walk(cat_id, parent_id, lvl) AS (
+    SELECT c.id, c.parent_id, 1
+      FROM inventory.category c
+     WHERE c.company_id = sqlc.arg('company_id')::uuid
+       AND c.deleted_at IS NULL
+       AND c.parent_id IS NULL
+       AND c.name = (sqlc.arg('path_names')::text[])[1]
+    UNION ALL
+    SELECT c.id, c.parent_id, w.lvl + 1
+      FROM walk w
+      JOIN inventory.category c ON c.parent_id = w.cat_id
+     WHERE c.deleted_at IS NULL
+       AND w.lvl + 1 <= array_length(sqlc.arg('path_names')::text[], 1)
+       AND c.name = (sqlc.arg('path_names')::text[])[w.lvl + 1]
+)
+SELECT (MAX(cat_id) FILTER (WHERE lvl = array_length(sqlc.arg('path_names')::text[], 1)))::uuid AS id
+  FROM walk;
+
 -- name: ListCategoryDescendants :many
 -- Semua id kategori turunan (termasuk dirinya) — dipakai filter item per kategori.
 WITH RECURSIVE tree AS (
