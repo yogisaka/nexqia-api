@@ -274,7 +274,10 @@ func itemDetailJSON(c *gin.Context, q *sqlcgen.Queries, item sqlcgen.InventoryIt
 		"non_kfa":            item.NonKfa,
 		"non_kfa_reason":     textOrNil(item.NonKfaReason),
 		"nie":                textOrNil(item.Nie),
-		"manufacturer":       textOrNil(item.Manufacturer),
+		"manufacturer_id":    uuidOrNil(item.ManufacturerID),
+		"category_id":        uuidOrNil(item.CategoryID),
+		"is_prescribable":    item.IsPrescribable,
+		"is_consumable":      item.IsConsumable,
 		"dosage_form":        textOrNil(item.DosageForm),
 		"drug_class":         textOrNil(item.DrugClass),
 		"is_oot":             item.IsOot,
@@ -466,7 +469,6 @@ type createInventoryItemRequest struct {
 	NonKfa                      *bool                 `json:"non_kfa"`
 	NonKfaReason                string                `json:"non_kfa_reason"`
 	Nie                         string                `json:"nie"`
-	Manufacturer                string                `json:"manufacturer"`
 	DosageForm                  string                `json:"dosage_form"`
 	DrugClass                   string                `json:"drug_class"`
 	IsOot                       *bool                 `json:"is_oot"`
@@ -587,8 +589,8 @@ func CreateInventoryItemHandler(c *gin.Context) {
 		ItemKind: req.ItemKind, PricingCategory: req.PricingCategory, BaseUnitID: baseUnitID,
 		KfaCode: textOrNull(req.KfaCode), KfaPovCode: textOrNull(req.KfaPovCode),
 		NonKfa: nonKfa, NonKfaReason: textOrNull(req.NonKfaReason), Nie: textOrNull(req.Nie),
-		Manufacturer: textOrNull(req.Manufacturer), DosageForm: textOrNull(req.DosageForm),
-		DrugClass: drugClass, IsOot: boolArg(req.IsOot), IsFornas: boolArg(req.IsFornas),
+		DosageForm: textOrNull(req.DosageForm),
+		DrugClass:  drugClass, IsOot: boolArg(req.IsOot), IsFornas: boolArg(req.IsFornas),
 		FornasPeriod: textOrNull(req.FornasPeriod), IsHighAlert: boolArg(req.IsHighAlert),
 		IsLasa: boolArg(req.IsLasa), LasaNote: textOrNull(req.LasaNote),
 		IsGeneric: boolArg(req.IsGeneric), HetAmount: hetAmount, HetEffectiveFrom: hetFrom,
@@ -734,7 +736,6 @@ type updateInventoryItemRequest struct {
 	NonKfa                      *bool   `json:"non_kfa"`
 	NonKfaReason                *string `json:"non_kfa_reason"`
 	Nie                         *string `json:"nie"`
-	Manufacturer                *string `json:"manufacturer"`
 	DosageForm                  *string `json:"dosage_form"`
 	DrugClass                   *string `json:"drug_class"`
 	IsOot                       *bool   `json:"is_oot"`
@@ -832,8 +833,8 @@ func UpdateInventoryItemHandler(c *gin.Context) {
 	updated, err := q.UpdateInventoryItem(c.Request.Context(), sqlcgen.UpdateInventoryItemParams{
 		Name: nargText(req.Name), KfaCode: nargText(req.KfaCode), KfaPovCode: nargText(req.KfaPovCode),
 		NonKfa: nargBool(req.NonKfa), NonKfaReason: nargText(req.NonKfaReason), Nie: nargText(req.Nie),
-		Manufacturer: nargText(req.Manufacturer), DosageForm: nargText(req.DosageForm),
-		DrugClass: nargText(req.DrugClass), IsOot: nargBool(req.IsOot), IsFornas: nargBool(req.IsFornas),
+		DosageForm: nargText(req.DosageForm),
+		DrugClass:  nargText(req.DrugClass), IsOot: nargBool(req.IsOot), IsFornas: nargBool(req.IsFornas),
 		FornasPeriod: nargText(req.FornasPeriod), IsHighAlert: nargBool(req.IsHighAlert),
 		IsLasa: nargBool(req.IsLasa), LasaNote: nargText(req.LasaNote), IsGeneric: nargBool(req.IsGeneric),
 		HetAmount: hetAmount, HetEffectiveFrom: hetFrom, MinFraction: minFraction,

@@ -15,20 +15,24 @@ SELECT u.* FROM inventory.unit u WHERE u.id = $1;
 -- name: CreateInventoryItem :one
 INSERT INTO inventory.item (
     company_id, code, name, item_kind, pricing_category, base_unit_id,
-    kfa_code, kfa_pov_code, non_kfa, non_kfa_reason, nie, manufacturer,
+    kfa_code, kfa_pov_code, non_kfa, non_kfa_reason, nie,
     dosage_form, drug_class, is_oot, is_fornas, fornas_period, is_high_alert,
     is_lasa, lasa_note, is_generic, het_amount, het_effective_from,
     min_fraction, no_crush, bud_after_open_hours,
     bud_after_reconstitution_hours, is_single_dose, storage_temp,
-    track_batch, track_expiry, track_serial, is_active, created_by, updated_by
+    track_batch, track_expiry, track_serial, is_active,
+    manufacturer_id, category_id, is_prescribable, is_consumable,
+    created_by, updated_by
 ) VALUES (
     $1, $2, $3, $4, $5, $6,
-    $7, $8, $9, $10, $11, $12,
-    $13, $14, $15, $16, $17, $18,
-    $19, $20, $21, $22, $23,
-    $24, $25, $26,
-    $27, $28, $29,
-    $30, $31, $32, $33, $34, $34
+    $7, $8, $9, $10, $11,
+    $12, $13, $14, $15, $16, $17,
+    $18, $19, $20, $21, $22,
+    $23, $24, $25,
+    $26, $27, $28,
+    $29, $30, $31, $32,
+    $33, $34, $35, $36,
+    $37, $38
 )
 RETURNING *;
 
@@ -37,15 +41,40 @@ SELECT i.* FROM inventory.item i WHERE i.id = $1 AND i.deleted_at IS NULL;
 
 -- name: ListInventoryItems :many
 SELECT i.id, i.code, i.name, i.item_kind, i.pricing_category, i.drug_class,
-       u.code AS base_unit_code, i.kfa_code, i.non_kfa, i.het_amount, i.is_active
+       u.code AS base_unit_code, i.kfa_code, i.non_kfa, i.het_amount, i.is_active,
+       i.manufacturer_id, i.category_id, i.is_prescribable, i.is_consumable
 FROM inventory.item i
 JOIN inventory.unit u ON u.id = i.base_unit_id
 WHERE i.company_id = sqlc.arg('company_id')::uuid AND i.deleted_at IS NULL
   AND (sqlc.narg('item_kind')::text IS NULL OR i.item_kind = sqlc.narg('item_kind')::text)
   AND (sqlc.narg('is_active')::boolean IS NULL OR i.is_active = sqlc.narg('is_active')::boolean)
   AND (sqlc.narg('q')::text IS NULL OR i.code ILIKE '%' || sqlc.narg('q')::text || '%' OR i.name ILIKE '%' || sqlc.narg('q')::text || '%')
+  AND (sqlc.narg('category_ids')::uuid[] IS NULL OR i.category_id = ANY(sqlc.narg('category_ids')::uuid[]))
+  AND (sqlc.narg('prescribable')::boolean IS NULL OR i.is_prescribable = sqlc.narg('prescribable')::boolean)
+  AND (sqlc.narg('consumable')::boolean IS NULL OR i.is_consumable = sqlc.narg('consumable')::boolean)
 ORDER BY i.name
 LIMIT sqlc.arg('row_limit')::integer OFFSET sqlc.arg('row_offset')::integer;
+
+-- name: CountInventoryItems :one
+SELECT COUNT(*)
+FROM inventory.item i
+WHERE i.company_id = sqlc.arg('company_id')::uuid AND i.deleted_at IS NULL
+  AND (sqlc.narg('item_kind')::text IS NULL OR i.item_kind = sqlc.narg('item_kind')::text)
+  AND (sqlc.narg('is_active')::boolean IS NULL OR i.is_active = sqlc.narg('is_active')::boolean)
+  AND (sqlc.narg('q')::text IS NULL OR i.code ILIKE '%' || sqlc.narg('q')::text || '%' OR i.name ILIKE '%' || sqlc.narg('q')::text || '%')
+  AND (sqlc.narg('category_ids')::uuid[] IS NULL OR i.category_id = ANY(sqlc.narg('category_ids')::uuid[]))
+  AND (sqlc.narg('prescribable')::boolean IS NULL OR i.is_prescribable = sqlc.narg('prescribable')::boolean)
+  AND (sqlc.narg('consumable')::boolean IS NULL OR i.is_consumable = sqlc.narg('consumable')::boolean);
+
+-- name: ListItemCategoryPath :many
+-- Rantai nama kategori dari node ke root (baris pertama = node, terakhir = root).
+WITH RECURSIVE path AS (
+    SELECT id, parent_id, name FROM inventory.category WHERE id = sqlc.arg('category_id')::uuid
+    UNION ALL
+    SELECT c.id, c.parent_id, c.name FROM inventory.category c
+      JOIN path p ON c.id = p.parent_id
+)
+SELECT name FROM path;
 
 -- name: UpdateInventoryItem :one
 UPDATE inventory.item i SET
@@ -55,7 +84,10 @@ UPDATE inventory.item i SET
     non_kfa = COALESCE(sqlc.narg('non_kfa')::boolean, i.non_kfa),
     non_kfa_reason = COALESCE(sqlc.narg('non_kfa_reason')::text, i.non_kfa_reason),
     nie = COALESCE(sqlc.narg('nie')::text, i.nie),
-    manufacturer = COALESCE(sqlc.narg('manufacturer')::text, i.manufacturer),
+    manufacturer_id = COALESCE(sqlc.narg('manufacturer_id')::uuid, i.manufacturer_id),
+    category_id = COALESCE(sqlc.narg('category_id')::uuid, i.category_id),
+    is_prescribable = COALESCE(sqlc.narg('is_prescribable')::boolean, i.is_prescribable),
+    is_consumable = COALESCE(sqlc.narg('is_consumable')::boolean, i.is_consumable),
     dosage_form = COALESCE(sqlc.narg('dosage_form')::text, i.dosage_form),
     drug_class = COALESCE(sqlc.narg('drug_class')::text, i.drug_class),
     is_oot = COALESCE(sqlc.narg('is_oot')::boolean, i.is_oot),
@@ -305,6 +337,56 @@ LIMIT 500;
 -- name: CountPendingPriceProposals :one
 SELECT count(*) FROM inventory.price_proposal
 WHERE merchant_id = $1 AND status = 'pending';
+
+-- Kelengkapan master item (spec §5.2 GET /inventory/completeness).
+-- Basis: item aktif per company.
+
+-- name: CountCompletenessNoCategory :one
+SELECT COUNT(*) FROM inventory.item i
+WHERE i.company_id = sqlc.arg('company_id')::uuid
+  AND i.deleted_at IS NULL AND i.is_active
+  AND i.category_id IS NULL;
+
+-- name: CountCompletenessNoReference :one
+-- Item aktif yang belum direferensikan merchant mana pun (merchant_item aktif).
+SELECT COUNT(*) FROM inventory.item i
+LEFT JOIN inventory.merchant_item mi ON mi.item_id = i.id AND mi.deleted_at IS NULL
+LEFT JOIN core.merchant m ON m.id = mi.merchant_id AND m.deleted_at IS NULL
+WHERE i.company_id = sqlc.arg('company_id')::uuid
+  AND i.deleted_at IS NULL AND i.is_active
+  AND mi.id IS NULL;
+
+-- name: CountCompletenessNoLocation :one
+-- Item aktif yang belum punya referensi merchant dengan lokasi default terisi.
+SELECT COUNT(*) FROM inventory.item i
+LEFT JOIN inventory.merchant_item mi
+       ON mi.item_id = i.id AND mi.deleted_at IS NULL AND mi.default_location_id IS NOT NULL
+WHERE i.company_id = sqlc.arg('company_id')::uuid
+  AND i.deleted_at IS NULL AND i.is_active
+  AND mi.id IS NULL;
+
+-- name: CountCompletenessNoKfa :one
+SELECT COUNT(*) FROM inventory.item i
+WHERE i.company_id = sqlc.arg('company_id')::uuid
+  AND i.deleted_at IS NULL AND i.is_active
+  AND i.kfa_code IS NULL;
+
+-- name: CountCompletenessNoIngredient :one
+SELECT COUNT(*) FROM inventory.item i
+LEFT JOIN inventory.item_ingredient gi ON gi.item_id = i.id
+WHERE i.company_id = sqlc.arg('company_id')::uuid
+  AND i.deleted_at IS NULL AND i.is_active
+  AND gi.item_id IS NULL;
+
+-- name: ListInventoryItemDuplicates :many
+-- Kandidat duplikat nama item (pg_trgm, ambang 0.45 — spec §5.2 D-BO-17).
+SELECT i.*
+FROM inventory.item i
+WHERE i.company_id = sqlc.arg('company_id')::uuid
+  AND i.deleted_at IS NULL
+  AND similarity(i.name, sqlc.arg('q')::text)::float4 >= 0.45
+ORDER BY similarity(i.name, sqlc.arg('q')::text)::float4 DESC
+LIMIT 10;
 
 -- name: GetRateComponentByMerchantCode :one
 SELECT * FROM core.rate_component WHERE merchant_id = $1 AND code = $2 AND deleted_at IS NULL;
