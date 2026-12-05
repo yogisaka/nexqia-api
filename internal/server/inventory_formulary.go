@@ -414,6 +414,58 @@ func UpdateFormularyHandler(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"data": formularyRowJSON(row), "meta": gin.H{}})
 }
 
+// DeleteMerchantFormularyEntryHandler godoc
+// @Summary Remove a formulary entry (soft delete entry + service item)
+// @Tags inventory
+// @Produce json
+// @Security BearerAuth
+// @Param id path string true "Merchant item UUID"
+// @Success 204 {string} integer "No Content"
+// @Failure 404 {object} apiErrorResponse
+// @Router /formulary/{id} [delete]
+func DeleteMerchantFormularyEntryHandler(c *gin.Context) {
+	id, ok := parseUUID(c.Param("id"))
+	if !ok {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid id"})
+		return
+	}
+	q := sqlcgen.New(TxFromContext(c))
+	// Load live merchant_item (same lookup as loadFormularyEntry) but with the
+	// contract 404 code: bila kosong ATAU sudah terhapus → formulary_not_found.
+	mi, err := q.GetMerchantItemByID(c.Request.Context(), id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		c.JSON(http.StatusNotFound, gin.H{"error": "formulary_not_found"})
+		return
+	}
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	if !RequirePermissionForMerchant(c, PermInventoryItemManage, mi.MerchantID) {
+		return
+	}
+	deleted, err := q.DeleteMerchantFormularyEntry(c.Request.Context(), sqlcgen.DeleteMerchantFormularyEntryParams{
+		ID: mi.ID, DeletedBy: AuthUserID(c),
+	})
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	if len(deleted) == 0 {
+		c.JSON(http.StatusNotFound, gin.H{"error": "formulary_not_found"})
+		return
+	}
+	// Soft delete the paired tariff service_item in the same request tx so the
+	// (merchant_id, code) partial unique index frees the code for re-add.
+	if _, err := q.DeleteFormularyServiceItem(c.Request.Context(), sqlcgen.DeleteFormularyServiceItemParams{
+		ID: mi.ServiceItemID, DeletedBy: AuthUserID(c),
+	}); err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	c.Status(http.StatusNoContent)
+}
+
 type setReferencePriceRequest struct {
 	Amount     string `json:"amount" binding:"required"`
 	ItemUnitID string `json:"item_unit_id" binding:"required"`

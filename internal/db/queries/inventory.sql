@@ -206,6 +206,21 @@ LEFT JOIN inventory.item_unit riu ON riu.id = mi.reference_item_unit_id
 LEFT JOIN inventory.unit ru ON ru.id = riu.unit_id
 WHERE mi.id = $1 AND mi.deleted_at IS NULL;
 
+-- Soft delete one formulary entry (plan 2026-12-05-barang-obat-fondasi-c Task 5).
+-- name: DeleteMerchantFormularyEntry :many
+UPDATE inventory.merchant_item
+SET deleted_at = now(), deleted_by = sqlc.arg('deleted_by')::uuid
+WHERE id = sqlc.arg('id')::uuid AND deleted_at IS NULL
+RETURNING id, service_item_id;
+
+-- Soft delete the tariff service_item paired with a formulary entry (same
+-- plan); deleted_by is nullable on core.service_item but always set here —
+-- chk_service_item_soft_delete requires deleted_at ⇒ deleted_by.
+-- name: DeleteFormularyServiceItem :execrows
+UPDATE core.service_item
+SET deleted_at = now(), deleted_by = sqlc.arg('deleted_by')::uuid
+WHERE id = sqlc.arg('id')::uuid AND deleted_at IS NULL;
+
 -- Formulary paged + count (spec 2026-12-05-barang-obat-fondasi §5.2/Plan E).
 -- Kolom sama dengan ListMerchantFormulary + is_prescribable/is_consumable +
 -- lokasi default (kode + nama).

@@ -452,6 +452,7 @@ func RegisterInventoryRoutes(rg *gin.RouterGroup) {
 	rg.GET("/merchants/:id/formulary", ListMerchantFormularyHandler)
 	rg.POST("/merchants/:id/formulary", AddMerchantFormularyHandler)
 	rg.PATCH("/formulary/:id", UpdateFormularyHandler)
+	rg.DELETE("/formulary/:id", DeleteMerchantFormularyEntryHandler)
 	rg.PUT("/formulary/:id/reference-price", SetFormularyReferencePriceHandler)
 	rg.GET("/price-lists/:id/margin-rules", ListMarginRulesHandler)
 	rg.PUT("/price-lists/:id/margin-rules", PutMarginRulesHandler)

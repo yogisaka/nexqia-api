@@ -280,3 +280,81 @@ func TestInventoryFormulary_RenamePropagates(t *testing.T) {
 		t.Fatalf("service item name = %v, want Paracetamol Baru", si["Name"])
 	}
 }
+
+// formDelete deletes a formulary entry via DELETE /formulary/:id.
+func formDelete(t *testing.T, router *gin.Engine, token, companyID, merchantID, entryID string) (int, map[string]any) {
+	t.Helper()
+	rec := accountRequest(router, http.MethodDelete, "/api/v1/formulary/"+entryID, token, companyID, merchantID, nil)
+	out := map[string]any{}
+	_ = json.Unmarshal(rec.Body.Bytes(), &out)
+	return rec.Code, out
+}
+
+// TestInventoryFormulary_Delete — DELETE soft-deletes the entry + its
+// service_item (204); the partial unique index then allows re-adding the SAME
+// item (new service_item, same code) and a second DELETE of the same id → 404
+// formulary_not_found (plan 2026-12-05-barang-obat-fondasi-c Task 5, migrasi
+// 000121 partial index on core.service_item).
+func TestInventoryFormulary_Delete(t *testing.T) {
+	ctx := context.Background()
+	pool := newTestPostgresPool(t, ctx)
+	redisClient := newTestRedisClient(t, ctx)
+	router := server.NewRouter(pool, redisClient, testConfig())
+
+	companyID, merchantID, token := invSeed(t, ctx, pool, router, "formdel", "081234610015")
+	tablet := invUnitID(t, ctx, pool, "tablet")
+
+	// Gate 000120: item baru wajib category_id — seed satu kategori.
+	rawCat, _ := json.Marshal(map[string]any{"name": "Kat Formdel"})
+	recCat := accountRequest(router, http.MethodPost, "/api/v1/inventory/categories", token, companyID, merchantID, rawCat)
+	catOut := map[string]any{}
+	_ = json.Unmarshal(recCat.Body.Bytes(), &catOut)
+	catID := ""
+	if data, ok := catOut["data"].(map[string]any); ok {
+		catID, _ = data["id"].(string)
+	}
+	if recCat.Code != http.StatusCreated || catID == "" {
+		t.Fatalf("seed category expected 201, got %d: %v", recCat.Code, catOut)
+	}
+
+	createStatus, createOut, itemID := invCreateItem(t, router, token, companyID, merchantID, "FRM-DEL-1", map[string]any{
+		"base_unit_id": tablet, "kfa_code": "930000018", "category_id": catID,
+	})
+	if createStatus != http.StatusCreated || itemID == "" {
+		t.Fatalf("create item expected 201, got %d: %v", createStatus, createOut)
+	}
+	_, out, entryID := formAdd(t, router, token, companyID, merchantID, itemID)
+	if entryID == "" {
+		t.Fatalf("add to formulary failed: %v", out)
+	}
+
+	// (i) DELETE entry → 204.
+	status, out := formDelete(t, router, token, companyID, merchantID, entryID)
+	if status != http.StatusNoContent {
+		t.Fatalf("delete expected 204, got %d: %v", status, out)
+	}
+
+	// (ii) Re-add the SAME item → 201 (proof the partial unique index freed
+	// the (merchant_id, code) slot; without 000121 this hits 23505).
+	status, out, newEntryID := formAdd(t, router, token, companyID, merchantID, itemID)
+	if status != http.StatusCreated {
+		t.Fatalf("re-add after delete expected 201, got %d: %v", status, out)
+	}
+	if newEntryID == "" || newEntryID == entryID {
+		t.Fatalf("re-add must create a NEW entry, got %q", newEntryID)
+	}
+	newSI, _ := out["data"].(map[string]any)["service_item_id"].(string)
+	if newSI == "" {
+		t.Fatalf("re-add missing service_item_id: %v", out)
+	}
+
+	// (iii) DELETE the SAME id again → 404 formulary_not_found (row sudah
+	// terhapus; lookup deleted_at IS NULL → ErrNoRows).
+	status, out = formDelete(t, router, token, companyID, merchantID, entryID)
+	if status != http.StatusNotFound {
+		t.Fatalf("second delete expected 404, got %d: %v", status, out)
+	}
+	if msg := invErr(out); msg != "formulary_not_found" {
+		t.Fatalf("error = %q, want formulary_not_found", msg)
+	}
+}
