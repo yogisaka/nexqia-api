@@ -219,6 +219,10 @@ func validateMaterialRequestLines(c *gin.Context, q *sqlcgen.Queries, payload []
 			respondInternalError(c, err)
 			return nil, false
 		}
+		// gate: is_consumable (spec fondasi barang §5.3)
+		if !requireConsumable(c, &item) {
+			return nil, false
+		}
 		unit, err := q.GetInventoryItemUnitByID(c.Request.Context(), unitID)
 		if errors.Is(err, pgx.ErrNoRows) || (err == nil && unit.ItemID != itemID) {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_unit", "message": "unit bukan milik item"})

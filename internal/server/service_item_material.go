@@ -195,6 +195,10 @@ func validateKitItems(c *gin.Context, q *sqlcgen.Queries, merchantID pgtype.UUID
 			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_item", "message": "item tidak ditemukan atau tidak aktif"})
 			return nil, false
 		}
+		// gate: is_consumable (spec fondasi barang §5.3)
+		if !requireConsumable(c, &item) {
+			return nil, false
+		}
 		unitID, okUnit := parseUUID(it.UnitID)
 		if !okUnit {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_unit", "message": "unit_id wajib UUID"})

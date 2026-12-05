@@ -150,6 +150,19 @@ func AddProcedureMaterialHandler(c *gin.Context) {
 		factorMilli = f
 		itemUnitID = iu.ID
 	}
+	// gate: is_consumable (spec fondasi barang §5.3)
+	gateItem, err := q.GetInventoryItemByID(ctx, itemID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_item", "message": "item tidak ditemukan atau tidak aktif"})
+			return
+		}
+		respondInternalError(c, err)
+		return
+	}
+	if !requireConsumable(c, &gateItem) {
+		return
+	}
 	qtyBase := new(big.Int).Div(
 		new(big.Int).Mul(big.NewInt(qtyMilli), big.NewInt(factorMilli)),
 		big.NewInt(1000),
