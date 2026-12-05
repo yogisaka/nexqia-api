@@ -430,6 +430,12 @@ func RegisterInventoryRoutes(rg *gin.RouterGroup) {
 	rg.POST("/merchants/:id/price-proposals/refresh", RefreshPriceProposalsHandler)
 	rg.POST("/price-proposals/:id/approve", ApprovePriceProposalHandler)
 	rg.POST("/price-proposals/:id/reject", RejectPriceProposalHandler)
+	rg.GET("/inventory/categories", ListInventoryCategoriesHandler)
+	rg.POST("/inventory/categories", CreateInventoryCategoryHandler)
+	rg.PATCH("/inventory/categories/:id", UpdateInventoryCategoryHandler)
+	rg.DELETE("/inventory/categories/:id", DeleteInventoryCategoryHandler)
+	rg.GET("/inventory/manufacturers", ListInventoryManufacturersHandler)
+	rg.POST("/inventory/manufacturers", CreateInventoryManufacturerHandler)
 }
 
 // ListInventoryUnitsHandler godoc
