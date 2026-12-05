@@ -741,6 +741,7 @@ func boolArg(b *bool) bool {
 // @Param q query string false "Filter by code or name"
 // @Param item_kind query string false "Filter by item kind"
 // @Param is_active query bool false "Filter by active flag"
+// @Param uncategorized query bool false "Only items without a category"
 // @Param limit query int false "Page size (max 200)"
 // @Param offset query int false "Page offset"
 // @Success 200 {object} apiResponse
@@ -778,6 +779,13 @@ func ListInventoryItemsHandler(c *gin.Context) {
 	case "false":
 		consumable = pgtype.Bool{Bool: false, Valid: true}
 	}
+	var uncategorized pgtype.Bool
+	switch c.Query("uncategorized") {
+	case "true":
+		uncategorized = pgtype.Bool{Bool: true, Valid: true}
+	case "false":
+		uncategorized = pgtype.Bool{Bool: false, Valid: true}
+	}
 	// category_id filter expands to the category itself plus its descendants.
 	qry := sqlcgen.New(TxFromContext(c))
 	var categoryIDs []pgtype.UUID
@@ -797,11 +805,13 @@ func ListInventoryItemsHandler(c *gin.Context) {
 	filter := sqlcgen.ListInventoryItemsParams{
 		CompanyID: AuthCompanyID(c), ItemKind: itemKind, IsActive: isActive, Q: q,
 		CategoryIds: categoryIDs, Prescribable: prescribable, Consumable: consumable,
+		Uncategorized: uncategorized,
 	}
 	items, err := qry.ListInventoryItems(c.Request.Context(), sqlcgen.ListInventoryItemsParams{
 		CompanyID: filter.CompanyID, ItemKind: filter.ItemKind, IsActive: filter.IsActive, Q: filter.Q,
 		CategoryIds: filter.CategoryIds, Prescribable: filter.Prescribable, Consumable: filter.Consumable,
-		RowOffset: offset, RowLimit: limit,
+		Uncategorized: filter.Uncategorized,
+		RowOffset:     offset, RowLimit: limit,
 	})
 	if err != nil {
 		respondInternalError(c, err)
@@ -810,6 +820,7 @@ func ListInventoryItemsHandler(c *gin.Context) {
 	total, err := qry.CountInventoryItems(c.Request.Context(), sqlcgen.CountInventoryItemsParams{
 		CompanyID: filter.CompanyID, ItemKind: filter.ItemKind, IsActive: filter.IsActive, Q: filter.Q,
 		CategoryIds: filter.CategoryIds, Prescribable: filter.Prescribable, Consumable: filter.Consumable,
+		Uncategorized: filter.Uncategorized,
 	})
 	if err != nil {
 		respondInternalError(c, err)

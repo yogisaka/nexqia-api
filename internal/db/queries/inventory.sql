@@ -52,6 +52,7 @@ WHERE i.company_id = sqlc.arg('company_id')::uuid AND i.deleted_at IS NULL
   AND (sqlc.narg('category_ids')::uuid[] IS NULL OR i.category_id = ANY(sqlc.narg('category_ids')::uuid[]))
   AND (sqlc.narg('prescribable')::boolean IS NULL OR i.is_prescribable = sqlc.narg('prescribable')::boolean)
   AND (sqlc.narg('consumable')::boolean IS NULL OR i.is_consumable = sqlc.narg('consumable')::boolean)
+  AND (sqlc.narg('uncategorized')::boolean IS NOT TRUE OR i.category_id IS NULL)
 ORDER BY i.name
 LIMIT sqlc.arg('row_limit')::integer OFFSET sqlc.arg('row_offset')::integer;
 
@@ -64,7 +65,8 @@ WHERE i.company_id = sqlc.arg('company_id')::uuid AND i.deleted_at IS NULL
   AND (sqlc.narg('q')::text IS NULL OR i.code ILIKE '%' || sqlc.narg('q')::text || '%' OR i.name ILIKE '%' || sqlc.narg('q')::text || '%')
   AND (sqlc.narg('category_ids')::uuid[] IS NULL OR i.category_id = ANY(sqlc.narg('category_ids')::uuid[]))
   AND (sqlc.narg('prescribable')::boolean IS NULL OR i.is_prescribable = sqlc.narg('prescribable')::boolean)
-  AND (sqlc.narg('consumable')::boolean IS NULL OR i.is_consumable = sqlc.narg('consumable')::boolean);
+  AND (sqlc.narg('consumable')::boolean IS NULL OR i.is_consumable = sqlc.narg('consumable')::boolean)
+  AND (sqlc.narg('uncategorized')::boolean IS NOT TRUE OR i.category_id IS NULL);
 
 -- name: ListItemCategoryPath :many
 -- Rantai nama kategori dari node ke root (baris pertama = node, terakhir = root).

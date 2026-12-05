@@ -537,6 +537,27 @@ func TestInventoryItem_FiltersAndTotal(t *testing.T) {
 		t.Fatalf("prescribable rows = %v, want only the drug", list["data"])
 	}
 
+	// ?uncategorized=true keeps only items without category_id. The API
+	// rejects category-less creates (category_required), so seed one row
+	// directly (same pattern as other server tests).
+	var noCatID string
+	if err := pool.QueryRow(ctx, `INSERT INTO inventory.item (company_id, code, name, item_kind, pricing_category, base_unit_id) VALUES ($1, 'INV-FLT-NC', 'Tanpa Kategori', 'material', 'bmhp', $2) RETURNING id`, companyID, tablet).Scan(&noCatID); err != nil {
+		t.Fatalf("seed uncategorized item: %v", err)
+	}
+	rec = accountRequest(router, http.MethodGet, "/api/v1/inventory/items?uncategorized=true", token, companyID, merchantID, nil)
+	list = map[string]any{}
+	_ = json.Unmarshal(rec.Body.Bytes(), &list)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("uncategorized expected 200, got %d: %v", rec.Code, list)
+	}
+	meta, _ = list["meta"].(map[string]any)
+	if meta["total"] != float64(1) {
+		t.Fatalf("uncategorized meta.total = %v, want 1", meta["total"])
+	}
+	if row, _ := list["data"].([]any); len(row) != 1 || row[0].(map[string]any)["id"] != noCatID {
+		t.Fatalf("uncategorized rows = %v, want only %s", list["data"], noCatID)
+	}
+
 	// Create without category_id → 400 category_required.
 	status, out, _ = invCreateItem(t, router, token, companyID, merchantID, "INV-FLT-3", map[string]any{
 		"base_unit_id": tablet, "kfa_code": "930000062",
