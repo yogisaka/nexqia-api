@@ -114,7 +114,10 @@ func formularyRowJSON(row sqlcgen.GetMerchantFormularyRowRow) gin.H {
 // @Security BearerAuth
 // @Param id path string true "Merchant UUID"
 // @Param q query string false "Filter by item code or name"
-// @Param active query bool false "Filter by is_active"
+// @Param default_location_id query string false "Filter by default location UUID"
+// @Param is_active query bool false "Filter by is_active (alias: active)"
+// @Param limit query int false "Page size (default 1000 when absent)"
+// @Param offset query int false "Page offset"
 // @Success 200 {object} apiResponse
 // @Router /merchants/{id}/formulary [get]
 func ListMerchantFormularyHandler(c *gin.Context) {
@@ -130,16 +133,48 @@ func ListMerchantFormularyHandler(c *gin.Context) {
 	if v := c.Query("q"); v != "" {
 		qFilter = pgtype.Text{String: v, Valid: true}
 	}
+	var locationFilter pgtype.UUID
+	if v := c.Query("default_location_id"); v != "" {
+		id, okID := parseUUID(v)
+		if !okID {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid default_location_id"})
+			return
+		}
+		locationFilter = id
+	}
+	// is_active dan alias lama active (FE lama inventoryApi.ts mengirim
+	// active — dipetakan sama; alias dihapus saat Plan C mengganti FE).
 	var active pgtype.Bool
-	switch c.Query("active") {
+	switch c.Query("is_active") {
 	case "true":
 		active = pgtype.Bool{Bool: true, Valid: true}
 	case "false":
 		active = pgtype.Bool{Bool: false, Valid: true}
+	default:
+		switch c.Query("active") {
+		case "true":
+			active = pgtype.Bool{Bool: true, Valid: true}
+		case "false":
+			active = pgtype.Bool{Bool: false, Valid: true}
+		}
+	}
+	// FE lama fetchAllPages tanpa limit → default tinggi 1000 agar tidak
+	// terpotong default paginasi 50 (params.go).
+	limit, offset := paginationParams(c)
+	if c.Query("limit") == "" {
+		limit = 1000
 	}
 	q := sqlcgen.New(TxFromContext(c))
-	rows, err := q.ListMerchantFormulary(c.Request.Context(), sqlcgen.ListMerchantFormularyParams{
-		MerchantID: merchantID, Q: qFilter, IsActive: active,
+	rows, err := q.ListMerchantFormularyPaged(c.Request.Context(), sqlcgen.ListMerchantFormularyPagedParams{
+		MerchantID: merchantID, Q: qFilter, DefaultLocationID: locationFilter,
+		IsActive: active, RowOffset: offset, RowLimit: limit,
+	})
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	total, err := q.CountMerchantFormulary(c.Request.Context(), sqlcgen.CountMerchantFormularyParams{
+		MerchantID: merchantID, Q: qFilter, DefaultLocationID: locationFilter, IsActive: active,
 	})
 	if err != nil {
 		respondInternalError(c, err)
@@ -147,9 +182,31 @@ func ListMerchantFormularyHandler(c *gin.Context) {
 	}
 	data := make([]gin.H, 0, len(rows))
 	for _, r := range rows {
-		data = append(data, formularyRowJSON(sqlcgen.GetMerchantFormularyRowRow(r)))
+		data = append(data, formularyPagedRowJSON(r))
 	}
-	c.JSON(http.StatusOK, gin.H{"data": data, "meta": gin.H{}})
+	c.JSON(http.StatusOK, gin.H{"data": data, "meta": gin.H{"limit": limit, "offset": offset, "total": total}})
+}
+
+// formularyPagedRowJSON renders one paged formulary row: same shape as
+// formularyRowJSON plus the compatibility keys code / is_prescribable /
+// is_consumable and the default location snapshot.
+func formularyPagedRowJSON(row sqlcgen.ListMerchantFormularyPagedRow) gin.H {
+	out := formularyRowJSON(sqlcgen.GetMerchantFormularyRowRow{
+		ID: row.ID, ServiceItemID: row.ServiceItemID,
+		DefaultLocationID: row.DefaultLocationID, IsActive: row.IsActive,
+		ReferenceAmount:     row.ReferenceAmount,
+		ReferenceItemUnitID: row.ReferenceItemUnitID,
+		ReferenceFactor:     row.ReferenceFactor,
+		ReferenceUpdatedAt:  row.ReferenceUpdatedAt, RowVersion: row.RowVersion,
+		ItemID: row.ItemID, ItemCode: row.ItemCode, ItemName: row.ItemName,
+		ItemKind: row.ItemKind, ItemPricingCategory: row.ItemPricingCategory,
+		ItemDrugClass: row.ItemDrugClass, ItemHetAmount: row.ItemHetAmount,
+		BaseUnitCode: row.BaseUnitCode, ReferenceUnitCode: row.ReferenceUnitCode,
+	})
+	out["code"] = row.ItemCode
+	out["is_prescribable"] = row.IsPrescribable
+	out["is_consumable"] = row.IsConsumable
+	return out
 }
 
 type addMerchantFormularyRequest struct {
