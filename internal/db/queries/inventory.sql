@@ -348,13 +348,12 @@ WHERE i.company_id = sqlc.arg('company_id')::uuid
   AND i.category_id IS NULL;
 
 -- name: CountCompletenessNoReference :one
--- Item aktif yang belum direferensikan merchant mana pun (merchant_item aktif).
-SELECT COUNT(*) FROM inventory.item i
-LEFT JOIN inventory.merchant_item mi ON mi.item_id = i.id AND mi.deleted_at IS NULL
-LEFT JOIN core.merchant m ON m.id = mi.merchant_id AND m.deleted_at IS NULL
-WHERE i.company_id = sqlc.arg('company_id')::uuid
-  AND i.deleted_at IS NULL AND i.is_active
-  AND mi.id IS NULL;
+-- merchant_item aktif milik merchant company yang belum punya harga referensi.
+SELECT COUNT(*) FROM inventory.merchant_item mi
+JOIN core.merchant m ON m.id = mi.merchant_id
+     AND m.deleted_at IS NULL AND m.company_id = sqlc.arg('company_id')::uuid
+WHERE mi.deleted_at IS NULL
+  AND mi.reference_amount IS NULL;
 
 -- name: CountCompletenessNoLocation :one
 -- Item aktif yang belum punya referensi merchant dengan lokasi default terisi.
@@ -369,18 +368,20 @@ WHERE i.company_id = sqlc.arg('company_id')::uuid
 SELECT COUNT(*) FROM inventory.item i
 WHERE i.company_id = sqlc.arg('company_id')::uuid
   AND i.deleted_at IS NULL AND i.is_active
-  AND i.kfa_code IS NULL;
+  AND i.item_kind IN ('drug','vaccine')
+  AND i.kfa_code IS NULL AND i.non_kfa = false;
 
 -- name: CountCompletenessNoIngredient :one
 SELECT COUNT(*) FROM inventory.item i
 LEFT JOIN inventory.item_ingredient gi ON gi.item_id = i.id
 WHERE i.company_id = sqlc.arg('company_id')::uuid
   AND i.deleted_at IS NULL AND i.is_active
+  AND i.item_kind IN ('drug','vaccine')
   AND gi.item_id IS NULL;
 
 -- name: ListInventoryItemDuplicates :many
 -- Kandidat duplikat nama item (pg_trgm, ambang 0.45 — spec §5.2 D-BO-17).
-SELECT i.*
+SELECT i.*, similarity(i.name, sqlc.arg('q')::text)::float4 AS similarity
 FROM inventory.item i
 WHERE i.company_id = sqlc.arg('company_id')::uuid
   AND i.deleted_at IS NULL
