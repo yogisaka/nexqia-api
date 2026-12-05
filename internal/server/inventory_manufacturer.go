@@ -77,7 +77,7 @@ func CreateInventoryManufacturerHandler(c *gin.Context) {
 		if respondItemError(c, err, "manufacturer_exists") {
 			return
 		}
-		c.JSON(http.StatusConflict, gin.H{"error": "conflict"})
+		respondInternalError(c, err)
 		return
 	}
 	c.JSON(http.StatusCreated, gin.H{"data": gin.H{

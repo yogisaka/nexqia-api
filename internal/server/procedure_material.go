@@ -160,6 +160,10 @@ func AddProcedureMaterialHandler(c *gin.Context) {
 		respondInternalError(c, err)
 		return
 	}
+	if !gateItem.IsActive {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_item", "message": "item tidak ditemukan atau tidak aktif"})
+		return
+	}
 	if !requireConsumable(c, &gateItem) {
 		return
 	}

@@ -117,6 +117,14 @@ func ListInventoryCategoriesHandler(c *gin.Context) {
 	q := sqlcgen.New(TxFromContext(c))
 	rows, err := q.ListInventoryCategories(c.Request.Context(), sqlcgen.ListInventoryCategoriesParams{
 		CompanyID: AuthCompanyID(c), Q: qFilter, ParentID: parentFilter,
+		RowLimit: limit, RowOffset: offset,
+	})
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	total, err := q.CountInventoryCategories(c.Request.Context(), sqlcgen.CountInventoryCategoriesParams{
+		CompanyID: AuthCompanyID(c), Q: qFilter, ParentID: parentFilter,
 	})
 	if err != nil {
 		respondInternalError(c, err)
@@ -127,7 +135,7 @@ func ListInventoryCategoriesHandler(c *gin.Context) {
 		data = append(data, categoryJSON(row))
 	}
 	c.JSON(http.StatusOK, gin.H{"data": data, "meta": gin.H{
-		"limit": limit, "offset": offset, "total": len(data),
+		"limit": limit, "offset": offset, "total": total,
 	}})
 }
 

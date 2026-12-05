@@ -9,4 +9,5 @@ ALTER TABLE inventory.item
 ALTER TABLE inventory.item RENAME COLUMN manufacturer_text TO manufacturer;
 DROP TABLE IF EXISTS inventory.manufacturer;
 DROP TABLE IF EXISTS inventory.category;
+DROP FUNCTION IF EXISTS inventory.trg_category_parent_check();
 COMMIT;

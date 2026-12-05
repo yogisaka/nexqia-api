@@ -23,7 +23,15 @@ SELECT c.id, c.company_id, c.parent_id, c.name, c.description,
  WHERE c.company_id = sqlc.arg('company_id')::uuid AND c.deleted_at IS NULL
    AND (sqlc.narg('q')::text IS NULL OR c.name ILIKE '%' || sqlc.narg('q')::text || '%')
    AND (sqlc.narg('parent_id')::uuid IS NULL OR c.parent_id = sqlc.narg('parent_id')::uuid)
- ORDER BY c.name;
+ ORDER BY c.name
+ LIMIT sqlc.arg('row_limit')::integer OFFSET sqlc.arg('row_offset')::integer;
+
+-- name: CountInventoryCategories :one
+SELECT COUNT(*)
+  FROM inventory.category c
+ WHERE c.company_id = sqlc.arg('company_id')::uuid AND c.deleted_at IS NULL
+   AND (sqlc.narg('q')::text IS NULL OR c.name ILIKE '%' || sqlc.narg('q')::text || '%')
+   AND (sqlc.narg('parent_id')::uuid IS NULL OR c.parent_id = sqlc.narg('parent_id')::uuid);
 
 -- name: GetInventoryCategoryByID :one
 SELECT * FROM inventory.category WHERE id = $1 AND deleted_at IS NULL;
