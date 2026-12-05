@@ -391,3 +391,224 @@ func TestInventoryItem_RequiresPermission(t *testing.T) {
 		t.Fatalf("GET without permission expected 403, got %d: %s", rec.Code, rec.Body.String())
 	}
 }
+
+// TestInventoryItem_GateBackfill — D-BO-05b defaults: the migration backfill
+// only touches pre-existing rows, so this test proves the new-item path —
+// every item_kind is created with is_prescribable/is_consumable DEFAULT false
+// (000120:97-98) and PATCH accepts true for both flags per kind.
+func TestInventoryItem_GateBackfill(t *testing.T) {
+	ctx := context.Background()
+	pool := newTestPostgresPool(t, ctx)
+	redisClient := newTestRedisClient(t, ctx)
+	router := server.NewRouter(pool, redisClient, testConfig())
+
+	companyID, merchantID, token := invSeed(t, ctx, pool, router, "backfill", "081234610013")
+	tablet := invUnitID(t, ctx, pool, "tablet")
+
+	status, out, catID := func() (int, map[string]any, string) {
+		raw, _ := json.Marshal(map[string]any{"name": "Kat Backfill"})
+		rec := accountRequest(router, http.MethodPost, "/api/v1/inventory/categories", token, companyID, merchantID, raw)
+		m := map[string]any{}
+		_ = json.Unmarshal(rec.Body.Bytes(), &m)
+		id := ""
+		if data, ok := m["data"].(map[string]any); ok {
+			id, _ = data["id"].(string)
+		}
+		return rec.Code, m, id
+	}()
+	if status != http.StatusCreated || catID == "" {
+		t.Fatalf("seed category expected 201, got %d: %v", status, out)
+	}
+
+	// Per-kind create payloads that satisfy chk_item_kfa/chk_item_drug_class
+	// (000067:58-59, 94-96): drug/vaccine/medical_device need kfa_code,
+	// drug/vaccine need drug_class.
+	kinds := []struct {
+		kind  string
+		extra map[string]any
+	}{
+		{"drug", map[string]any{"item_kind": "drug", "pricing_category": "generic", "drug_class": "keras", "kfa_code": "930000051"}},
+		{"vaccine", map[string]any{"item_kind": "vaccine", "pricing_category": "vaccine", "drug_class": "keras", "kfa_code": "930000052"}},
+		{"medical_device", map[string]any{"item_kind": "medical_device", "pricing_category": "medical_device", "drug_class": "", "kfa_code": "930000053"}},
+		{"material", map[string]any{"item_kind": "material", "pricing_category": "bmhp", "drug_class": ""}},
+		{"reagent", map[string]any{"item_kind": "reagent", "pricing_category": "other", "drug_class": ""}},
+		{"general", map[string]any{"item_kind": "general", "pricing_category": "other", "drug_class": ""}},
+	}
+	for _, k := range kinds {
+		extra := map[string]any{"base_unit_id": tablet, "category_id": catID}
+		for key, val := range k.extra {
+			extra[key] = val
+		}
+		code := "INV-BF-" + k.kind
+		status, out, itemID := invCreateItem(t, router, token, companyID, merchantID, code, extra)
+		if status != http.StatusCreated {
+			t.Fatalf("%s create expected 201, got %d: %v", k.kind, status, out)
+		}
+		status, out = invGet(t, router, token, companyID, merchantID, itemID)
+		data := invDetail(t, status, out, http.StatusOK)
+		if data["is_prescribable"] != false || data["is_consumable"] != false {
+			t.Fatalf("%s defaults = prescribable %v / consumable %v, want false/false", k.kind, data["is_prescribable"], data["is_consumable"])
+		}
+		// PATCH accepts true for both flags (row_version is 1 after create).
+		raw, _ := json.Marshal(map[string]any{"is_prescribable": true, "is_consumable": true, "row_version": 1})
+		rec := accountRequest(router, http.MethodPatch, "/api/v1/inventory/items/"+itemID, token, companyID, merchantID, raw)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s patch expected 200, got %d: %s", k.kind, rec.Code, rec.Body.String())
+		}
+		patched := map[string]any{}
+		_ = json.Unmarshal(rec.Body.Bytes(), &patched)
+		pd := invDetail(t, http.StatusOK, patched, http.StatusOK)
+		if pd["is_prescribable"] != true || pd["is_consumable"] != true {
+			t.Fatalf("%s after patch = prescribable %v / consumable %v, want true/true", k.kind, pd["is_prescribable"], pd["is_consumable"])
+		}
+	}
+}
+
+// TestInventoryItem_FiltersAndTotal — category_id expands to descendants
+// (root filter returns items in the child), meta.total matches, prescribable
+// filter keeps Rx items only, category_id is mandatory on create, and the
+// detail renders category_path "Root › Anak".
+func TestInventoryItem_FiltersAndTotal(t *testing.T) {
+	ctx := context.Background()
+	pool := newTestPostgresPool(t, ctx)
+	redisClient := newTestRedisClient(t, ctx)
+	router := server.NewRouter(pool, redisClient, testConfig())
+
+	companyID, merchantID, token := invSeed(t, ctx, pool, router, "filters", "081234610014")
+	tablet := invUnitID(t, ctx, pool, "tablet")
+
+	catPost := func(body map[string]any) string {
+		t.Helper()
+		raw, _ := json.Marshal(body)
+		rec := accountRequest(router, http.MethodPost, "/api/v1/inventory/categories", token, companyID, merchantID, raw)
+		m := map[string]any{}
+		_ = json.Unmarshal(rec.Body.Bytes(), &m)
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("seed category = %d: %s", rec.Code, rec.Body.String())
+		}
+		return m["data"].(map[string]any)["id"].(string)
+	}
+	rootID := catPost(map[string]any{"name": "Root Fil"})
+	childID := catPost(map[string]any{"name": "Anak Fil", "parent_id": rootID})
+
+	// Rx item in the child category + a non-prescribable material in the child.
+	status, out, drugID := invCreateItem(t, router, token, companyID, merchantID, "INV-FLT-1", map[string]any{
+		"base_unit_id": tablet, "kfa_code": "930000061", "category_id": childID, "is_prescribable": true,
+	})
+	if status != http.StatusCreated {
+		t.Fatalf("drug create expected 201, got %d: %v", status, out)
+	}
+	status, out, matID := invCreateItem(t, router, token, companyID, merchantID, "INV-FLT-2", map[string]any{
+		"item_kind": "material", "pricing_category": "bmhp", "drug_class": "", "base_unit_id": tablet, "category_id": childID,
+	})
+	if status != http.StatusCreated {
+		t.Fatalf("material create expected 201, got %d: %v", status, out)
+	}
+
+	// ?category_id=<root> includes the child's items; meta.total = 2.
+	rec := accountRequest(router, http.MethodGet, "/api/v1/inventory/items?category_id="+rootID, token, companyID, merchantID, nil)
+	list := map[string]any{}
+	_ = json.Unmarshal(rec.Body.Bytes(), &list)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("list expected 200, got %d: %v", rec.Code, list)
+	}
+	meta, _ := list["meta"].(map[string]any)
+	if meta["total"] != float64(2) {
+		t.Fatalf("meta.total = %v, want 2 (list %v)", meta["total"], list["data"])
+	}
+	seen := map[string]bool{}
+	rows, _ := list["data"].([]any)
+	for _, r := range rows {
+		seen[r.(map[string]any)["id"].(string)] = true
+	}
+	if !seen[drugID] || !seen[matID] || len(seen) != 2 {
+		t.Fatalf("list ids = %v, want both child items", seen)
+	}
+
+	// ?prescribable=true keeps only the Rx item.
+	rec = accountRequest(router, http.MethodGet, "/api/v1/inventory/items?prescribable=true", token, companyID, merchantID, nil)
+	list = map[string]any{}
+	_ = json.Unmarshal(rec.Body.Bytes(), &list)
+	meta, _ = list["meta"].(map[string]any)
+	if meta["total"] != float64(1) {
+		t.Fatalf("prescribable total = %v, want 1", meta["total"])
+	}
+	if row, _ := list["data"].([]any); len(row) != 1 || row[0].(map[string]any)["id"] != drugID {
+		t.Fatalf("prescribable rows = %v, want only the drug", list["data"])
+	}
+
+	// Create without category_id → 400 category_required.
+	status, out, _ = invCreateItem(t, router, token, companyID, merchantID, "INV-FLT-3", map[string]any{
+		"base_unit_id": tablet, "kfa_code": "930000062",
+	})
+	if status != http.StatusBadRequest {
+		t.Fatalf("no-category create expected 400, got %d: %v", status, out)
+	}
+	if msg := invErr(out); msg != "category_required" {
+		t.Fatalf("error = %q, want category_required", msg)
+	}
+
+	// category_path in the detail joins the ancestor names with " › ".
+	status, out = invGet(t, router, token, companyID, merchantID, drugID)
+	data := invDetail(t, status, out, http.StatusOK)
+	if data["category_path"] != "Root Fil › Anak Fil" {
+		t.Fatalf("category_path = %v, want %q", data["category_path"], "Root Fil › Anak Fil")
+	}
+}
+
+// TestInventoryItem_Duplicates — pg_trgm duplicate candidates: the created
+// item is returned with similarity >= 0.45 (spec D-BO-17), and q shorter
+// than 3 characters → 400.
+func TestInventoryItem_Duplicates(t *testing.T) {
+	ctx := context.Background()
+	pool := newTestPostgresPool(t, ctx)
+	redisClient := newTestRedisClient(t, ctx)
+	router := server.NewRouter(pool, redisClient, testConfig())
+
+	companyID, merchantID, token := invSeed(t, ctx, pool, router, "dup", "081234610015")
+	tablet := invUnitID(t, ctx, pool, "tablet")
+
+	rawCat, _ := json.Marshal(map[string]any{"name": "Kat Dup"})
+	recCat := accountRequest(router, http.MethodPost, "/api/v1/inventory/categories", token, companyID, merchantID, rawCat)
+	catOut := map[string]any{}
+	_ = json.Unmarshal(recCat.Body.Bytes(), &catOut)
+	catID := catOut["data"].(map[string]any)["id"].(string)
+
+	status, out, itemID := invCreateItem(t, router, token, companyID, merchantID, "INV-DUP-1", map[string]any{
+		"base_unit_id": tablet, "kfa_code": "930000071", "name": "Paracetamol 500 mg Tablet", "category_id": catID,
+	})
+	if status != http.StatusCreated {
+		t.Fatalf("create expected 201, got %d: %v", status, out)
+	}
+
+	rec := accountRequest(router, http.MethodGet, "/api/v1/inventory/duplicates?q=Paracetamol%20500", token, companyID, merchantID, nil)
+	list := map[string]any{}
+	_ = json.Unmarshal(rec.Body.Bytes(), &list)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("duplicates expected 200, got %d: %v", rec.Code, list)
+	}
+	rows, _ := list["data"].([]any)
+	var found bool
+	for _, r := range rows {
+		row := r.(map[string]any)
+		if row["id"] == itemID {
+			if sim, _ := row["similarity"].(float64); sim >= 0.45 {
+				found = true
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("item %s not in duplicates with similarity >= 0.45: %v", itemID, list["data"])
+	}
+
+	// 2-character q → 400 invalid_request.
+	rec = accountRequest(router, http.MethodGet, "/api/v1/inventory/duplicates?q=ab", token, companyID, merchantID, nil)
+	short := map[string]any{}
+	_ = json.Unmarshal(rec.Body.Bytes(), &short)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("q=ab expected 400, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if msg := invErr(short); msg != "invalid_request" {
+		t.Fatalf("error = %q, want invalid_request", msg)
+	}
+}

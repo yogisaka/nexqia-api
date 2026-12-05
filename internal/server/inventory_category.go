@@ -43,12 +43,22 @@ func guardCategoryParent(c *gin.Context, q *sqlcgen.Queries, self *pgtype.UUID, 
 		c.JSON(http.StatusBadRequest, gin.H{"error": "category_cycle"})
 		return pgtype.UUID{}, false
 	}
-	if _, err := q.GetInventoryCategoryByID(c.Request.Context(), parentID); err != nil {
+	parent, err := q.GetInventoryCategoryByID(c.Request.Context(), parentID)
+	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			c.JSON(http.StatusNotFound, gin.H{"error": "parent_not_found"})
 			return pgtype.UUID{}, false
 		}
 		respondInternalError(c, err)
+		return pgtype.UUID{}, false
+	}
+	// Conformance fix (plan 2026-12-05-barang-obat-fondasi-a Task 3 baris 155):
+	// the lookup is RLS-scoped only, and the integration/runtime pool role is
+	// the table owner (RLS bypassed) — enforce the same-company rule here so a
+	// cross-company parent answers 404 parent_not_found instead of reaching
+	// the trg_category_parent_check trigger (23514 → 500).
+	if parent.CompanyID != AuthCompanyID(c) {
+		c.JSON(http.StatusNotFound, gin.H{"error": "parent_not_found"})
 		return pgtype.UUID{}, false
 	}
 	if self != nil {
