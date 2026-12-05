@@ -83,7 +83,7 @@ WITH RECURSIVE walk(cat_id, parent_id, lvl) AS (
        AND w.lvl + 1 <= array_length(sqlc.arg('path_names')::text[], 1)
        AND c.name = (sqlc.arg('path_names')::text[])[w.lvl + 1]
 )
-SELECT (MAX(cat_id) FILTER (WHERE lvl = array_length(sqlc.arg('path_names')::text[], 1)))::uuid AS id
+SELECT (array_agg(cat_id) FILTER (WHERE lvl = array_length(sqlc.arg('path_names')::text[], 1)))[1]::uuid AS id
   FROM walk;
 
 -- name: ListCategoryDescendants :many

@@ -259,7 +259,7 @@ SELECT i.code, i.name, i.item_kind,
           FROM cat_path cp
          WHERE cp.node_id = i.category_id) AS category_path,
        u.code AS base_unit_code,
-       (SELECT string_agg(u2.code || ':' || iu.factor::text, ';' ORDER BY iu.factor)
+       (SELECT string_agg(u2.code || ':' || trim(to_char(iu.factor, 'FM990.999'), '.'), ';' ORDER BY iu.factor)
           FROM inventory.item_unit iu
           JOIN inventory.unit u2 ON u2.id = iu.unit_id
          WHERE iu.item_id = i.id AND iu.is_active) AS packages,
