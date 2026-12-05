@@ -597,7 +597,7 @@ type listPriceProposalsParams struct {
 // @Produce json
 // @Security BearerAuth
 // @Param id path string true "Merchant UUID"
-// @Param status query string false "Filter by status (default pending)"
+// @Param status query string false "Filter by status (default pending; all = semua status)"
 // @Param price_list_id query string false "Filter by price list"
 // @Success 200 {object} apiResponse
 // @Router /merchants/{id}/price-proposals [get]
@@ -612,7 +612,12 @@ func ListPriceProposalsHandler(c *gin.Context) {
 	}
 	params := listPriceProposalsParams{MerchantID: merchantID, Status: pgtype.Text{String: "pending", Valid: true}}
 	if v := c.Query("status"); v != "" {
-		params.Status = pgtype.Text{String: v, Valid: true}
+		if v == "all" {
+			// Filter narg status → NULL: semua status (chip "Semua" FE).
+			params.Status = pgtype.Text{}
+		} else {
+			params.Status = pgtype.Text{String: v, Valid: true}
+		}
 	}
 	if v := c.Query("price_list_id"); v != "" {
 		id, okID := parseUUID(v)

@@ -62,7 +62,21 @@ func ipSetup(t *testing.T, label, phone string, itemExtra map[string]any) *ipEnv
 
 	ipKfaSeq++
 	code := "IP-" + strings.ToUpper(label)
-	extra := map[string]any{"base_unit_id": tablet, "kfa_code": fmt.Sprintf("%d", ipKfaSeq)}
+
+	// Gate 000120: item baru wajib category_id — seed satu kategori.
+	rawCat, _ := json.Marshal(map[string]any{"name": "Kat " + strings.ToUpper(label)})
+	recCat := accountRequest(router, http.MethodPost, "/api/v1/inventory/categories", token, companyID, merchantID, rawCat)
+	catOut := map[string]any{}
+	_ = json.Unmarshal(recCat.Body.Bytes(), &catOut)
+	catID := ""
+	if data, ok := catOut["data"].(map[string]any); ok {
+		catID, _ = data["id"].(string)
+	}
+	if recCat.Code != http.StatusCreated || catID == "" {
+		t.Fatalf("seed category expected 201, got %d: %v", recCat.Code, catOut)
+	}
+
+	extra := map[string]any{"base_unit_id": tablet, "kfa_code": fmt.Sprintf("%d", ipKfaSeq), "category_id": catID}
 	for k, v := range itemExtra {
 		extra[k] = v
 	}
@@ -428,5 +442,52 @@ func TestInventoryPricing_RejectAndPermission(t *testing.T) {
 		out403 := map[string]any{}
 		_ = json.Unmarshal(rec.Body.Bytes(), &out403)
 		t.Fatalf("list without permission = %d, want 403: %v", rec.Code, out403)
+	}
+}
+
+// TestInventoryPricing_StatusAllChip — status=all mengembalikan proposal
+// semua status (pending/approved/rejected), tanpa param hanya pending
+// (chip "Semua" FE; filter narg NULL).
+func TestInventoryPricing_StatusAllChip(t *testing.T) {
+	e := ipSetup(t, "allchip", "081234620008", nil)
+	if status, out := ipPutMargin(t, e, []map[string]any{{"pricing_category": "generic", "margin_percent": "20.00"}}); status != http.StatusOK {
+		t.Fatalf("put margin: %d %v", status, out)
+	}
+	// #1 pending → approve → approved (1200.00).
+	first := ipProposalRow(t, e, "", 1)
+	if status, out := ipRequest(t, e, http.MethodPost, "/api/v1/price-proposals/"+first["id"].(string)+"/approve", nil); status != http.StatusOK {
+		t.Fatalf("approve: %d %v", status, out)
+	}
+	// #2 pending (110000 ÷ 100 × 1.2 = 1320) → reject → rejected.
+	if status, out := ipSetReference(t, e, "110000"); status != http.StatusOK {
+		t.Fatalf("set reference: %d %v", status, out)
+	}
+	second := ipProposalRow(t, e, "", 1)
+	if status, out := ipRequest(t, e, http.MethodPost, "/api/v1/price-proposals/"+second["id"].(string)+"/reject", nil); status != http.StatusOK {
+		t.Fatalf("reject: %d %v", status, out)
+	}
+	// #3 pending (120000 ÷ 100 × 1.2 = 1440).
+	if status, out := ipSetReference(t, e, "120000"); status != http.StatusOK {
+		t.Fatalf("set reference 2: %d %v", status, out)
+	}
+	ipProposalRow(t, e, "", 1)
+
+	// status=all → 3 proposal: pending, approved, rejected.
+	all := ipProposals(t, e, "?status=all")
+	if len(all) != 3 {
+		t.Fatalf("status=all = %d rows, want 3: %v", len(all), all)
+	}
+	got := map[string]bool{}
+	for _, r := range all {
+		got[r.(map[string]any)["status"].(string)] = true
+	}
+	if !got["pending"] || !got["approved"] || !got["rejected"] {
+		t.Fatalf("status=all missing a status: %v", got)
+	}
+
+	// Tanpa param → default pending saja.
+	def := ipProposals(t, e, "")
+	if len(def) != 1 || def[0].(map[string]any)["status"] != "pending" {
+		t.Fatalf("default = %v, want 1 pending", def)
 	}
 }
