@@ -260,6 +260,34 @@ func itemDetailJSON(c *gin.Context, q *sqlcgen.Queries, item sqlcgen.InventoryIt
 	for _, ing := range ings {
 		ingredientList = append(ingredientList, ingredientJSON(ing))
 	}
+	// Category path renders root → node ("Obat › Antibiotik"); NULL stays null.
+	var categoryPath any
+	if item.CategoryID.Valid {
+		names, err := q.ListItemCategoryPath(c.Request.Context(), item.CategoryID)
+		if err != nil {
+			respondInternalError(c, err)
+			return nil, false
+		}
+		if len(names) > 0 {
+			rev := make([]string, len(names))
+			for i, n := range names {
+				rev[len(names)-1-i] = n
+			}
+			categoryPath = strings.Join(rev, " › ")
+		}
+	}
+	// Manufacturer name via join; deleted/missing row → null.
+	var manufacturerName any
+	if item.ManufacturerID.Valid {
+		man, err := q.GetInventoryManufacturerByID(c.Request.Context(), item.ManufacturerID)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			respondInternalError(c, err)
+			return nil, false
+		}
+		if err == nil {
+			manufacturerName = man.Name
+		}
+	}
 	return gin.H{
 		"id":                 item.ID.String(),
 		"company_id":         item.CompanyID.String(),
@@ -275,7 +303,9 @@ func itemDetailJSON(c *gin.Context, q *sqlcgen.Queries, item sqlcgen.InventoryIt
 		"non_kfa_reason":     textOrNil(item.NonKfaReason),
 		"nie":                textOrNil(item.Nie),
 		"manufacturer_id":    uuidOrNil(item.ManufacturerID),
+		"manufacturer_name":  manufacturerName,
 		"category_id":        uuidOrNil(item.CategoryID),
+		"category_path":      categoryPath,
 		"is_prescribable":    item.IsPrescribable,
 		"is_consumable":      item.IsConsumable,
 		"dosage_form":        textOrNil(item.DosageForm),
@@ -436,6 +466,8 @@ func RegisterInventoryRoutes(rg *gin.RouterGroup) {
 	rg.DELETE("/inventory/categories/:id", DeleteInventoryCategoryHandler)
 	rg.GET("/inventory/manufacturers", ListInventoryManufacturersHandler)
 	rg.POST("/inventory/manufacturers", CreateInventoryManufacturerHandler)
+	rg.GET("/inventory/completeness", GetInventoryCompletenessHandler)
+	rg.GET("/inventory/duplicates", ListInventoryItemDuplicatesHandler)
 }
 
 // ListInventoryUnitsHandler godoc
@@ -497,6 +529,10 @@ type createInventoryItemRequest struct {
 	TrackSerial                 *bool                 `json:"track_serial"`
 	IsActive                    *bool                 `json:"is_active"`
 	Ingredients                 []itemIngredientInput `json:"ingredients"`
+	CategoryID                  string                `json:"category_id"`
+	ManufacturerID              string                `json:"manufacturer_id"`
+	IsPrescribable              *bool                 `json:"is_prescribable"`
+	IsConsumable                *bool                 `json:"is_consumable"`
 }
 
 // CreateInventoryItemHandler godoc
@@ -590,6 +626,47 @@ func CreateInventoryItemHandler(c *gin.Context) {
 	if req.NonKfa != nil {
 		nonKfa = *req.NonKfa
 	}
+	// Category is mandatory for new items; existing rows may stay NULL.
+	if req.CategoryID == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "category_required", "message": "Kategori wajib dipilih untuk item baru"})
+		return
+	}
+	categoryID, okCat := parseUUID(req.CategoryID)
+	if !okCat {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid category_id"})
+		return
+	}
+	cat, err := q.GetInventoryCategoryByID(c.Request.Context(), categoryID)
+	if errors.Is(err, pgx.ErrNoRows) || (err == nil && cat.CompanyID != AuthCompanyID(c)) {
+		c.JSON(http.StatusNotFound, gin.H{"error": "category_not_found"})
+		return
+	}
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	manufacturerID := pgtype.UUID{}
+	if req.ManufacturerID != "" {
+		id, okMan := parseUUID(req.ManufacturerID)
+		if !okMan {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid manufacturer_id"})
+			return
+		}
+		man, err := q.GetInventoryManufacturerByID(c.Request.Context(), id)
+		if errors.Is(err, pgx.ErrNoRows) {
+			c.JSON(http.StatusNotFound, gin.H{"error": "manufacturer_not_found"})
+			return
+		}
+		if err != nil {
+			respondInternalError(c, err)
+			return
+		}
+		if man.CompanyID != AuthCompanyID(c) {
+			c.JSON(http.StatusNotFound, gin.H{"error": "manufacturer_not_found"})
+			return
+		}
+		manufacturerID = id
+	}
 	item, err := q.CreateInventoryItem(c.Request.Context(), sqlcgen.CreateInventoryItemParams{
 		CompanyID: AuthCompanyID(c), Code: req.Code, Name: req.Name,
 		ItemKind: req.ItemKind, PricingCategory: req.PricingCategory, BaseUnitID: baseUnitID,
@@ -605,7 +682,9 @@ func CreateInventoryItemHandler(c *gin.Context) {
 		BudAfterReconstitutionHours: nargInt4(req.BudAfterReconstitutionHours),
 		IsSingleDose:                boolArg(req.IsSingleDose), StorageTemp: storageTemp,
 		TrackBatch: trackBatch, TrackExpiry: trackExpiry, TrackSerial: trackSerial,
-		IsActive: isActive, CreatedBy: AuthUserID(c),
+		IsActive: isActive, ManufacturerID: manufacturerID, CategoryID: categoryID,
+		IsPrescribable: boolArg(req.IsPrescribable), IsConsumable: boolArg(req.IsConsumable),
+		CreatedBy: AuthUserID(c),
 	})
 	if err != nil {
 		if respondItemError(c, err, "item code already exists") {
@@ -682,10 +761,51 @@ func ListInventoryItemsHandler(c *gin.Context) {
 	case "false":
 		isActive = pgtype.Bool{Bool: false, Valid: true}
 	}
+	var prescribable, consumable pgtype.Bool
+	switch c.Query("prescribable") {
+	case "true":
+		prescribable = pgtype.Bool{Bool: true, Valid: true}
+	case "false":
+		prescribable = pgtype.Bool{Bool: false, Valid: true}
+	}
+	switch c.Query("consumable") {
+	case "true":
+		consumable = pgtype.Bool{Bool: true, Valid: true}
+	case "false":
+		consumable = pgtype.Bool{Bool: false, Valid: true}
+	}
+	// category_id filter expands to the category itself plus its descendants.
 	qry := sqlcgen.New(TxFromContext(c))
-	items, err := qry.ListInventoryItems(c.Request.Context(), sqlcgen.ListInventoryItemsParams{
+	var categoryIDs []pgtype.UUID
+	if v := c.Query("category_id"); v != "" {
+		id, ok := parseUUID(v)
+		if !ok {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid category_id"})
+			return
+		}
+		ids, err := qry.ListCategoryDescendants(c.Request.Context(), id)
+		if err != nil {
+			respondInternalError(c, err)
+			return
+		}
+		categoryIDs = ids
+	}
+	filter := sqlcgen.ListInventoryItemsParams{
 		CompanyID: AuthCompanyID(c), ItemKind: itemKind, IsActive: isActive, Q: q,
+		CategoryIds: categoryIDs, Prescribable: prescribable, Consumable: consumable,
+	}
+	items, err := qry.ListInventoryItems(c.Request.Context(), sqlcgen.ListInventoryItemsParams{
+		CompanyID: filter.CompanyID, ItemKind: filter.ItemKind, IsActive: filter.IsActive, Q: filter.Q,
+		CategoryIds: filter.CategoryIds, Prescribable: filter.Prescribable, Consumable: filter.Consumable,
 		RowOffset: offset, RowLimit: limit,
+	})
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	total, err := qry.CountInventoryItems(c.Request.Context(), sqlcgen.CountInventoryItemsParams{
+		CompanyID: filter.CompanyID, ItemKind: filter.ItemKind, IsActive: filter.IsActive, Q: filter.Q,
+		CategoryIds: filter.CategoryIds, Prescribable: filter.Prescribable, Consumable: filter.Consumable,
 	})
 	if err != nil {
 		respondInternalError(c, err)
@@ -707,7 +827,7 @@ func ListInventoryItemsHandler(c *gin.Context) {
 			"is_active":        it.IsActive,
 		})
 	}
-	c.JSON(http.StatusOK, gin.H{"data": data, "meta": gin.H{"limit": limit, "offset": offset}})
+	c.JSON(http.StatusOK, gin.H{"data": data, "meta": gin.H{"limit": limit, "offset": offset, "total": total}})
 }
 
 // GetInventoryItemHandler godoc
@@ -764,6 +884,10 @@ type updateInventoryItemRequest struct {
 	TrackSerial                 *bool   `json:"track_serial"`
 	IsActive                    *bool   `json:"is_active"`
 	BaseUnitID                  *string `json:"base_unit_id"`
+	CategoryID                  *string `json:"category_id"`
+	ManufacturerID              *string `json:"manufacturer_id"`
+	IsPrescribable              *bool   `json:"is_prescribable"`
+	IsConsumable                *bool   `json:"is_consumable"`
 	RowVersion                  int64   `json:"row_version"`
 }
 
@@ -836,11 +960,49 @@ func UpdateInventoryItemHandler(c *gin.Context) {
 		}
 		minFraction = scaledToNumeric(mf, 2)
 	}
+	var categoryID pgtype.UUID
+	if req.CategoryID != nil {
+		id, okCat := parseUUID(*req.CategoryID)
+		if !okCat {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid category_id"})
+			return
+		}
+		cat, err := q.GetInventoryCategoryByID(c.Request.Context(), id)
+		if errors.Is(err, pgx.ErrNoRows) || (err == nil && cat.CompanyID != AuthCompanyID(c)) {
+			c.JSON(http.StatusNotFound, gin.H{"error": "category_not_found"})
+			return
+		}
+		if err != nil {
+			respondInternalError(c, err)
+			return
+		}
+		categoryID = id
+	}
+	var manufacturerID pgtype.UUID
+	if req.ManufacturerID != nil {
+		id, okMan := parseUUID(*req.ManufacturerID)
+		if !okMan {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid manufacturer_id"})
+			return
+		}
+		man, err := q.GetInventoryManufacturerByID(c.Request.Context(), id)
+		if errors.Is(err, pgx.ErrNoRows) || (err == nil && man.CompanyID != AuthCompanyID(c)) {
+			c.JSON(http.StatusNotFound, gin.H{"error": "manufacturer_not_found"})
+			return
+		}
+		if err != nil {
+			respondInternalError(c, err)
+			return
+		}
+		manufacturerID = id
+	}
 	updated, err := q.UpdateInventoryItem(c.Request.Context(), sqlcgen.UpdateInventoryItemParams{
 		Name: nargText(req.Name), KfaCode: nargText(req.KfaCode), KfaPovCode: nargText(req.KfaPovCode),
 		NonKfa: nargBool(req.NonKfa), NonKfaReason: nargText(req.NonKfaReason), Nie: nargText(req.Nie),
-		DosageForm: nargText(req.DosageForm),
-		DrugClass:  nargText(req.DrugClass), IsOot: nargBool(req.IsOot), IsFornas: nargBool(req.IsFornas),
+		DosageForm:     nargText(req.DosageForm),
+		ManufacturerID: manufacturerID, CategoryID: categoryID,
+		IsPrescribable: nargBool(req.IsPrescribable), IsConsumable: nargBool(req.IsConsumable),
+		DrugClass: nargText(req.DrugClass), IsOot: nargBool(req.IsOot), IsFornas: nargBool(req.IsFornas),
 		FornasPeriod: nargText(req.FornasPeriod), IsHighAlert: nargBool(req.IsHighAlert),
 		IsLasa: nargBool(req.IsLasa), LasaNote: nargText(req.LasaNote), IsGeneric: nargBool(req.IsGeneric),
 		HetAmount: hetAmount, HetEffectiveFrom: hetFrom, MinFraction: minFraction,
