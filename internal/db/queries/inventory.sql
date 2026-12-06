@@ -48,9 +48,29 @@ WHERE i.company_id = $1 AND i.code ~ '^ITM-[0-9]{4,}$' AND i.deleted_at IS NULL;
 SELECT i.* FROM inventory.item i WHERE i.id = $1 AND i.deleted_at IS NULL;
 
 -- name: ListInventoryItems :many
+-- cat_path mirrors ListInventoryItemsExport: per-level names, root last.
+-- (sqlc's engine rejects a recursive CTE nested in a LATERAL join, so the
+-- CTE lives at the top level and the aggregation is a correlated subquery.)
+WITH RECURSIVE cat_path(node_id, cat_id, parent_id, depth, name) AS (
+    SELECT c.id, c.id, c.parent_id, 0, c.name
+      FROM inventory.category c
+     WHERE c.company_id = sqlc.arg('company_id')::uuid AND c.deleted_at IS NULL
+    UNION ALL
+    SELECT cp.node_id, c.id, c.parent_id, cp.depth + 1, c.name
+      FROM cat_path cp
+      JOIN inventory.category c ON c.id = cp.parent_id
+     WHERE c.deleted_at IS NULL
+)
 SELECT i.id, i.code, i.name, i.item_kind, i.pricing_category, i.drug_class,
        u.code AS base_unit_code, i.kfa_code, i.non_kfa, i.het_amount, i.is_active,
-       i.manufacturer_id, i.category_id, i.is_prescribable, i.is_consumable
+       i.manufacturer_id, i.category_id, i.is_prescribable, i.is_consumable,
+       i.is_fornas, i.is_high_alert, i.is_lasa,
+       (SELECT string_agg(cp.name, ' › ' ORDER BY cp.depth DESC)
+          FROM cat_path cp WHERE cp.node_id = i.category_id) AS category_path,
+       (SELECT string_agg(un.code, ' › ' ORDER BY iu.factor DESC)
+          FROM inventory.item_unit iu
+          JOIN inventory.unit un ON un.id = iu.unit_id
+         WHERE iu.item_id = i.id AND iu.is_active) AS kemasan_chain
 FROM inventory.item i
 JOIN inventory.unit u ON u.id = i.base_unit_id
 WHERE i.company_id = sqlc.arg('company_id')::uuid AND i.deleted_at IS NULL

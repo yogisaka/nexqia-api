@@ -227,6 +227,15 @@ func ingredientJSON(ing sqlcgen.InventoryItemIngredient) gin.H {
 	}
 }
 
+// bytesOrNil renders a nullable string aggregate (string_agg → []byte in
+// pgx) as string or nil.
+func bytesOrNil(b []byte) any {
+	if len(b) == 0 {
+		return nil
+	}
+	return string(b)
+}
+
 // itemDetailJSON renders the full item detail shape: all item columns plus
 // base_unit, active packaging units (ordered by factor) and ingredients.
 func itemDetailJSON(c *gin.Context, q *sqlcgen.Queries, item sqlcgen.InventoryItem) (gin.H, bool) {
@@ -915,6 +924,11 @@ func ListInventoryItemsHandler(c *gin.Context) {
 			"non_kfa":          it.NonKfa,
 			"het_amount":       hetJSON(it.HetAmount),
 			"is_active":        it.IsActive,
+			"category_path":    bytesOrNil(it.CategoryPath),
+			"kemasan_chain":    bytesOrNil(it.KemasanChain),
+			"is_fornas":        it.IsFornas,
+			"is_high_alert":    it.IsHighAlert,
+			"is_lasa":          it.IsLasa,
 		})
 	}
 	c.JSON(http.StatusOK, gin.H{"data": data, "meta": gin.H{"limit": limit, "offset": offset, "total": total}})

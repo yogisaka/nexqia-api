@@ -608,11 +608,20 @@ func TestInventoryItem_FiltersAndTotal(t *testing.T) {
 	childID := catPost(map[string]any{"name": "Anak Fil", "parent_id": rootID})
 
 	// Rx item in the child category + a non-prescribable material in the child.
+	// fornas flag on so the list row carries is_fornas.
 	status, out, drugID := invCreateItem(t, router, token, companyID, merchantID, "INV-FLT-1", map[string]any{
-		"base_unit_id": tablet, "kfa_code": "930000061", "category_id": childID, "is_prescribable": true,
+		"base_unit_id": tablet, "kfa_code": "930000061", "category_id": childID,
+		"is_prescribable": true, "is_fornas": true,
 	})
 	if status != http.StatusCreated {
 		t.Fatalf("drug create expected 201, got %d: %v", status, out)
+	}
+	// Add a box (factor 100) so the list row's kemasan_chain has 2 levels.
+	box := invUnitID(t, ctx, pool, "box")
+	rawUnits, _ := json.Marshal(map[string]any{"unit_id": box, "factor": "100"})
+	recUnits := accountRequest(router, http.MethodPost, "/api/v1/inventory/items/"+drugID+"/units", token, companyID, merchantID, rawUnits)
+	if recUnits.Code != http.StatusCreated {
+		t.Fatalf("add box expected 201, got %d: %s", recUnits.Code, recUnits.Body.String())
 	}
 	status, out, matID := invCreateItem(t, router, token, companyID, merchantID, "INV-FLT-2", map[string]any{
 		"item_kind": "material", "pricing_category": "bmhp", "drug_class": "", "base_unit_id": tablet, "category_id": childID,
@@ -632,13 +641,28 @@ func TestInventoryItem_FiltersAndTotal(t *testing.T) {
 	if meta["total"] != float64(2) {
 		t.Fatalf("meta.total = %v, want 2 (list %v)", meta["total"], list["data"])
 	}
-	seen := map[string]bool{}
+	seen := map[string]map[string]any{}
 	rows, _ := list["data"].([]any)
 	for _, r := range rows {
-		seen[r.(map[string]any)["id"].(string)] = true
+		row := r.(map[string]any)
+		seen[row["id"].(string)] = row
 	}
-	if !seen[drugID] || !seen[matID] || len(seen) != 2 {
+	_, okDrug := seen[drugID]
+	_, okMat := seen[matID]
+	if !okDrug || !okMat || len(seen) != 2 {
 		t.Fatalf("list ids = %v, want both child items", seen)
+	}
+	// List row of the drug: enriched category_path, kemasan_chain (factor
+	// DESC → "box › tablet") and the fornas flag.
+	drug := seen[drugID]
+	if drug["category_path"] != "Root Fil › Anak Fil" {
+		t.Fatalf("list category_path = %v, want %q", drug["category_path"], "Root Fil › Anak Fil")
+	}
+	if drug["kemasan_chain"] != "box › tablet" {
+		t.Fatalf("list kemasan_chain = %v, want %q", drug["kemasan_chain"], "box › tablet")
+	}
+	if drug["is_fornas"] != true {
+		t.Fatalf("list is_fornas = %v, want true", drug["is_fornas"])
 	}
 
 	// ?prescribable=true keeps only the Rx item.
@@ -672,6 +696,12 @@ func TestInventoryItem_FiltersAndTotal(t *testing.T) {
 	}
 	if row, _ := list["data"].([]any); len(row) != 1 || row[0].(map[string]any)["id"] != noCatID {
 		t.Fatalf("uncategorized rows = %v, want only %s", list["data"], noCatID)
+	}
+	// Plain item (no category, no extra packaging): path + chain null.
+	uncatRows, _ := list["data"].([]any)
+	plain := uncatRows[0].(map[string]any)
+	if plain["category_path"] != nil || plain["kemasan_chain"] != nil {
+		t.Fatalf("plain row path/chain = %v / %v, want null", plain["category_path"], plain["kemasan_chain"])
 	}
 
 	// Create without category_id → 400 category_required.
