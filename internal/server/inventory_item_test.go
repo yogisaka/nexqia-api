@@ -54,6 +54,9 @@ func invSeedCategory(t *testing.T, router *gin.Engine, token, companyID, merchan
 }
 
 // invCreateItem posts a valid drug item and returns (status, body map, id).
+// Kategori wajib untuk item baru (fondasi A, gate 000120): bila extra tidak
+// membawa kunci "category_id", satu kategori di-seed otomatis. Tes yang
+// sengaja menguji item tanpa kategori mengirim "category_id": nil eksplisit.
 func invCreateItem(t *testing.T, router *gin.Engine, token, companyID, merchantID, code string, extra map[string]any) (int, map[string]any, string) {
 	t.Helper()
 	body := map[string]any{
@@ -62,6 +65,9 @@ func invCreateItem(t *testing.T, router *gin.Engine, token, companyID, merchantI
 	}
 	for k, v := range extra {
 		body[k] = v
+	}
+	if _, ok := body["category_id"]; !ok {
+		body["category_id"] = invSeedCategory(t, router, token, companyID, merchantID, "Kat "+code)
 	}
 	raw, _ := json.Marshal(body)
 	rec := accountRequest(router, http.MethodPost, "/api/v1/inventory/items", token, companyID, merchantID, raw)
@@ -292,10 +298,13 @@ func TestInventoryItem_Validation(t *testing.T) {
 
 	companyID, merchantID, token := invSeed(t, ctx, pool, router, "valid", "081234610002")
 	tablet := invUnitID(t, ctx, pool, "tablet")
+	// Kategori wajib untuk item baru (fondasi A): tanpa category_id create
+	// ditolak category_required sebelum constraint yang diuji di sini tercapai.
+	catID := invSeedCategory(t, router, token, companyID, merchantID, "Kat Val")
 
 	// Drug, no KFA code, non_kfa false → chk_item_kfa.
 	status, out, _ := invCreateItem(t, router, token, companyID, merchantID, "INV-VAL-1", map[string]any{
-		"base_unit_id": tablet,
+		"base_unit_id": tablet, "category_id": catID,
 	})
 	if status != http.StatusBadRequest {
 		t.Fatalf("no-KFA create expected 400, got %d: %v", status, out)
@@ -306,7 +315,7 @@ func TestInventoryItem_Validation(t *testing.T) {
 
 	// drug_class set on a material kind → chk_item_drug_class (KFA not needed).
 	status, out, _ = invCreateItem(t, router, token, companyID, merchantID, "INV-VAL-2", map[string]any{
-		"base_unit_id": tablet, "item_kind": "material", "drug_class": "keras",
+		"base_unit_id": tablet, "item_kind": "material", "drug_class": "keras", "category_id": catID,
 	})
 	if status != http.StatusBadRequest {
 		t.Fatalf("material+drug_class expected 400, got %d: %v", status, out)
@@ -317,13 +326,13 @@ func TestInventoryItem_Validation(t *testing.T) {
 
 	// Valid item, then the same code again → unique violation.
 	status, out, _ = invCreateItem(t, router, token, companyID, merchantID, "INV-VAL-3", map[string]any{
-		"base_unit_id": tablet, "kfa_code": "930000002",
+		"base_unit_id": tablet, "kfa_code": "930000002", "category_id": catID,
 	})
 	if status != http.StatusCreated {
 		t.Fatalf("valid create expected 201, got %d: %v", status, out)
 	}
 	status, out, _ = invCreateItem(t, router, token, companyID, merchantID, "INV-VAL-3", map[string]any{
-		"base_unit_id": tablet, "kfa_code": "930000003",
+		"base_unit_id": tablet, "kfa_code": "930000003", "category_id": catID,
 	})
 	if status != http.StatusConflict {
 		t.Fatalf("duplicate create expected 409, got %d: %v", status, out)
@@ -346,9 +355,11 @@ func TestInventoryItem_Units(t *testing.T) {
 	companyID, merchantID, token := invSeed(t, ctx, pool, router, "units", "081234610003")
 	tablet := invUnitID(t, ctx, pool, "tablet")
 	box := invUnitID(t, ctx, pool, "box")
+	// Kategori wajib untuk item baru (fondasi A).
+	catID := invSeedCategory(t, router, token, companyID, merchantID, "Kat Units")
 
 	_, _, itemID := invCreateItem(t, router, token, companyID, merchantID, "INV-UN-1", map[string]any{
-		"base_unit_id": tablet, "kfa_code": "930000004",
+		"base_unit_id": tablet, "kfa_code": "930000004", "category_id": catID,
 	})
 	status, out := invGet(t, router, token, companyID, merchantID, itemID)
 	data := invDetail(t, status, out, http.StatusOK)
@@ -440,9 +451,11 @@ func TestInventoryItem_PatchVersion(t *testing.T) {
 	companyID, merchantID, token := invSeed(t, ctx, pool, router, "patch", "081234610004")
 	tablet := invUnitID(t, ctx, pool, "tablet")
 	box := invUnitID(t, ctx, pool, "box")
+	// Kategori wajib untuk item baru (fondasi A).
+	catID := invSeedCategory(t, router, token, companyID, merchantID, "Kat Patch")
 
 	_, _, itemID := invCreateItem(t, router, token, companyID, merchantID, "INV-PV-1", map[string]any{
-		"base_unit_id": tablet, "kfa_code": "930000005",
+		"base_unit_id": tablet, "kfa_code": "930000005", "category_id": catID,
 	})
 
 	// Stale row_version.
@@ -664,6 +677,17 @@ func TestInventoryItem_FiltersAndTotal(t *testing.T) {
 	if drug["is_fornas"] != true {
 		t.Fatalf("list is_fornas = %v, want true", drug["is_fornas"])
 	}
+	// Gate flags (Rx/BHP chips, OOT badge), category_id and row_version travel
+	// on the list row — the katalog table reads them straight from the list.
+	if drug["is_prescribable"] != true || drug["is_consumable"] != false || drug["is_oot"] != false {
+		t.Fatalf("list gates = %v / %v / %v, want true / false / false", drug["is_prescribable"], drug["is_consumable"], drug["is_oot"])
+	}
+	if drug["row_version"] != float64(1) {
+		t.Fatalf("list row_version = %v, want 1", drug["row_version"])
+	}
+	if drug["category_id"] != childID || drug["manufacturer_id"] != nil {
+		t.Fatalf("list category_id / manufacturer_id = %v / %v, want %s / null", drug["category_id"], drug["manufacturer_id"], childID)
+	}
 
 	// ?prescribable=true keeps only the Rx item.
 	rec = accountRequest(router, http.MethodGet, "/api/v1/inventory/items?prescribable=true", token, companyID, merchantID, nil)
@@ -704,9 +728,10 @@ func TestInventoryItem_FiltersAndTotal(t *testing.T) {
 		t.Fatalf("plain row path/chain = %v / %v, want null", plain["category_path"], plain["kemasan_chain"])
 	}
 
-	// Create without category_id → 400 category_required.
+	// Create without category_id → 400 category_required ("category_id": nil
+	// eksplisit — invCreateItem mengisi kategori otomatis bila kunci absen).
 	status, out, _ = invCreateItem(t, router, token, companyID, merchantID, "INV-FLT-3", map[string]any{
-		"base_unit_id": tablet, "kfa_code": "930000062",
+		"base_unit_id": tablet, "kfa_code": "930000062", "category_id": nil,
 	})
 	if status != http.StatusBadRequest {
 		t.Fatalf("no-category create expected 400, got %d: %v", status, out)
@@ -720,6 +745,18 @@ func TestInventoryItem_FiltersAndTotal(t *testing.T) {
 	data := invDetail(t, status, out, http.StatusOK)
 	if data["category_path"] != "Root Fil › Anak Fil" {
 		t.Fatalf("category_path = %v, want %q", data["category_path"], "Root Fil › Anak Fil")
+	}
+
+	// The katalog row action "Nonaktifkan" PATCHes {is_active, row_version} with
+	// the token read from the list row, so the list must carry row_version.
+	rawToggle, _ := json.Marshal(map[string]any{"is_active": false, "row_version": drug["row_version"]})
+	recToggle := accountRequest(router, http.MethodPatch, "/api/v1/inventory/items/"+drugID, token, companyID, merchantID, rawToggle)
+	if recToggle.Code != http.StatusOK {
+		t.Fatalf("toggle with list row_version = %d: %s", recToggle.Code, recToggle.Body.String())
+	}
+	recNoVer := accountRequest(router, http.MethodPatch, "/api/v1/inventory/items/"+drugID, token, companyID, merchantID, []byte(`{"is_active": true}`))
+	if recNoVer.Code != http.StatusBadRequest {
+		t.Fatalf("toggle without row_version = %d, want 400", recNoVer.Code)
 	}
 }
 

@@ -787,12 +787,20 @@ var identityKfaSeq int64 = 931002000
 func identityHTTPItem(t *testing.T, e *identityHTTPEnv, code string, trackSerial bool) string {
 	t.Helper()
 	identityKfaSeq++
+	// Kategori wajib untuk item baru (fondasi A, gate 000120).
+	catStatus, catOut := identityAPI(t, e, http.MethodPost, "/api/v1/inventory/categories", map[string]any{"name": "Kat " + code})
+	catData, _ := catOut["data"].(map[string]any)
+	catID, _ := catData["id"].(string)
+	if catStatus != http.StatusCreated || catID == "" {
+		t.Fatalf("create category for %s expected 201, got %d: %v", code, catStatus, catOut)
+	}
 	status, out := identityAPI(t, e, http.MethodPost, "/api/v1/inventory/items", map[string]any{
 		"code": code, "name": code + " name", "item_kind": "drug",
 		"pricing_category": "generic", "drug_class": "keras",
 		"base_unit_id": identityHTTPUnit(t, context.Background(), e.w.pool, "tablet"),
 		"kfa_code":     fmt.Sprintf("%d", identityKfaSeq),
 		"track_serial": trackSerial,
+		"category_id":  catID,
 	})
 	if status != http.StatusCreated {
 		t.Fatalf("create item %s expected 201, got %d: %v", code, status, out)

@@ -929,6 +929,12 @@ func ListInventoryItemsHandler(c *gin.Context) {
 			"is_fornas":        it.IsFornas,
 			"is_high_alert":    it.IsHighAlert,
 			"is_lasa":          it.IsLasa,
+			"is_prescribable":  it.IsPrescribable,
+			"is_consumable":    it.IsConsumable,
+			"is_oot":           it.IsOot,
+			"category_id":      uuidOrNil(it.CategoryID),
+			"manufacturer_id":  uuidOrNil(it.ManufacturerID),
+			"row_version":      it.RowVersion,
 		})
 	}
 	c.JSON(http.StatusOK, gin.H{"data": data, "meta": gin.H{"limit": limit, "offset": offset, "total": total}})
