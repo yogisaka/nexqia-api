@@ -228,6 +228,24 @@ func TestInventoryPricing_ProposalFromReference(t *testing.T) {
 	}
 }
 
+// TestInventoryPricing_HiddenAfterFormularyDelete — usulan harga milik
+// formularium yang dihapus (DELETE /formulary/:id soft-delete merchant_item +
+// service_item) tidak lagi muncul di daftar usulan, termasuk dengan chip
+// "Semua" (status=all); bug report 2026-12-06.
+func TestInventoryPricing_HiddenAfterFormularyDelete(t *testing.T) {
+	e := ipSetup(t, "hid", "081234620003", nil)
+	if status, out := ipPutMargin(t, e, []map[string]any{{"pricing_category": "generic", "margin_percent": "20.00"}}); status != http.StatusOK {
+		t.Fatalf("put margin: %d %v", status, out)
+	}
+	ipProposalRow(t, e, "", 1) // tampil sebelum delete
+
+	if status, out := formDelete(t, e.router, e.token, e.companyID, e.merchantID, e.entryID); status != http.StatusNoContent {
+		t.Fatalf("delete formulary: %d %v", status, out)
+	}
+	ipProposalRow(t, e, "", 0)            // default pending
+	ipProposalRow(t, e, "?status=all", 0) // chip Semua
+}
+
 // TestInventoryPricing_SecondApprovalSameDay — after approving today, a new
 // reference creates a second proposal; its approval is effective tomorrow
 // while today still resolves the old price.

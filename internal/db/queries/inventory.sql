@@ -429,14 +429,16 @@ JOIN inventory.merchant_item mi ON mi.id = p.merchant_item_id
 JOIN core.service_item si ON si.id = mi.service_item_id
 JOIN core.price_list pl ON pl.id = p.price_list_id
 WHERE p.merchant_id = $1
+  AND mi.deleted_at IS NULL AND si.deleted_at IS NULL
   AND (sqlc.narg('status')::text IS NULL OR p.status = sqlc.narg('status')::text)
   AND (sqlc.narg('price_list_id')::uuid IS NULL OR p.price_list_id = sqlc.narg('price_list_id')::uuid)
 ORDER BY p.created_at DESC
 LIMIT 500;
 
 -- name: CountPendingPriceProposals :one
-SELECT count(*) FROM inventory.price_proposal
-WHERE merchant_id = $1 AND status = 'pending';
+SELECT count(*) FROM inventory.price_proposal p
+JOIN inventory.merchant_item mi ON mi.id = p.merchant_item_id
+WHERE p.merchant_id = $1 AND p.status = 'pending' AND mi.deleted_at IS NULL;
 
 -- Kelengkapan master item (spec §5.2 GET /inventory/completeness).
 -- Basis: item aktif per company.
