@@ -314,6 +314,8 @@ func itemDetailJSON(c *gin.Context, q *sqlcgen.Queries, item sqlcgen.InventoryIt
 		"is_oot":             item.IsOot,
 		"is_fornas":          item.IsFornas,
 		"fornas_period":      textOrNil(item.FornasPeriod),
+		"fornas_start":       dateOrNil(item.FornasStart),
+		"fornas_end":         dateOrNil(item.FornasEnd),
 		"is_high_alert":      item.IsHighAlert,
 		"is_lasa":            item.IsLasa,
 		"lasa_note":          textOrNil(item.LasaNote),
@@ -517,6 +519,8 @@ type createInventoryItemRequest struct {
 	IsOot                       *bool                 `json:"is_oot"`
 	IsFornas                    *bool                 `json:"is_fornas"`
 	FornasPeriod                string                `json:"fornas_period"`
+	FornasStart                 *string               `json:"fornas_start"`
+	FornasEnd                   *string               `json:"fornas_end"`
 	IsHighAlert                 *bool                 `json:"is_high_alert"`
 	IsLasa                      *bool                 `json:"is_lasa"`
 	LasaNote                    string                `json:"lasa_note"`
@@ -591,6 +595,27 @@ func CreateInventoryItemHandler(c *gin.Context) {
 			return
 		}
 		hetFrom = pgtype.Date{Time: t, Valid: true}
+	}
+	var fornasStart, fornasEnd pgtype.Date
+	if req.FornasStart != nil {
+		t, okDate := parseAPIDate(*req.FornasStart)
+		if !okDate {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid fornas_start"})
+			return
+		}
+		fornasStart = pgtype.Date{Time: t, Valid: true}
+	}
+	if req.FornasEnd != nil {
+		t, okDate := parseAPIDate(*req.FornasEnd)
+		if !okDate {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid fornas_end"})
+			return
+		}
+		fornasEnd = pgtype.Date{Time: t, Valid: true}
+	}
+	if fornasStart.Valid && fornasEnd.Valid && fornasEnd.Time.Before(fornasStart.Time) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "fornas_end before fornas_start"})
+		return
 	}
 	minFraction := "1"
 	if req.MinFraction != "" {
@@ -684,6 +709,7 @@ func CreateInventoryItemHandler(c *gin.Context) {
 		DosageForm: textOrNull(req.DosageForm),
 		DrugClass:  drugClass, IsOot: boolArg(req.IsOot), IsFornas: boolArg(req.IsFornas),
 		FornasPeriod: textOrNull(req.FornasPeriod), IsHighAlert: boolArg(req.IsHighAlert),
+		FornasStart: fornasStart, FornasEnd: fornasEnd,
 		IsLasa: boolArg(req.IsLasa), LasaNote: textOrNull(req.LasaNote),
 		IsGeneric: boolArg(req.IsGeneric), HetAmount: hetAmount, HetEffectiveFrom: hetFrom,
 		MinFraction: scaledToNumeric(mf, 2), NoCrush: boolArg(req.NoCrush),
@@ -931,6 +957,8 @@ type updateInventoryItemRequest struct {
 	IsOot                       *bool   `json:"is_oot"`
 	IsFornas                    *bool   `json:"is_fornas"`
 	FornasPeriod                *string `json:"fornas_period"`
+	FornasStart                 *string `json:"fornas_start"`
+	FornasEnd                   *string `json:"fornas_end"`
 	IsHighAlert                 *bool   `json:"is_high_alert"`
 	IsLasa                      *bool   `json:"is_lasa"`
 	LasaNote                    *string `json:"lasa_note"`
@@ -1015,6 +1043,27 @@ func UpdateInventoryItemHandler(c *gin.Context) {
 		}
 		hetFrom = pgtype.Date{Time: t, Valid: true}
 	}
+	var fornasStart, fornasEnd pgtype.Date
+	if req.FornasStart != nil {
+		t, okDate := parseAPIDate(*req.FornasStart)
+		if !okDate {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid fornas_start"})
+			return
+		}
+		fornasStart = pgtype.Date{Time: t, Valid: true}
+	}
+	if req.FornasEnd != nil {
+		t, okDate := parseAPIDate(*req.FornasEnd)
+		if !okDate {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid fornas_end"})
+			return
+		}
+		fornasEnd = pgtype.Date{Time: t, Valid: true}
+	}
+	if fornasStart.Valid && fornasEnd.Valid && fornasEnd.Time.Before(fornasStart.Time) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "fornas_end before fornas_start"})
+		return
+	}
 	var minFraction pgtype.Numeric
 	if req.MinFraction != nil {
 		mf, okScale := parseScaled(*req.MinFraction, 2)
@@ -1068,6 +1117,7 @@ func UpdateInventoryItemHandler(c *gin.Context) {
 		IsPrescribable: nargBool(req.IsPrescribable), IsConsumable: nargBool(req.IsConsumable),
 		DrugClass: nargText(req.DrugClass), IsOot: nargBool(req.IsOot), IsFornas: nargBool(req.IsFornas),
 		FornasPeriod: nargText(req.FornasPeriod), IsHighAlert: nargBool(req.IsHighAlert),
+		FornasStart: fornasStart, FornasEnd: fornasEnd,
 		IsLasa: nargBool(req.IsLasa), LasaNote: nargText(req.LasaNote), IsGeneric: nargBool(req.IsGeneric),
 		HetAmount: hetAmount, HetEffectiveFrom: hetFrom, MinFraction: minFraction,
 		NoCrush: nargBool(req.NoCrush), BudAfterOpenHours: nargInt4(req.BudAfterOpenHours),

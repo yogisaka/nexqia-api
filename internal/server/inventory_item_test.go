@@ -184,6 +184,46 @@ func TestInventoryItem_CreateAndGet(t *testing.T) {
 	}
 }
 
+// TestInventoryItem_CreateFornasDates — periode Fornas sebagai date range:
+// create dengan fornas_start/fornas_end ISO → detail memuat keduanya;
+// fornas_end < fornas_start → 400 "fornas_end before fornas_start".
+func TestInventoryItem_CreateFornasDates(t *testing.T) {
+	ctx := context.Background()
+	pool := newTestPostgresPool(t, ctx)
+	redisClient := newTestRedisClient(t, ctx)
+	router := server.NewRouter(pool, redisClient, testConfig())
+
+	companyID, merchantID, token := invSeed(t, ctx, pool, router, "fornasdate", "081234610003")
+	tablet := invUnitID(t, ctx, pool, "tablet")
+	catID := invSeedCategory(t, router, token, companyID, merchantID, "Kat FornasDate")
+
+	status, out, itemID := invCreateItem(t, router, token, companyID, merchantID, "INV-FD-1", map[string]any{
+		"base_unit_id": tablet, "category_id": catID, "kfa_code": "930000091",
+		"fornas_start": "2023-01-01", "fornas_end": "2026-12-31",
+	})
+	if status != http.StatusCreated {
+		t.Fatalf("create expected 201, got %d: %v", status, out)
+	}
+	st, out := invGet(t, router, token, companyID, merchantID, itemID)
+
+	data := invDetail(t, st, out, http.StatusOK)
+	if data["fornas_start"] != "2023-01-01" || data["fornas_end"] != "2026-12-31" {
+		t.Fatalf("fornas dates = %v / %v, want 2023-01-01 / 2026-12-31", data["fornas_start"], data["fornas_end"])
+	}
+
+	// end < start → 400.
+	status, out, _ = invCreateItem(t, router, token, companyID, merchantID, "INV-FD-2", map[string]any{
+		"base_unit_id": tablet, "category_id": catID, "kfa_code": "930000092",
+		"fornas_start": "2026-12-31", "fornas_end": "2023-01-01",
+	})
+	if status != http.StatusBadRequest {
+		t.Fatalf("end<start create expected 400, got %d: %v", status, out)
+	}
+	if msg := invErr(out); msg != "fornas_end before fornas_start" {
+		t.Fatalf("error = %q", msg)
+	}
+}
+
 // TestInventoryItem_CreateAutoCode — keputusan 2026-12-06 chain
 // barang-obat-hulu-hilir: code opsional. Tanpa field code → backend
 // generate "ITM-0001" (max suffix ITM- milik company = 0 → +1, pad 4

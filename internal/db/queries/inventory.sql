@@ -17,6 +17,7 @@ INSERT INTO inventory.item (
     company_id, code, name, item_kind, pricing_category, base_unit_id,
     kfa_code, kfa_pov_code, non_kfa, non_kfa_reason, nie,
     dosage_form, drug_class, is_oot, is_fornas, fornas_period, is_high_alert,
+    fornas_start, fornas_end,
     is_lasa, lasa_note, is_generic, het_amount, het_effective_from,
     min_fraction, no_crush, bud_after_open_hours,
     bud_after_reconstitution_hours, is_single_dose, storage_temp,
@@ -32,7 +33,7 @@ INSERT INTO inventory.item (
     $26, $27, $28,
     $29, $30, $31, $32,
     $33, $34, $35, $36,
-    $37, $38
+    $37, $38, $39, $40
 )
 RETURNING *;
 
@@ -102,6 +103,8 @@ UPDATE inventory.item i SET
     is_oot = COALESCE(sqlc.narg('is_oot')::boolean, i.is_oot),
     is_fornas = COALESCE(sqlc.narg('is_fornas')::boolean, i.is_fornas),
     fornas_period = COALESCE(sqlc.narg('fornas_period')::text, i.fornas_period),
+    fornas_start = COALESCE(sqlc.narg('fornas_start')::date, i.fornas_start),
+    fornas_end = COALESCE(sqlc.narg('fornas_end')::date, i.fornas_end),
     is_high_alert = COALESCE(sqlc.narg('is_high_alert')::boolean, i.is_high_alert),
     is_lasa = COALESCE(sqlc.narg('is_lasa')::boolean, i.is_lasa),
     lasa_note = COALESCE(sqlc.narg('lasa_note')::text, i.lasa_note),
