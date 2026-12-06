@@ -5,6 +5,7 @@ package server
 
 import (
 	"errors"
+	"fmt"
 	"math/big"
 	"net/http"
 	"strconv"
@@ -501,7 +502,7 @@ func ListInventoryUnitsHandler(c *gin.Context) {
 }
 
 type createInventoryItemRequest struct {
-	Code                        string                `json:"code" binding:"required"`
+	Code                        string                `json:"code"`
 	Name                        string                `json:"name" binding:"required"`
 	ItemKind                    string                `json:"item_kind" binding:"required"`
 	PricingCategory             string                `json:"pricing_category" binding:"required"`
@@ -671,8 +672,12 @@ func CreateInventoryItemHandler(c *gin.Context) {
 		}
 		manufacturerID = id
 	}
-	item, err := q.CreateInventoryItem(c.Request.Context(), sqlcgen.CreateInventoryItemParams{
-		CompanyID: AuthCompanyID(c), Code: req.Code, Name: req.Name,
+	// Kode item opsional (keputusan 2026-12-06 chain barang-obat-hulu-hilir):
+	// kosong → generate "ITM-%04d" sekuensial per company; diisi → pakai apa
+	// adanya (unik per company via uq_item_company_code).
+	code := strings.TrimSpace(req.Code)
+	params := sqlcgen.CreateInventoryItemParams{
+		CompanyID: AuthCompanyID(c), Code: code, Name: req.Name,
 		ItemKind: req.ItemKind, PricingCategory: req.PricingCategory, BaseUnitID: baseUnitID,
 		KfaCode: textOrNull(req.KfaCode), KfaPovCode: textOrNull(req.KfaPovCode),
 		NonKfa: nonKfa, NonKfaReason: textOrNull(req.NonKfaReason), Nie: textOrNull(req.Nie),
@@ -689,13 +694,57 @@ func CreateInventoryItemHandler(c *gin.Context) {
 		IsActive: isActive, ManufacturerID: manufacturerID, CategoryID: categoryID,
 		IsPrescribable: boolArg(req.IsPrescribable), IsConsumable: boolArg(req.IsConsumable),
 		CreatedBy: AuthUserID(c),
-	})
-	if err != nil {
-		if respondItemError(c, err, "item code already exists") {
+	}
+	var item sqlcgen.InventoryItem
+	if code != "" {
+		item, err = q.CreateInventoryItem(c.Request.Context(), params)
+		if err != nil {
+			if respondItemError(c, err, "item code already exists") {
+				return
+			}
+			respondInternalError(c, err)
 			return
 		}
-		respondInternalError(c, err)
-		return
+	} else {
+		// Nomor terbesar = max suffix kode berprefix ITM- milik company ini;
+		// naikkan dan cegah tabrakan dengan retry max 5x pada unique
+		// violation (setiap kandidat dalam savepoint tersendiri: UNIQUE
+		// violation meng-abort transaksi — pola queue_flow.go).
+		maxSeq, err := q.MaxItemCodeSeq(c.Request.Context(), AuthCompanyID(c))
+		if err != nil {
+			respondInternalError(c, err)
+			return
+		}
+		seq := maxSeq + 1
+		tx := TxFromContext(c)
+		inserted := false
+		for attempt := 0; attempt < 5 && !inserted; attempt, seq = attempt+1, seq+1 {
+			params.Code = fmt.Sprintf("ITM-%04d", seq)
+			sp, err := tx.Begin(c.Request.Context())
+			if err != nil {
+				respondInternalError(c, err)
+				return
+			}
+			item, err = sqlcgen.New(sp).CreateInventoryItem(c.Request.Context(), params)
+			if isUniqueViolation(err) {
+				_ = sp.Rollback(c.Request.Context())
+				continue
+			}
+			if err != nil {
+				_ = sp.Rollback(c.Request.Context())
+				respondInternalError(c, err)
+				return
+			}
+			if err := sp.Commit(c.Request.Context()); err != nil {
+				respondInternalError(c, err)
+				return
+			}
+			inserted = true
+		}
+		if !inserted {
+			c.JSON(http.StatusConflict, gin.H{"error": "item code already exists"})
+			return
+		}
 	}
 	// Base unit packaging row: factor 1, default purchase and issue.
 	if _, err := q.InsertInventoryItemUnit(c.Request.Context(), sqlcgen.InsertInventoryItemUnitParams{

@@ -36,6 +36,13 @@ INSERT INTO inventory.item (
 )
 RETURNING *;
 
+-- name: MaxItemCodeSeq :one
+-- Nomor terbesar suffix kode otomatis "ITM-<n>" milik satu company (hanya
+-- baris live; MAX tanpa baris tetap mengembalikan satu baris NULL).
+SELECT COALESCE(MAX(substring(i.code from '^ITM-([0-9]+)$')::bigint), 0)::bigint AS max_seq
+FROM inventory.item i
+WHERE i.company_id = $1 AND i.code ~ '^ITM-[0-9]{4,}$' AND i.deleted_at IS NULL;
+
 -- name: GetInventoryItemByID :one
 SELECT i.* FROM inventory.item i WHERE i.id = $1 AND i.deleted_at IS NULL;
 

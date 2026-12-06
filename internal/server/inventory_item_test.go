@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"regexp"
 	"testing"
 
 	"github.com/gin-gonic/gin"
@@ -32,6 +33,22 @@ func invUnitID(t *testing.T, ctx context.Context, pool *pgxpool.Pool, code strin
 	var id string
 	if err := pool.QueryRow(ctx, "SELECT id FROM inventory.unit WHERE code = $1", code).Scan(&id); err != nil {
 		t.Fatalf("resolve unit %q: %v", code, err)
+	}
+	return id
+}
+
+// invSeedCategory creates a company category and returns its id
+// (category_id is mandatory on create since 000120).
+func invSeedCategory(t *testing.T, router *gin.Engine, token, companyID, merchantID, name string) string {
+	t.Helper()
+	raw, _ := json.Marshal(map[string]any{"name": name})
+	rec := accountRequest(router, http.MethodPost, "/api/v1/inventory/categories", token, companyID, merchantID, raw)
+	m := map[string]any{}
+	_ = json.Unmarshal(rec.Body.Bytes(), &m)
+	data, _ := m["data"].(map[string]any)
+	id, _ := data["id"].(string)
+	if rec.Code != http.StatusCreated || id == "" {
+		t.Fatalf("seed category expected 201, got %d: %v", rec.Code, m)
 	}
 	return id
 }
@@ -96,9 +113,11 @@ func TestInventoryItem_CreateAndGet(t *testing.T) {
 
 	companyID, merchantID, token := invSeed(t, ctx, pool, router, "create", "081234610001")
 	tablet := invUnitID(t, ctx, pool, "tablet")
+	catID := invSeedCategory(t, router, token, companyID, merchantID, "Kat Create")
 
 	status, out, itemID := invCreateItem(t, router, token, companyID, merchantID, "INV-CR-1", map[string]any{
 		"base_unit_id": tablet,
+		"category_id":  catID,
 		"kfa_code":     "930000001",
 		"het_amount":   "15000.00",
 		// chk_item_het_pair: het_amount never travels alone.
@@ -162,6 +181,63 @@ func TestInventoryItem_CreateAndGet(t *testing.T) {
 	row := rows[0].(map[string]any)
 	if row["base_unit_code"] != "tablet" || row["het_amount"] != "15000.00" || row["item_kind"] != "drug" {
 		t.Fatalf("list row = %v", row)
+	}
+}
+
+// TestInventoryItem_CreateAutoCode — keputusan 2026-12-06 chain
+// barang-obat-hulu-hilir: code opsional. Tanpa field code → backend
+// generate "ITM-0001" (max suffix ITM- milik company = 0 → +1, pad 4
+// digit); dengan code custom unik → dipakai apa adanya.
+func TestInventoryItem_CreateAutoCode(t *testing.T) {
+	ctx := context.Background()
+	pool := newTestPostgresPool(t, ctx)
+	redisClient := newTestRedisClient(t, ctx)
+	router := server.NewRouter(pool, redisClient, testConfig())
+
+	companyID, merchantID, token := invSeed(t, ctx, pool, router, "autocode", "081234610002")
+	tablet := invUnitID(t, ctx, pool, "tablet")
+	catID := invSeedCategory(t, router, token, companyID, merchantID, "Kat AutoCode")
+
+	body := map[string]any{
+		// no "code": handler must generate ITM-0001 (fresh company, no ITM- rows).
+		"name": "Auto item", "item_kind": "drug", "pricing_category": "generic",
+		"drug_class": "keras", "base_unit_id": tablet, "category_id": catID,
+		"kfa_code": "930000081",
+	}
+	raw, _ := json.Marshal(body)
+	rec := accountRequest(router, http.MethodPost, "/api/v1/inventory/items", token, companyID, merchantID, raw)
+	out := map[string]any{}
+	_ = json.Unmarshal(rec.Body.Bytes(), &out)
+	data := invDetail(t, rec.Code, out, http.StatusCreated)
+	generated, _ := data["code"].(string)
+	if !regexp.MustCompile(`^ITM-\d{4}$`).MatchString(generated) {
+		t.Fatalf("generated code = %q, want ITM-\\d{4}", generated)
+	}
+
+	// Custom code is taken as-is.
+	status, out, _ := invCreateItem(t, router, token, companyID, merchantID, "MY-CUSTOM-1", map[string]any{
+		"base_unit_id": tablet,
+		"category_id":  catID,
+		"kfa_code":     "930000083",
+	})
+	data = invDetail(t, status, out, http.StatusCreated)
+	if data["code"] != "MY-CUSTOM-1" {
+		t.Fatalf("custom code = %v, want MY-CUSTOM-1", data["code"])
+	}
+
+	// Second auto create continues the sequence: max suffix now 1 → ITM-0002.
+	body2 := map[string]any{
+		"name": "Auto item 2", "item_kind": "drug", "pricing_category": "generic",
+		"drug_class": "keras", "base_unit_id": tablet, "category_id": catID,
+		"kfa_code": "930000082",
+	}
+	raw2, _ := json.Marshal(body2)
+	rec2 := accountRequest(router, http.MethodPost, "/api/v1/inventory/items", token, companyID, merchantID, raw2)
+	out2 := map[string]any{}
+	_ = json.Unmarshal(rec2.Body.Bytes(), &out2)
+	data2 := invDetail(t, rec2.Code, out2, http.StatusCreated)
+	if data2["code"] != "ITM-0002" {
+		t.Fatalf("second generated code = %v, want ITM-0002", data2["code"])
 	}
 }
 
