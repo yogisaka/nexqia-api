@@ -72,12 +72,12 @@ func TestStockDB_Constraints(t *testing.T) {
 		`INSERT INTO inventory.lot (company_id, item_id, batch_no, expiry_date, is_recalled)
 			VALUES ($1,$2,'BATCH-RECALL',DATE '2028-06-30',true)`, companyID, itemID)
 	savepointExec(t, ctx, tx, "purchase receipt without supplier", "chk_goods_receipt_supplier",
-		`INSERT INTO inventory.goods_receipt (company_id, merchant_id, supplier_id, location_id, source, received_on)
-			VALUES ($1,$2,NULL,$3,'purchase',CURRENT_DATE)`,
+		`INSERT INTO inventory.goods_receipt (company_id, merchant_id, supplier_id, location_id, source, received_on, receipt_no)
+			VALUES ($1,$2,NULL,$3,'purchase',CURRENT_DATE,'GR-20261207-0001')`,
 		companyID, merchantID, locationID)
 	savepointExec(t, ctx, tx, "void receipt without reason", "chk_goods_receipt_void",
-		`INSERT INTO inventory.goods_receipt (company_id, merchant_id, supplier_id, location_id, source, received_on, status, posted_at, void_reason)
-			VALUES ($1,$2,NULL,$3,'grant',CURRENT_DATE,'void',now(),NULL)`,
+		`INSERT INTO inventory.goods_receipt (company_id, merchant_id, supplier_id, location_id, source, received_on, status, posted_at, void_reason, receipt_no)
+			VALUES ($1,$2,NULL,$3,'grant',CURRENT_DATE,'void',now(),NULL,'GR-20261207-0002')`,
 		companyID, merchantID, locationID)
 	savepointExec(t, ctx, tx, "stock level max below min", "chk_stock_level_range",
 		`INSERT INTO inventory.stock_level (company_id, merchant_id, location_id, item_id, min_qty, max_qty)
@@ -264,8 +264,8 @@ func TestStockDB_Procurement(t *testing.T) {
 
 	// (e) goods_receipt.purchase_order_id is nullable — insert without it passes.
 	if _, err := txA.Exec(ctx, `
-		INSERT INTO inventory.goods_receipt (company_id, merchant_id, supplier_id, location_id, source, received_on)
-		VALUES ($1,$2,$3,$4,'purchase',CURRENT_DATE)`,
+		INSERT INTO inventory.goods_receipt (company_id, merchant_id, supplier_id, location_id, source, received_on, receipt_no)
+		VALUES ($1,$2,$3,$4,'purchase',CURRENT_DATE,'GR-20261207-0001')`,
 		companyID, merchantA, supplierID, locationID); err != nil {
 		t.Fatalf("insert goods_receipt without PO link: %v", err)
 	}
