@@ -50,6 +50,22 @@ func contractPriceJSON(p sqlcgen.InventoryContractPrice) gin.H {
 	}
 }
 
+// contractPricePagedJSON renders a paged contract-price row: the legacy
+// contractPriceJSON keys PLUS supplier_name/item_code/item_name and the
+// DERIVED active flag (valid_until IS NULL OR valid_until >= CURRENT_DATE).
+func contractPricePagedJSON(r sqlcgen.ListContractPricesPagedRow) gin.H {
+	return gin.H{
+		"id": r.ID.String(), "supplier_id": r.SupplierID.String(),
+		"item_id": r.ItemID.String(), "item_unit_id": r.ItemUnitID.String(),
+		"kind": r.Kind, "pack_price": numericExact(r.PackPrice),
+		"valid_from": dateText(r.ValidFrom), "valid_until": dateOrNil(r.ValidUntil),
+		"note": textOrNil(r.Note), "created_at": tsOrNil(r.CreatedAt),
+		"supplier_name": r.SupplierName,
+		"item_code":     r.ItemCode, "item_name": r.ItemName,
+		"active": r.Active.Bool,
+	}
+}
+
 func procurementSettingJSON(s sqlcgen.InventoryProcurementSetting) gin.H {
 	return gin.H{
 		"mode":                     s.Mode,
@@ -64,6 +80,19 @@ func procurementCentralItemJSON(r sqlcgen.InventoryProcurementCentralItem) gin.H
 		"id":         r.ID.String(),
 		"item_id":    r.ItemID.String(),
 		"created_at": tsOrNil(r.CreatedAt),
+	}
+}
+
+// procurementCentralItemPagedJSON renders a paged central-item row: legacy
+// keys PLUS item_code/item_name and active = inventory.item.is_active.
+func procurementCentralItemPagedJSON(r sqlcgen.ListProcurementCentralItemsPagedRow) gin.H {
+	return gin.H{
+		"id":         r.ID.String(),
+		"item_id":    r.ItemID.String(),
+		"created_at": tsOrNil(r.CreatedAt),
+		"item_code":  r.ItemCode,
+		"item_name":  r.ItemName,
+		"active":     r.Active,
 	}
 }
 
@@ -92,16 +121,71 @@ func ListContractPricesHandler(c *gin.Context) {
 		return
 	}
 	q := sqlcgen.New(TxFromContext(c))
-	rows, err := q.ListContractPrices(c.Request.Context(), AuthCompanyID(c))
+	// Dual-shape (plan 2026-12-05-gudang-p1b Task 2): without limit/offset the
+	// legacy unfiltered list is returned unchanged ({"data":[…],"meta":{}}).
+	if c.Query("limit") == "" && c.Query("offset") == "" {
+		rows, err := q.ListContractPrices(c.Request.Context(), AuthCompanyID(c))
+		if err != nil {
+			respondInternalError(c, err)
+			return
+		}
+		data := make([]gin.H, 0, len(rows))
+		for _, p := range rows {
+			data = append(data, contractPriceJSON(p))
+		}
+		c.JSON(http.StatusOK, gin.H{"data": data, "meta": gin.H{}})
+		return
+	}
+	// Paged form: supplier_id/q/active apply here only; limit falls back to 20.
+	limit, offset := paginationParamsDefault(c, 20)
+	var supplierID pgtype.UUID
+	if c.Query("supplier_id") != "" {
+		id, okS := parseUUID(c.Query("supplier_id"))
+		if !okS {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid supplier_id"})
+			return
+		}
+		supplierID = id
+	}
+	// active=true → only contracts in force today; active=false → expired.
+	var isActive pgtype.Bool
+	switch c.Query("active") {
+	case "true":
+		isActive = pgtype.Bool{Bool: true, Valid: true}
+	case "false":
+		isActive = pgtype.Bool{Bool: false, Valid: true}
+	case "":
+	default:
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid active"})
+		return
+	}
+	qv := c.Query("q")
+	params := sqlcgen.ListContractPricesPagedParams{
+		CompanyID:  AuthCompanyID(c),
+		SupplierID: supplierID,
+		Q:          pgtype.Text{String: qv, Valid: qv != ""},
+		IsActive:   isActive,
+		RowLimit:   pgtype.Int4{Int32: limit, Valid: true},
+		RowOffset:  pgtype.Int4{Int32: offset, Valid: true},
+	}
+	rows, err := q.ListContractPricesPaged(c.Request.Context(), params)
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	total, err := q.CountContractPrices(c.Request.Context(), sqlcgen.CountContractPricesParams{
+		CompanyID: params.CompanyID, SupplierID: params.SupplierID,
+		Q: params.Q, IsActive: params.IsActive,
+	})
 	if err != nil {
 		respondInternalError(c, err)
 		return
 	}
 	data := make([]gin.H, 0, len(rows))
 	for _, p := range rows {
-		data = append(data, contractPriceJSON(p))
+		data = append(data, contractPricePagedJSON(p))
 	}
-	c.JSON(http.StatusOK, gin.H{"data": data, "meta": gin.H{}})
+	c.JSON(http.StatusOK, gin.H{"data": data, "meta": gin.H{"limit": limit, "offset": offset, "total": total}})
 }
 
 type contractPriceRequest struct {
@@ -384,16 +468,61 @@ func ListProcurementCentralItemsHandler(c *gin.Context) {
 		return
 	}
 	q := sqlcgen.New(TxFromContext(c))
-	rows, err := q.ListProcurementCentralItems(c.Request.Context(), companyID)
+	// Dual-shape (plan 2026-12-05-gudang-p1b Task 2): without limit/offset the
+	// legacy unfiltered list is returned unchanged ({"data":[…],"meta":{}}).
+	if c.Query("limit") == "" && c.Query("offset") == "" {
+		rows, err := q.ListProcurementCentralItems(c.Request.Context(), companyID)
+		if err != nil {
+			respondInternalError(c, err)
+			return
+		}
+		data := make([]gin.H, 0, len(rows))
+		for _, r := range rows {
+			data = append(data, procurementCentralItemJSON(r))
+		}
+		c.JSON(http.StatusOK, gin.H{"data": data, "meta": gin.H{}})
+		return
+	}
+	// Paged form: q/active apply here only; limit falls back to 20. active is
+	// the inventory.item.is_active flag (the central-item table has no status
+	// column of its own).
+	limit, offset := paginationParamsDefault(c, 20)
+	var isActive pgtype.Bool
+	switch c.Query("active") {
+	case "true":
+		isActive = pgtype.Bool{Bool: true, Valid: true}
+	case "false":
+		isActive = pgtype.Bool{Bool: false, Valid: true}
+	case "":
+	default:
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid active"})
+		return
+	}
+	qv := c.Query("q")
+	params := sqlcgen.ListProcurementCentralItemsPagedParams{
+		CompanyID: companyID,
+		Q:         pgtype.Text{String: qv, Valid: qv != ""},
+		IsActive:  isActive,
+		RowLimit:  pgtype.Int4{Int32: limit, Valid: true},
+		RowOffset: pgtype.Int4{Int32: offset, Valid: true},
+	}
+	rows, err := q.ListProcurementCentralItemsPaged(c.Request.Context(), params)
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	total, err := q.CountProcurementCentralItems(c.Request.Context(), sqlcgen.CountProcurementCentralItemsParams{
+		CompanyID: params.CompanyID, Q: params.Q, IsActive: params.IsActive,
+	})
 	if err != nil {
 		respondInternalError(c, err)
 		return
 	}
 	data := make([]gin.H, 0, len(rows))
 	for _, r := range rows {
-		data = append(data, procurementCentralItemJSON(r))
+		data = append(data, procurementCentralItemPagedJSON(r))
 	}
-	c.JSON(http.StatusOK, gin.H{"data": data, "meta": gin.H{}})
+	c.JSON(http.StatusOK, gin.H{"data": data, "meta": gin.H{"limit": limit, "offset": offset, "total": total}})
 }
 
 type putProcurementCentralItemsRequest struct {

@@ -248,3 +248,65 @@ WHERE merchant_id = sqlc.arg(merchant_id)
   AND (sqlc.narg(status)::text IS NULL OR status = sqlc.narg(status))
   AND (sqlc.narg(supplier_id)::uuid IS NULL OR supplier_id = sqlc.narg(supplier_id))
   AND (sqlc.narg(q)::text IS NULL OR po_no ILIKE '%' || sqlc.narg(q)::text || '%');
+
+-- §4.1 dual-shape paged lists (plan 2026-12-05-gudang-p1b Task 2): the
+-- filters below apply ONLY to the ?limit/offset form — the legacy
+-- ListContractPrices/ListProcurementCentralItems stay untouched. NULL limit
+-- means unlimited; NULL offset means 0. `active` is DERIVED (no column):
+-- contract = valid_until IS NULL OR valid_until >= CURRENT_DATE, central
+-- item = inventory.item.is_active. `q` matches item name/code (and the
+-- supplier name for contract prices).
+-- name: ListContractPricesPaged :many
+SELECT cp.*, s.name AS supplier_name, i.code AS item_code, i.name AS item_name,
+       (cp.valid_until IS NULL OR cp.valid_until >= CURRENT_DATE) AS active
+FROM inventory.contract_price cp
+JOIN core.supplier s ON s.id = cp.supplier_id
+JOIN inventory.item i ON i.id = cp.item_id
+WHERE cp.company_id = sqlc.arg(company_id)
+  AND (sqlc.narg(supplier_id)::uuid IS NULL OR cp.supplier_id = sqlc.narg(supplier_id))
+  AND (sqlc.narg(q)::text IS NULL
+       OR i.name ILIKE '%' || sqlc.narg(q)::text || '%'
+       OR i.code ILIKE '%' || sqlc.narg(q)::text || '%'
+       OR s.name ILIKE '%' || sqlc.narg(q)::text || '%')
+  AND (sqlc.narg(is_active)::boolean IS NULL
+       OR (sqlc.narg(is_active)::boolean
+           AND (cp.valid_until IS NULL OR cp.valid_until >= CURRENT_DATE))
+       OR (NOT sqlc.narg(is_active)::boolean AND cp.valid_until < CURRENT_DATE))
+ORDER BY cp.supplier_id, cp.item_id, cp.item_unit_id, cp.kind, cp.valid_from DESC, cp.id
+LIMIT sqlc.narg(row_limit)::integer OFFSET sqlc.narg(row_offset)::integer;
+
+-- name: CountContractPrices :one
+SELECT COUNT(*) FROM inventory.contract_price cp
+JOIN core.supplier s ON s.id = cp.supplier_id
+JOIN inventory.item i ON i.id = cp.item_id
+WHERE cp.company_id = sqlc.arg(company_id)
+  AND (sqlc.narg(supplier_id)::uuid IS NULL OR cp.supplier_id = sqlc.narg(supplier_id))
+  AND (sqlc.narg(q)::text IS NULL
+       OR i.name ILIKE '%' || sqlc.narg(q)::text || '%'
+       OR i.code ILIKE '%' || sqlc.narg(q)::text || '%'
+       OR s.name ILIKE '%' || sqlc.narg(q)::text || '%')
+  AND (sqlc.narg(is_active)::boolean IS NULL
+       OR (sqlc.narg(is_active)::boolean
+           AND (cp.valid_until IS NULL OR cp.valid_until >= CURRENT_DATE))
+       OR (NOT sqlc.narg(is_active)::boolean AND cp.valid_until < CURRENT_DATE));
+
+-- name: ListProcurementCentralItemsPaged :many
+SELECT pci.*, i.code AS item_code, i.name AS item_name, i.is_active AS active
+FROM inventory.procurement_central_item pci
+JOIN inventory.item i ON i.id = pci.item_id
+WHERE pci.company_id = sqlc.arg(company_id)
+  AND i.is_active = COALESCE(sqlc.narg(is_active)::boolean, i.is_active)
+  AND (sqlc.narg(q)::text IS NULL
+       OR i.name ILIKE '%' || sqlc.narg(q)::text || '%'
+       OR i.code ILIKE '%' || sqlc.narg(q)::text || '%')
+ORDER BY pci.created_at, pci.id
+LIMIT sqlc.narg(row_limit)::integer OFFSET sqlc.narg(row_offset)::integer;
+
+-- name: CountProcurementCentralItems :one
+SELECT COUNT(*) FROM inventory.procurement_central_item pci
+JOIN inventory.item i ON i.id = pci.item_id
+WHERE pci.company_id = sqlc.arg(company_id)
+  AND i.is_active = COALESCE(sqlc.narg(is_active)::boolean, i.is_active)
+  AND (sqlc.narg(q)::text IS NULL
+       OR i.name ILIKE '%' || sqlc.narg(q)::text || '%'
+       OR i.code ILIKE '%' || sqlc.narg(q)::text || '%');

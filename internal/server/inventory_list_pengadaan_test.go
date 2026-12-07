@@ -5,6 +5,7 @@ package server_test
 import (
 	"net/http"
 	"testing"
+	"time"
 )
 
 // Tests for the dual-shape procurement list endpoints (plan
@@ -204,5 +205,198 @@ func TestPengadaanListLegacyShape(t *testing.T) {
 	})
 	t.Run("purchase-orders", func(t *testing.T) {
 		assertLegacy(t, "purchase-orders")
+	})
+}
+
+// assertLegacyPath is assertLegacyPath for company-level endpoints that do
+// not live under /merchants/{id} (contract-prices, procurement-central-items).
+func assertLegacyPath(t *testing.T, e *grEnv, path string) {
+	t.Helper()
+	status, legacy := grRequest(t, e, http.MethodGet, path, nil)
+	if status != http.StatusOK {
+		t.Fatalf("legacy %s expected 200, got %d: %v", path, status, legacy)
+	}
+	meta, ok := legacy["meta"].(map[string]any)
+	if !ok || len(meta) != 0 {
+		t.Fatalf("legacy %s meta = %v, want empty {}", path, legacy["meta"])
+	}
+	if _, ok := legacy["data"].([]any); !ok {
+		t.Fatalf("legacy %s data missing: %v", path, legacy)
+	}
+	legacyKeys := pengadaanRowKeys(t, legacy)
+	status, paged := grRequest(t, e, http.MethodGet, path+"?limit=20&offset=0", nil)
+	if status != http.StatusOK {
+		t.Fatalf("paged %s expected 200, got %d: %v", path, status, paged)
+	}
+	pagedKeys := pengadaanRowKeys(t, paged)
+	for k := range legacyKeys {
+		if !pagedKeys[k] {
+			t.Fatalf("paged %s row missing legacy key %q (legacy=%v paged=%v)",
+				path, k, legacyKeys, pagedKeys)
+		}
+	}
+}
+
+// pengadaanSeedContract creates one contract price via PUT /contract-prices.
+// validUntil empty = contract still active; past range = expired.
+func pengadaanSeedContract(t *testing.T, e *grEnv, itemID, unitID, supplierID, validFrom, validUntil string) map[string]any {
+	t.Helper()
+	body := map[string]any{
+		"supplier_id": supplierID, "item_id": itemID, "item_unit_id": unitID,
+		"kind": "purchase", "pack_price": "15000.00", "valid_from": validFrom,
+	}
+	if validUntil != "" {
+		body["valid_until"] = validUntil
+	}
+	status, out := grRequest(t, e, http.MethodPut, "/api/v1/contract-prices", body)
+	if status != http.StatusCreated {
+		t.Fatalf("create contract price expected 201, got %d: %v", status, out)
+	}
+	return out["data"].(map[string]any)
+}
+
+// pengadaanSeedCentral replaces the company central-item list with the ids.
+func pengadaanSeedCentral(t *testing.T, e *grEnv, itemIDs []string) {
+	t.Helper()
+	status, out := grRequest(t, e, http.MethodPut,
+		"/api/v1/companies/"+e.companyID+"/procurement-central-items",
+		map[string]any{"item_ids": itemIDs})
+	if status != http.StatusOK {
+		t.Fatalf("put central items expected 200, got %d: %v", status, out)
+	}
+}
+
+// pengadaanSeedInactiveItem inserts an inactive item straight via SQL
+// (kind general — no kfa CHECK) and returns its id.
+func pengadaanSeedInactiveItem(t *testing.T, e *grEnv, code string) string {
+	t.Helper()
+	tablet := invUnitID(t, e.ctx, e.pool, "tablet")
+	tx := runtimeTenantTx(t, e.ctx, e.pool, e.companyID, e.merchantID)
+	var id string
+	if err := tx.QueryRow(e.ctx, `
+		INSERT INTO inventory.item
+			(company_id, code, name, item_kind, pricing_category, base_unit_id, is_active)
+		VALUES ($1, $2, $3, 'general', 'other', $4, false)
+		RETURNING id::text`,
+		e.companyID, code, code+" name", tablet).Scan(&id); err != nil {
+		t.Fatalf("insert inactive item: %v", err)
+	}
+	if err := tx.Commit(e.ctx); err != nil {
+		t.Fatalf("commit inactive item: %v", err)
+	}
+	return id
+}
+
+// TestPengadaanListContractAndCentral — the paged contract-price and central
+// item lists: active=false only returns expired contracts (valid_until <
+// today), meta.total counts the filtered rows, and the derived flags/
+// enrichment keys (supplier_name, item_code, item_name, active) are present.
+func TestPengadaanListContractAndCentral(t *testing.T) {
+	e := grSetup(t, "pgcc", "081234640005")
+	itemID, unitID := grItem(t, e, "PG-CC-1", nil)
+	sup := grCreateSupplier(t, e, "PG-CC")
+	today := time.Now().Format("2006-01-02")
+	past := time.Now().AddDate(0, 0, -10).Format("2006-01-02")
+	yesterday := time.Now().AddDate(0, 0, -1).Format("2006-01-02")
+	activeC := pengadaanSeedContract(t, e, itemID, unitID, sup, today, "")
+	expiredC := pengadaanSeedContract(t, e, itemID, unitID, sup, past, yesterday)
+
+	// active=false → only the expired contract survives.
+	status, out := grRequest(t, e, http.MethodGet, "/api/v1/contract-prices?limit=20&offset=0&active=false", nil)
+	if status != http.StatusOK {
+		t.Fatalf("contract list active=false expected 200, got %d: %v", status, out)
+	}
+	rows, _ := out["data"].([]any)
+	if len(rows) != 1 || rows[0].(map[string]any)["id"] != expiredC["id"] {
+		t.Fatalf("active=false rows = %v, want only %s", rows, expiredC["id"])
+	}
+	if out["meta"].(map[string]any)["total"].(float64) != 1 {
+		t.Fatalf("meta.total = %v, want 1", out["meta"])
+	}
+
+	// active=true → only the contract in force today.
+	status, out = grRequest(t, e, http.MethodGet, "/api/v1/contract-prices?limit=20&offset=0&active=true", nil)
+	if status != http.StatusOK {
+		t.Fatalf("contract list active=true expected 200, got %d: %v", status, out)
+	}
+	rows, _ = out["data"].([]any)
+	if len(rows) != 1 || rows[0].(map[string]any)["id"] != activeC["id"] {
+		t.Fatalf("active=true rows = %v, want only %s", rows, activeC["id"])
+	}
+
+	// Unfiltered paged form returns both, with the enriched keys.
+	status, out = grRequest(t, e, http.MethodGet, "/api/v1/contract-prices?limit=20&offset=0", nil)
+	if status != http.StatusOK {
+		t.Fatalf("contract paged list expected 200, got %d: %v", status, out)
+	}
+	rows, _ = out["data"].([]any)
+	if len(rows) != 2 || out["meta"].(map[string]any)["total"].(float64) != 2 {
+		t.Fatalf("paged contract rows/meta = %v", out)
+	}
+	row := rows[0].(map[string]any)
+	for _, k := range []string{"id", "supplier_id", "item_id", "item_unit_id", "kind",
+		"pack_price", "valid_from", "valid_until", "note", "created_at"} {
+		if _, ok := row[k]; !ok {
+			t.Fatalf("paged contract row missing legacy key %q: %v", k, row)
+		}
+	}
+	for _, k := range []string{"supplier_name", "item_code", "item_name", "active"} {
+		if _, ok := row[k]; !ok {
+			t.Fatalf("paged contract row missing new key %q: %v", k, row)
+		}
+	}
+	if row["supplier_name"] != "Supplier PG-CC" || row["active"] != true {
+		t.Fatalf("row enrichment wrong: %v", row)
+	}
+
+	// Central items: seeded list, paged form carries item_code/item_name and
+	// active = inventory.item.is_active (an inactive item lists as active=false).
+	inactiveID := pengadaanSeedInactiveItem(t, e, "PG-CC-INA")
+	pengadaanSeedCentral(t, e, []string{itemID, inactiveID})
+	status, out = grRequest(t, e, http.MethodGet,
+		"/api/v1/companies/"+e.companyID+"/procurement-central-items?limit=20&offset=0&active=false", nil)
+	if status != http.StatusOK {
+		t.Fatalf("central list active=false expected 200, got %d: %v", status, out)
+	}
+	rows, _ = out["data"].([]any)
+	if len(rows) != 1 || rows[0].(map[string]any)["item_id"] != inactiveID {
+		t.Fatalf("central active=false rows = %v, want only item %s", rows, inactiveID)
+	}
+	if rows[0].(map[string]any)["active"] != false {
+		t.Fatalf("central inactive row active flag wrong: %v", rows[0])
+	}
+	if out["meta"].(map[string]any)["total"].(float64) != 1 {
+		t.Fatalf("central meta.total = %v, want 1", out["meta"])
+	}
+	status, out = grRequest(t, e, http.MethodGet,
+		"/api/v1/companies/"+e.companyID+"/procurement-central-items?limit=20&offset=0&q=PG-CC-1", nil)
+	if status != http.StatusOK {
+		t.Fatalf("central q list expected 200, got %d: %v", status, out)
+	}
+	rows, _ = out["data"].([]any)
+	if len(rows) != 1 || rows[0].(map[string]any)["item_id"] != itemID {
+		t.Fatalf("central q=PG-CC-1 rows = %v", rows)
+	}
+	if rows[0].(map[string]any)["item_code"] != "PG-CC-1" {
+		t.Fatalf("central item_code = %v, want PG-CC-1", rows[0].(map[string]any)["item_code"])
+	}
+}
+
+// Task 2 legacy-shape subtests: without limit/offset /contract-prices and
+// /companies/{id}/procurement-central-items keep the {"data":[…],"meta":{}}
+// shape and the paged row keys stay a superset of the legacy keys.
+func TestPengadaanListLegacyShapeCompanyLevel(t *testing.T) {
+	e := grSetup(t, "pgleg2", "081234640006")
+
+	t.Run("contract-prices", func(t *testing.T) {
+		itemID, unitID := grItem(t, e, "PG-L-CP", nil)
+		sup := grCreateSupplier(t, e, "PG-LCP")
+		pengadaanSeedContract(t, e, itemID, unitID, sup, time.Now().Format("2006-01-02"), "")
+		assertLegacyPath(t, e, "/api/v1/contract-prices")
+	})
+	t.Run("procurement-central-items", func(t *testing.T) {
+		itemID, _ := grItem(t, e, "PG-L-CI", nil)
+		pengadaanSeedCentral(t, e, []string{itemID})
+		assertLegacyPath(t, e, "/api/v1/companies/"+e.companyID+"/procurement-central-items")
 	})
 }
