@@ -11,10 +11,12 @@
 package server
 
 import (
+	"bytes"
 	"encoding/csv"
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"mime/multipart"
 	"net/http"
 	"strings"
@@ -30,12 +32,14 @@ import (
 	"github.com/yogisaka/nexqia-api/internal/db/sqlcgen"
 )
 
-const (
-	// maxItemsImportBytes caps the uploaded CSV at 10 MB (§11 V6).
-	maxItemsImportBytes = 10 << 20
-	// maxItemsImportRows caps one import file at 5000 data rows (§5.6).
-	maxItemsImportRows = 5000
-)
+// PermStockImport gates the gudang import endpoints (migrasi 000126 izin
+// inventory.stock.import; plan 2026-12-05-gudang-p2-api-ekspor-impor —
+// deklarasi mengikuti konvensi PermStockView di stock_report.go).
+const PermStockImport = "inventory.stock.import"
+
+// Batas impor item kini tinggal di modul CSV bersama (csvio.go): csvMaxBytes
+// (10 MB) dan csvMaxRows (5000 baris data); saldo awal memakai
+// csvMaxRowsOpening (50000).
 
 // itemKindValues mirrors the inventory.item item_kind CHECK (000067:58).
 var itemKindValues = []string{"drug", "vaccine", "medical_device", "material", "reagent", "general"}
@@ -68,30 +72,57 @@ func (r itemsCSVRow) get(col string) string {
 	return strings.TrimSpace(r.cells[col])
 }
 
-// parseItemsCSV reads the uploaded multipart file, enforces the 10 MB /
-// 5000-row caps and the exact 16-column template header, and returns the
-// data rows. Structural failures return *csvFileError (400).
-func parseItemsCSV(fh *multipart.FileHeader) ([]itemsCSVRow, error) {
+// csvHeaderLine returns the first physical line of a CSV payload (the
+// delimiter is detected on the header line only).
+func csvHeaderLine(b []byte) []byte {
+	if i := bytes.IndexByte(b, '\n'); i >= 0 {
+		return bytes.TrimSuffix(b[:i], []byte("\r"))
+	}
+	return b
+}
+
+// readCSVRecords reads an uploaded CSV file: capped at csvMaxBytes, BOM
+// stripped, delimiter detected from the header line (koma menang seri per
+// RFC 4180), then fully parsed. Structural failures return *csvFileError.
+// Berkas koma berperilaku identik dengan parser lama; berkas titik-koma
+// ber-BOM kini juga diterima (plan gudang P2 Task 4 kontrak (a)).
+func readCSVRecords(fh *multipart.FileHeader) ([][]string, error) {
 	f, err := fh.Open()
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
-	// Buffered read capped at 10 MB + 1: over-limit uploads are rejected
-	// before parsing (pattern price_list_io.go).
-	buf, err := io.ReadAll(io.LimitReader(f, maxItemsImportBytes+1))
+	buf, err := io.ReadAll(io.LimitReader(f, csvMaxBytes+1))
 	if err != nil {
 		return nil, err
 	}
-	if int64(len(buf)) > maxItemsImportBytes {
+	if int64(len(buf)) > csvMaxBytes {
 		return nil, &csvFileError{"file_too_large", "File melebihi 10 MB — pecah file atau kurangi baris."}
 	}
+	buf = csvStripBOM(buf)
 	if !utf8.Valid(buf) {
 		return nil, &csvFileError{"invalid_template", invalidTemplateMsg}
 	}
-	records, err := csv.NewReader(strings.NewReader(string(buf))).ReadAll()
+	delim, errDelim := csvDetectDelimiter(csvHeaderLine(buf))
+	if errDelim != nil {
+		return nil, &csvFileError{"invalid_template", invalidTemplateMsg}
+	}
+	reader := csv.NewReader(bytes.NewReader(buf))
+	reader.Comma = delim
+	records, err := reader.ReadAll()
 	if err != nil {
 		return nil, &csvFileError{"invalid_template", invalidTemplateMsg}
+	}
+	return records, nil
+}
+
+// parseItemsCSV reads the uploaded multipart file, enforces the 10 MB /
+// 5000-row caps and the exact 16-column template header, and returns the
+// data rows. Structural failures return *csvFileError (400).
+func parseItemsCSV(fh *multipart.FileHeader) ([]itemsCSVRow, error) {
+	records, err := readCSVRecords(fh)
+	if err != nil {
+		return nil, err
 	}
 	if len(records) == 0 {
 		return nil, &csvFileError{"invalid_template", invalidTemplateMsg}
@@ -114,7 +145,7 @@ func parseItemsCSV(fh *multipart.FileHeader) ([]itemsCSVRow, error) {
 		}
 	}
 	data := records[1:]
-	if len(data) > maxItemsImportRows {
+	if len(data) > csvMaxRows {
 		return nil, &csvFileError{"too_many_rows", "File melebihi 5000 baris — pecah file atau kurangi baris."}
 	}
 	rows := make([]itemsCSVRow, 0, len(data))
@@ -395,6 +426,8 @@ func itemRowDBMessage(err error, code string) (string, bool) {
 func registerInventoryImportRoutes(rg *gin.RouterGroup) {
 	rg.POST("/inventory/items-import/validate", ValidateItemsImportHandler)
 	rg.POST("/inventory/items-import", ImportItemsImportHandler)
+	rg.POST("/merchants/:id/stock/import-validate", ImportOpeningBalanceValidateHandler)
+	rg.POST("/merchants/:id/stock/import-apply", ImportOpeningBalanceApplyHandler)
 }
 
 // ValidateItemsImportHandler godoc
@@ -631,4 +664,543 @@ rowLoop:
 		imported++
 	}
 	c.JSON(http.StatusOK, gin.H{"data": gin.H{"imported": imported, "skipped": skipped, "errors": errs}, "meta": gin.H{}})
+}
+
+// ── Impor saldo awal (opening balance) ───────────────────────────────────
+// Plan 2026-12-05-gudang-p2-api-ekspor-impor Task 4 (spec §5.3): dua
+// langkah import-validate/import-apply atas template yang PERSIS sama dengan
+// header ekspor saldo (stockExportCSVHeader, inventory_export.go). Apply
+// membuat SATU goods_receipt status posted bernote 'IMPORT:<batch_id>' per
+// kelompok `source` distinct (program|grant, constraint chk_goods_receipt_
+// supplier 000071:132) lalu memakai jalur posting GR existing: lot
+// (UpsertReceiptLot), HPP moving-average (ApplyReceiptMovingAverage) dan
+// saldo (applyStockMove) di dalam SATU transaksi request. unit_code wajib
+// satuan dasar item (stok selalu satuan dasar, spec §5.3). Idempoten via
+// import_batch (migrasi 000126) UNIQUE (merchant_id, kind, batch_key).
+
+// openingBalanceCSVRow is one parsed data row of the opening-balance
+// template; cells are looked up by header name.
+type openingBalanceCSVRow struct {
+	num   int // 1-based FILE row number (row 1 = header)
+	cells map[string]string
+}
+
+func (r openingBalanceCSVRow) get(col string) string {
+	return strings.TrimSpace(r.cells[col])
+}
+
+// openingRowError is a per-row validation failure shaped exactly like the
+// validate contract: {"line":17,"column":"exp_date","code":"INVALID_DATE",
+// "reason":"Format tanggal harus YYYY-MM-DD"}.
+type openingRowError struct {
+	line   int
+	column string
+	code   string
+	reason string
+}
+
+func (e openingRowError) h() gin.H {
+	return gin.H{"line": e.line, "column": e.column, "code": e.code, "reason": e.reason}
+}
+
+// parseOpeningBalanceCSV parses the opening-balance template (9 kolom persis
+// stockExportCSVHeader): ≤ csvMaxBytes, BOM dibuang, pemisah terdeteksi,
+// baris data maks csvMaxRowsOpening. Struktur salah → 400 error kode
+// HEADER_MISMATCH / TOO_MANY_ROWS / file_too_large (literal kontrak).
+func parseOpeningBalanceCSV(fh *multipart.FileHeader) ([]openingBalanceCSVRow, error) {
+	records, err := readCSVRecords(fh)
+	if err != nil {
+		var fe *csvFileError
+		if errors.As(err, &fe) && fe.code == "invalid_template" {
+			// Kesalahan struktural opening-balance dilaporkan sebagai
+			// HEADER_MISMATCH (400 {"error":"HEADER_MISMATCH"}).
+			return nil, &csvFileError{"HEADER_MISMATCH", ""}
+		}
+		return nil, err
+	}
+	if len(records) == 0 {
+		return nil, &csvFileError{"HEADER_MISMATCH", ""}
+	}
+	header := records[0]
+	idx := make(map[string]int, len(header))
+	for i, col := range header {
+		if _, dup := idx[col]; dup {
+			return nil, &csvFileError{"HEADER_MISMATCH", ""}
+		}
+		idx[col] = i
+	}
+	for _, col := range stockExportCSVHeader {
+		if _, ok := idx[col]; !ok {
+			return nil, &csvFileError{"HEADER_MISMATCH", ""}
+		}
+	}
+	data := records[1:]
+	if len(data) > csvMaxRowsOpening {
+		return nil, &csvFileError{"TOO_MANY_ROWS", ""}
+	}
+	rows := make([]openingBalanceCSVRow, 0, len(data))
+	for i, rec := range data {
+		if len(rec) != len(header) {
+			return nil, &csvFileError{"HEADER_MISMATCH", ""}
+		}
+		cells := make(map[string]string, len(header))
+		for col, j := range idx {
+			cells[col] = strings.TrimSpace(rec[j])
+		}
+		rows = append(rows, openingBalanceCSVRow{num: i + 2, cells: cells})
+	}
+	return rows, nil
+}
+
+// openingResolvedRow is a fully resolved, valid CSV row: everything the
+// posting pass needs already looked up.
+type openingResolvedRow struct {
+	num      int
+	itemID   pgtype.UUID
+	item     sqlcgen.InventoryItem
+	locID    pgtype.UUID
+	source   string
+	batchNo  string
+	ed       pgtype.Date
+	qty      pgtype.Numeric
+	qtyMilli int64
+	unitCost pgtype.Numeric
+	serials  []string
+}
+
+// resolveOpeningRows validates and resolves every parsed row (NO writes):
+// item aktif by code, lokasi ber-fungsi warehouse by code, source
+// program|grant, unit_code = satuan dasar item, qty/unit_cost desimal
+// titik, tanggal YYYY-MM-DD, jumlah nomor seri = qty dasar, plus duplikasi
+// baris/seri di dalam file. Return: baris valid, daftar kegagalan (urut
+// baris), atau error internal.
+func resolveOpeningRows(c *gin.Context, q *sqlcgen.Queries, rows []openingBalanceCSVRow, merchantID pgtype.UUID) ([]openingResolvedRow, []gin.H, error) {
+	ctx := c.Request.Context()
+	resolved := make([]openingResolvedRow, 0, len(rows))
+	failed := make([]gin.H, 0)
+	rowKeyFirst := make(map[string]int, len(rows))
+	serialFirst := make(map[string]int)
+	for _, row := range rows {
+		fail := func(e openingRowError) {
+			failed = append(failed, e.h())
+		}
+		// Item aktif by code (kolom item_code).
+		item, err := q.GetInventoryItemByCode(ctx, sqlcgen.GetInventoryItemByCodeParams{
+			CompanyID: AuthCompanyID(c), Code: row.get("item_code"),
+		})
+		if errors.Is(err, pgx.ErrNoRows) {
+			fail(openingRowError{row.num, "item_code", "UNKNOWN_ITEM",
+				fmt.Sprintf("Barang '%s' tidak ditemukan.", row.get("item_code"))})
+			continue
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+		// Lokasi ber-fungsi warehouse by code (kolom location_code).
+		loc, err := q.GetWarehouseLocationByCode(ctx, sqlcgen.GetWarehouseLocationByCodeParams{
+			MerchantID: merchantID, Code: row.get("location_code"), LocFunction: "warehouse",
+		})
+		if errors.Is(err, pgx.ErrNoRows) {
+			fail(openingRowError{row.num, "location_code", "UNKNOWN_LOCATION",
+				fmt.Sprintf("Lokasi '%s' tidak ditemukan atau bukan gudang.", row.get("location_code"))})
+			continue
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+		// (1) source HANYA program|grant (chk_goods_receipt_supplier).
+		source := row.get("source")
+		if source != "program" && source != "grant" {
+			fail(openingRowError{row.num, "source", "INVALID_VALUE",
+				fmt.Sprintf("Nilai '%s' tidak sah untuk source — gunakan program atau grant.", source)})
+			continue
+		}
+		// (2) unit_code = satuan DASAR item (kolom unit_code).
+		unit, err := q.GetInventoryUnitByCode(ctx, row.get("unit_code"))
+		if errors.Is(err, pgx.ErrNoRows) {
+			fail(openingRowError{row.num, "unit_code", "INVALID_VALUE",
+				fmt.Sprintf("Satuan '%s' tidak dikenal.", row.get("unit_code"))})
+			continue
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+		if unit.ID != item.BaseUnitID {
+			fail(openingRowError{row.num, "unit_code", "NOT_BASE_UNIT", "Bukan satuan dasar item"})
+			continue
+		}
+		// qty: desimal titik, > 0.
+		qtyMilli, ok := parseScaled(row.get("qty"), 3)
+		if !ok || qtyMilli <= 0 {
+			fail(openingRowError{row.num, "qty", "INVALID_VALUE",
+				fmt.Sprintf("Nilai '%s' tidak sah untuk qty — angka desimal dengan titik.", row.get("qty"))})
+			continue
+		}
+		// unit_cost: desimal titik, ≥ 0; kosong = 0.
+		unitCost := scaledToNumeric(0, 6)
+		if v := row.get("unit_cost"); v != "" {
+			uc, err := parseNumeric(v)
+			if err != nil || numericToRat(uc).Sign() < 0 {
+				fail(openingRowError{row.num, "unit_cost", "INVALID_VALUE",
+					fmt.Sprintf("Nilai '%s' tidak sah untuk unit_cost — angka desimal dengan titik.", v)})
+				continue
+			}
+			unitCost = uc
+		}
+		// exp_date: YYYY-MM-DD; wajib untuk barang ber-track expiry.
+		var ed pgtype.Date
+		if v := row.get("exp_date"); v != "" {
+			d, ok := parseDateStr(v)
+			if !ok {
+				fail(openingRowError{row.num, "exp_date", "INVALID_DATE", "Format tanggal harus YYYY-MM-DD"})
+				continue
+			}
+			ed = d
+		} else if item.TrackExpiry {
+			fail(openingRowError{row.num, "exp_date", "INVALID_DATE",
+				"Tanggal kedaluwarsa wajib untuk barang ini."})
+			continue
+		}
+		// batch_no: wajib untuk barang ber-track batch; selain itu lot '-'.
+		batchNo := row.get("batch_no")
+		if item.TrackBatch && batchNo == "" {
+			fail(openingRowError{row.num, "batch_no", "INVALID_VALUE",
+				"No. batch wajib untuk barang ini."})
+			continue
+		}
+		// Nomor seri: split '|', jumlah = qty dasar, unik di dalam file.
+		var serials []string
+		if raw := row.get("serials"); raw != "" {
+			snErr := collectOpeningSerials(serialFirst, raw, row.num, qtyMilli, &serials)
+			if snErr != nil {
+				fail(*snErr)
+				continue
+			}
+		}
+		// Baris duplikat (item+lokasi+source+batch+ED) di dalam file.
+		key := row.get("item_code") + "|" + row.get("location_code") + "|" + source + "|" +
+			batchNo + "|" + dateKey(ed)
+		if first, dup := rowKeyFirst[key]; dup {
+			fail(openingRowError{row.num, "item_code", "DUPLICATE_IN_FILE",
+				fmt.Sprintf("Baris duplikat dengan baris %d pada file yang sama.", first)})
+			continue
+		}
+		rowKeyFirst[key] = row.num
+		resolved = append(resolved, openingResolvedRow{
+			num: row.num, itemID: item.ID, item: item, locID: loc.ID, source: source,
+			batchNo: batchNo, ed: ed, qty: scaledToNumeric(qtyMilli, 3),
+			qtyMilli: qtyMilli, unitCost: unitCost, serials: serials,
+		})
+	}
+	return resolved, failed, nil
+}
+
+// collectOpeningSerials splits the '|'-joined serial cell, enforcing
+// uniqueness within the file and count == base qty (milli-units). A rule
+// breach returns the row error; an empty list means no serials.
+func collectOpeningSerials(serialFirst map[string]int, raw string, num int, qtyMilli int64, out *[]string) *openingRowError {
+	var serials []string
+	for _, sn := range strings.Split(raw, "|") {
+		sn = strings.TrimSpace(sn)
+		if sn == "" {
+			continue
+		}
+		if first, dup := serialFirst[sn]; dup {
+			return &openingRowError{num, "serials", "DUPLICATE_IN_FILE",
+				fmt.Sprintf("Nomor seri '%s' duplikat dengan baris %d pada file yang sama.", sn, first)}
+		}
+		serialFirst[sn] = num
+		serials = append(serials, sn)
+	}
+	if len(serials)*1000 != int(qtyMilli) {
+		return &openingRowError{num, "serials", "INVALID_VALUE",
+			fmt.Sprintf("Jumlah nomor seri (%d) harus sama dengan qty dasar (%s).",
+				len(serials), formatTrimDecimal(qtyMilli, 3))}
+	}
+	*out = serials
+	return nil
+}
+
+// dateKey renders a resolved date ("-" when NULL) for duplicate detection.
+func dateKey(d pgtype.Date) string {
+	if !d.Valid {
+		return "-"
+	}
+	return d.Time.Format("2006-01-02")
+}
+
+// ImportOpeningBalanceValidateHandler godoc
+// @Summary Dry-run validate an opening-balance import CSV
+// @Tags inventory
+// @Accept multipart/form-data
+// @Produce json
+// @Security BearerAuth
+// @Param id path string true "Merchant UUID"
+// @Param file formData file true "CSV file (opening-balance template)"
+// @Success 200 {object} apiResponse
+// @Failure 400 {object} apiErrorResponse
+// @Failure 403 {object} apiErrorResponse
+// @Router /merchants/{id}/stock/import-validate [post]
+func ImportOpeningBalanceValidateHandler(c *gin.Context) {
+	merchantID, ok := parseUUID(c.Param("id"))
+	if !ok {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid id"})
+		return
+	}
+	if !RequirePermissionForMerchant(c, PermStockImport, merchantID) {
+		return
+	}
+	fh, err := c.FormFile("file")
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "file wajib"})
+		return
+	}
+	rows, err := parseOpeningBalanceCSV(fh)
+	if err != nil {
+		respondOpeningFileError(c, err)
+		return
+	}
+	q := sqlcgen.New(TxFromContext(c))
+	_, failed, ierr := resolveOpeningRows(c, q, rows, merchantID)
+	if ierr != nil {
+		respondInternalError(c, ierr)
+		return
+	}
+	total := len(rows)
+	c.JSON(http.StatusOK, gin.H{"data": gin.H{
+		"valid": total - len(failed), "failed": failed, "total": total,
+	}, "meta": gin.H{}})
+}
+
+// respondOpeningFileError answers structural CSV failures: opening-balance
+// codes verbatim (HEADER_MISMATCH / TOO_MANY_ROWS), shared codes with the
+// human message.
+func respondOpeningFileError(c *gin.Context, err error) {
+	var fe *csvFileError
+	if !errors.As(err, &fe) {
+		respondInternalError(c, err)
+		return
+	}
+	if fe.code == "HEADER_MISMATCH" || fe.code == "TOO_MANY_ROWS" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": fe.code})
+		return
+	}
+	c.JSON(http.StatusBadRequest, gin.H{"error": fe.code, "message": fe.message})
+}
+
+// ImportOpeningBalanceApplyHandler godoc
+// @Summary Apply an opening-balance import (posted goods receipts)
+// @Tags inventory
+// @Accept multipart/form-data
+// @Produce json
+// @Security BearerAuth
+// @Param id path string true "Merchant UUID"
+// @Param file formData file true "CSV file (opening-balance template)"
+// @Param batch_key formData string true "Idempotency key"
+// @Success 200 {object} apiResponse
+// @Failure 400 {object} apiErrorResponse
+// @Failure 422 {object} apiErrorResponse
+// @Failure 403 {object} apiErrorResponse
+// @Router /merchants/{id}/stock/import-apply [post]
+func ImportOpeningBalanceApplyHandler(c *gin.Context) {
+	merchantID, ok := parseUUID(c.Param("id"))
+	if !ok {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid id"})
+		return
+	}
+	if !RequirePermissionForMerchant(c, PermStockImport, merchantID) {
+		return
+	}
+	batchKey := strings.TrimSpace(c.PostForm("batch_key"))
+	if batchKey == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "batch_key wajib"})
+		return
+	}
+	fh, err := c.FormFile("file")
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "file wajib"})
+		return
+	}
+	rows, err := parseOpeningBalanceCSV(fh)
+	if err != nil {
+		respondOpeningFileError(c, err)
+		return
+	}
+	q := sqlcgen.New(TxFromContext(c))
+	ctx := c.Request.Context()
+	// Idempoten: batch yang sudah applied → 200 applied:0 + skipped_existing
+	// + batch_id lama (kontrak D2), tanpa validasi ulang.
+	existing, err := q.GetImportBatchByKey(ctx, sqlcgen.GetImportBatchByKeyParams{
+		MerchantID: merchantID, Kind: "opening_balance", BatchKey: batchKey,
+	})
+	if err == nil && existing.Status == "applied" {
+		c.JSON(http.StatusOK, gin.H{"data": gin.H{
+			"applied": 0, "batch_id": existing.ID.String(),
+			"skipped_existing": existing.TotalRows,
+		}, "meta": gin.H{}})
+		return
+	} else if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		respondInternalError(c, err)
+		return
+	}
+	resolved, failed, ierr := resolveOpeningRows(c, q, rows, merchantID)
+	if ierr != nil {
+		respondInternalError(c, ierr)
+		return
+	}
+	total := len(rows)
+	upsert := sqlcgen.UpsertImportBatchResultParams{
+		CompanyID: AuthCompanyID(c), MerchantID: merchantID,
+		Kind: "opening_balance", BatchKey: batchKey, FileName: fh.Filename,
+		TotalRows: int32(total), CreatedBy: AuthUserID(c),
+	}
+	if len(failed) > 0 {
+		// ≥1 baris gagal → 422 tanpa posting; jejak batch 'failed' tetap
+		// tersimpan walau respons ≥400 (KeepTxOnError).
+		upsert.Status = "failed"
+		upsert.FailedRows = int32(len(failed))
+		if _, err := q.UpsertImportBatchResult(ctx, upsert); err != nil {
+			respondInternalError(c, err)
+			return
+		}
+		KeepTxOnError(c)
+		c.JSON(http.StatusUnprocessableEntity, gin.H{"error": "VALIDATION_FAILED", "data": gin.H{
+			"valid": total - len(failed), "failed": failed, "total": total,
+		}, "meta": gin.H{}})
+		return
+	}
+	// Semua valid → SATU transaksi request: batch 'applied' + GR posted per
+	// kelompok source (respons 200 → RunRequestTx commit).
+	upsert.Status = "applied"
+	upsert.FailedRows = 0
+	batch, err := q.UpsertImportBatchResult(ctx, upsert)
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	loc, errLoc := merchantLocation(ctx, q, merchantID)
+	if errLoc != nil {
+		respondInternalError(c, errLoc)
+		return
+	}
+	receivedOn := pgDate(localDayStart(time.Now(), loc))
+	receivedAt := time.Now().UTC()
+	applied := 0
+	for _, src := range []string{"program", "grant"} {
+		var group []openingResolvedRow
+		for _, r := range resolved {
+			if r.source == src {
+				group = append(group, r)
+			}
+		}
+		if len(group) == 0 {
+			continue
+		}
+		// Nomor dokumen GR (pola CreateGoodsReceiptHandler): lock harian
+		// per merchant lalu GR-YYYYMMDD-NNNN.
+		receiptNo, _, err := nextProcurementNo(ctx, q, merchantID, "GR-", "gr:",
+			func(dayStart time.Time) (int64, error) {
+				return q.CountGoodsReceiptsSince(ctx, sqlcgen.CountGoodsReceiptsSinceParams{
+					MerchantID: merchantID, CreatedAt: pgtype.Timestamptz{Time: dayStart, Valid: true},
+				})
+			})
+		if err != nil {
+			respondInternalError(c, err)
+			return
+		}
+		receipt, err := q.InsertGoodsReceipt(ctx, sqlcgen.InsertGoodsReceiptParams{
+			CompanyID: AuthCompanyID(c), MerchantID: merchantID,
+			SupplierID: pgtype.UUID{}, LocationID: group[0].locID, Source: src,
+			ReceivedOn:      receivedOn,
+			InvoiceDiscount: scaledToNumeric(0, 2), Freight: scaledToNumeric(0, 2),
+			VatIncluded: true, VatPercent: scaledToNumeric(11, 2),
+			Note: pgText("IMPORT:" + batch.ID.String()), CreatedBy: AuthUserID(c),
+			ReceiptNo: receiptNo,
+		})
+		if err != nil {
+			respondInternalError(c, err)
+			return
+		}
+		if _, err := q.MarkGoodsReceiptPosted(ctx, sqlcgen.MarkGoodsReceiptPostedParams{
+			ReceiptID: receipt.ID, PostedBy: AuthUserID(c),
+		}); err != nil {
+			respondInternalError(c, err)
+			return
+		}
+		for _, r := range group {
+			// Biaya baris via engine GR existing: qty dasar & unit cost
+			// tanpa penyesuaian VAT (VatIncluded+VatCreditable).
+			costs := computeReceiptLineCosts(receiptCostInput{
+				VatIncluded: true, VatCreditable: true,
+				Lines: []receiptLineInput{{
+					PackQty:      numericToRat(r.qty),
+					PackContent:  big.NewRat(1, 1),
+					BonusPackQty: new(big.Rat),
+					PackPrice:    numericToRat(r.unitCost),
+				}},
+			})
+			baseQty, err := parseNumeric(costs[0].BaseQty)
+			if err != nil {
+				respondInternalError(c, err)
+				return
+			}
+			unitCost, err := parseNumeric(costs[0].UnitCost)
+			if err != nil {
+				respondInternalError(c, err)
+				return
+			}
+			// Lot: satu lot '-' tanpa ED untuk barang tanpa track batch.
+			batchNo := r.batchNo
+			if !r.item.TrackBatch {
+				batchNo = "-"
+			}
+			ed := r.ed
+			if !r.item.TrackExpiry {
+				ed = pgtype.Date{}
+			}
+			lot, err := q.UpsertReceiptLot(ctx, sqlcgen.UpsertReceiptLotParams{
+				CompanyID: AuthCompanyID(c), ItemID: r.itemID,
+				BatchNo: batchNo, ExpiryDate: ed,
+			})
+			if err != nil {
+				respondInternalError(c, err)
+				return
+			}
+			// HPP moving-average (baseline saldo awal) sebelum move saldo.
+			if _, err := q.ApplyReceiptMovingAverage(ctx, sqlcgen.ApplyReceiptMovingAverageParams{
+				CompanyID: AuthCompanyID(c), MerchantID: merchantID, ItemID: r.itemID,
+				UnitCost: unitCost, BaseQty: baseQty,
+			}); err != nil {
+				respondInternalError(c, err)
+				return
+			}
+			if _, err := applyStockMove(ctx, q, merchantID, AuthCompanyID(c), AuthUserID(c), stockMoveInput{
+				Key: stockKey{
+					LocationID: r.locID, LotID: lot.ID,
+					Source: src, Status: "available",
+					SupplierID: pgtype.UUID{},
+				},
+				ItemID: r.itemID, Qty: baseQty, UnitCost: unitCost,
+				MoveType: "receipt", RefType: "goods_receipt", RefID: receipt.ID,
+				MoveDate: receivedOn.Time, ReceivedAt: receivedAt,
+			}); err != nil {
+				respondInternalError(c, err)
+				return
+			}
+			for _, sn := range r.serials {
+				if _, err := q.InsertSerial(ctx, sqlcgen.InsertSerialParams{
+					CompanyID: AuthCompanyID(c), MerchantID: merchantID,
+					ItemID: r.itemID, SerialNo: sn, LocationID: r.locID,
+					CreatedBy: AuthUserID(c),
+				}); err != nil {
+					respondInternalError(c, err)
+					return
+				}
+			}
+			applied++
+		}
+	}
+	c.JSON(http.StatusOK, gin.H{"data": gin.H{
+		"applied": applied, "batch_id": batch.ID.String(), "skipped_existing": 0,
+	}, "meta": gin.H{}})
 }

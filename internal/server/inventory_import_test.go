@@ -598,3 +598,388 @@ func TestFormulary_FiltersTotal(t *testing.T) {
 		t.Fatalf("q row = %v, want code FRM-TOT-2 + is_prescribable", row)
 	}
 }
+
+// ── Impor saldo awal (plan 2026-12-05-gudang-p2-api-ekspor-impor Task 4) ──
+
+// obHeader is EXACTLY the opening-balance template header (= ekspor saldo).
+var obHeader = []string{"item_code", "location_code", "batch_no", "exp_date",
+	"qty", "unit_code", "source", "unit_cost", "serials"}
+
+// obEnv is one opening-balance import test environment: tenant + one
+// warehouse location (fungsi 'warehouse').
+type obEnv struct {
+	pool         *pgxpool.Pool
+	router       *gin.Engine
+	ctx          context.Context
+	companyID    string
+	merchantID   string
+	token        string
+	warehouseID  string
+	warehouseCod string
+}
+
+// obSetup seeds company/merchant/owner plus a warehouse room.
+func obSetup(t *testing.T, label, phone, locCode string) *obEnv {
+	t.Helper()
+	ctx := context.Background()
+	pool := newTestPostgresPool(t, ctx)
+	redisClient := newTestRedisClient(t, ctx)
+	router := server.NewRouter(pool, redisClient, testConfig())
+	companyID, merchantID, _, token, _ := seedAccountOwner(t, ctx, pool, router, "ob."+label, phone)
+	tx := runtimeTenantTx(t, ctx, pool, companyID, merchantID)
+	var locationID string
+	if err := tx.QueryRow(ctx, `
+		INSERT INTO core.location (company_id, merchant_id, parent_id, kind, code, name, functions)
+		VALUES ($1,$2,NULL,'room',$3,'Gudang Utama',ARRAY['warehouse']::text[])
+		RETURNING id::text`, companyID, merchantID, locCode).Scan(&locationID); err != nil {
+		t.Fatalf("insert warehouse: %v", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("commit warehouse: %v", err)
+	}
+	return &obEnv{pool: pool, router: router, ctx: ctx, companyID: companyID,
+		merchantID: merchantID, token: token, warehouseID: locationID, warehouseCod: locCode}
+}
+
+// obUpload posts a multipart form with the CSV file (and batch_key) to an
+// opening-balance import endpoint, returning the decoded JSON body.
+func obUpload(t *testing.T, e *obEnv, method, path string, csvBytes []byte, batchKey string) (int, map[string]any) {
+	t.Helper()
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	fw, err := mw.CreateFormFile("file", "opening-balance.csv")
+	if err != nil {
+		t.Fatalf("create form file: %v", err)
+	}
+	if _, err := fw.Write(csvBytes); err != nil {
+		t.Fatalf("write file part: %v", err)
+	}
+	if batchKey != "" {
+		if err := mw.WriteField("batch_key", batchKey); err != nil {
+			t.Fatalf("write batch_key: %v", err)
+		}
+	}
+	if err := mw.Close(); err != nil {
+		t.Fatalf("close multipart: %v", err)
+	}
+	req := httptest.NewRequest(method, path, &buf)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	req.Header.Set("Authorization", "Bearer "+e.token)
+	req.Header.Set("X-Company-ID", e.companyID)
+	req.Header.Set("X-Merchant-ID", e.merchantID)
+	rec := httptest.NewRecorder()
+	e.router.ServeHTTP(rec, req)
+	out := map[string]any{}
+	_ = json.Unmarshal(rec.Body.Bytes(), &out)
+	return rec.Code, out
+}
+
+// obCreateItem seeds one drug item with the tablet base unit.
+func obCreateItem(t *testing.T, e *obEnv, code string) string {
+	t.Helper()
+	tablet := invUnitID(t, e.ctx, e.pool, "tablet")
+	status, out, itemID := invCreateItem(t, e.router, e.token, e.companyID, e.merchantID, code, map[string]any{
+		"base_unit_id": tablet, "kfa_code": "930000061",
+	})
+	if status != http.StatusCreated {
+		t.Fatalf("seed item %s expected 201, got %d: %v", code, status, out)
+	}
+	return itemID
+}
+
+// obScalar runs one scalar query against the pool (owner role bypasses RLS).
+func obScalar(t *testing.T, e *obEnv, query string, args ...any) string {
+	t.Helper()
+	var v string
+	if err := e.pool.QueryRow(e.ctx, query, args...).Scan(&v); err != nil {
+		t.Fatalf("query %q: %v", query, err)
+	}
+	return v
+}
+
+// TestImportOpeningBalance — validate 200 (valid=total, failed kosong) lalu
+// apply: SATU GR posted bernote IMPORT:<batch_id> per kelompok source
+// (program & grant = 2 GR), saldo 125 di lot, HPP moving-average terisi.
+func TestImportOpeningBalance(t *testing.T) {
+	e := obSetup(t, "opbal", "081234640001", "GUD-OB")
+	obCreateItem(t, e, "OB-ITM-1")
+
+	csvBytes := invCSV(t, [][]string{obHeader,
+		{"OB-ITM-1", "GUD-OB", "BATCH-A", "2027-06-30", "100", "tablet", "program", "5000", ""},
+		{"OB-ITM-1", "GUD-OB", "BATCH-B", "2027-12-31", "25", "tablet", "grant", "5000", ""},
+	})
+
+	// 1. Validate: 0 gagal dari 2 baris.
+	status, out := obUpload(t, e, http.MethodPost, "/api/v1/merchants/"+e.merchantID+"/stock/import-validate", csvBytes, "")
+	if status != http.StatusOK {
+		t.Fatalf("validate expected 200, got %d: %v", status, out)
+	}
+	data := invDataMap(t, out)
+	if data["valid"] != float64(2) || data["total"] != float64(2) {
+		t.Fatalf("validate valid/total = %v/%v, want 2/2: %v", data["valid"], data["total"], data["failed"])
+	}
+	if failed, _ := data["failed"].([]any); len(failed) != 0 {
+		t.Fatalf("validate failed = %v, want empty", failed)
+	}
+
+	// 2. Apply: applied=2, skipped_existing=0, batch_id terisi.
+	status, out = obUpload(t, e, http.MethodPost, "/api/v1/merchants/"+e.merchantID+"/stock/import-apply", csvBytes, "ob-1")
+	if status != http.StatusOK {
+		t.Fatalf("apply expected 200, got %d: %v", status, out)
+	}
+	data = invDataMap(t, out)
+	if data["applied"] != float64(2) || data["skipped_existing"] != float64(0) {
+		t.Fatalf("apply applied/skipped = %v/%v, want 2/0", data["applied"], data["skipped_existing"])
+	}
+	batchID, _ := data["batch_id"].(string)
+	if batchID == "" {
+		t.Fatalf("apply batch_id kosong: %v", out)
+	}
+
+	// 3. Batch tercatat applied; SATU GR posted per source dengan note
+	// IMPORT:<batch_id>; saldo 125; HPP = 5000.
+	if got := obScalar(t, e, `SELECT status FROM inventory.import_batch WHERE id = $1`, batchID); got != "applied" {
+		t.Fatalf("batch status = %q, want applied", got)
+	}
+	if got := obScalar(t, e, `SELECT COUNT(*)::text FROM inventory.goods_receipt
+		WHERE merchant_id = $1 AND note = $2 AND status = 'posted'`, e.merchantID, "IMPORT:"+batchID); got != "2" {
+		t.Fatalf("GR posted IMPORT = %s, want 2 (program+grant)", got)
+	}
+	if got := obScalar(t, e, `SELECT SUM(quantity)::text FROM inventory.stock_balance
+		WHERE merchant_id = $1 AND item_id = $2`, e.merchantID, itemIDByCode(t, e.ctx, e.pool, "OB-ITM-1")); got != "125.000" {
+		t.Fatalf("saldo = %s, want 125.000", got)
+	}
+	if avg := obScalar(t, e, `SELECT avg_cost::text FROM inventory.item_cost
+		WHERE merchant_id = $1 AND item_id = $2`, e.merchantID, itemIDByCode(t, e.ctx, e.pool, "OB-ITM-1")); !strings.HasPrefix(avg, "5000") {
+		t.Fatalf("HPP = %s, want 5000...", avg)
+	}
+}
+
+// TestImportOpeningBalanceNotBaseUnit — baris dengan kemasan box (bukan
+// satuan dasar) gagal NOT_BASE_UNIT "Bukan satuan dasar item"; apply 422
+// VALIDATION_FAILED dan TIDAK ada saldo/GR tersimpan.
+func TestImportOpeningBalanceNotBaseUnit(t *testing.T) {
+	e := obSetup(t, "notbase", "081234640002", "GUD-NB")
+	itemID := obCreateItem(t, e, "OB-NB-1")
+	box := invUnitID(t, e.ctx, e.pool, "box")
+	invAddUnit(t, e.router, e.token, e.companyID, e.merchantID, itemID, box, "10", false)
+
+	csvBytes := invCSV(t, [][]string{obHeader,
+		{"OB-NB-1", "GUD-NB", "BATCH-B", "2027-06-30", "10", "box", "program", "50000", ""}})
+
+	status, out := obUpload(t, e, http.MethodPost, "/api/v1/merchants/"+e.merchantID+"/stock/import-validate", csvBytes, "")
+	if status != http.StatusOK {
+		t.Fatalf("validate expected 200, got %d: %v", status, out)
+	}
+	data := invDataMap(t, out)
+	if data["valid"] != float64(0) || data["total"] != float64(1) {
+		t.Fatalf("valid/total = %v/%v, want 0/1", data["valid"], data["total"])
+	}
+	failed, _ := data["failed"].([]any)
+	if len(failed) != 1 {
+		t.Fatalf("failed = %v, want 1", failed)
+	}
+	er, _ := failed[0].(map[string]any)
+	if er["column"] != "unit_code" || er["code"] != "NOT_BASE_UNIT" || er["reason"] != "Bukan satuan dasar item" {
+		t.Fatalf("failed[0] = %v", er)
+	}
+
+	status, out = obUpload(t, e, http.MethodPost, "/api/v1/merchants/"+e.merchantID+"/stock/import-apply", csvBytes, "ob-nb")
+	if status != http.StatusUnprocessableEntity {
+		t.Fatalf("apply expected 422, got %d: %v", status, out)
+	}
+	if out["error"] != "VALIDATION_FAILED" {
+		t.Fatalf("apply error = %v, want VALIDATION_FAILED", out["error"])
+	}
+	if got := obScalar(t, e, `SELECT COUNT(*)::text FROM inventory.stock_balance WHERE item_id = $1`, itemID); got != "0" {
+		t.Fatalf("saldo tersimpan = %s, want 0", got)
+	}
+	if got := obScalar(t, e, `SELECT COUNT(*)::text FROM inventory.goods_receipt WHERE merchant_id = $1`, e.merchantID); got != "0" {
+		t.Fatalf("GR tersimpan = %s, want 0", got)
+	}
+}
+
+// TestInventoryImportAtomic — satu baris valid + satu baris unknown item →
+// apply 422 dan NOL baris tersimpan (atomik, tanpa posting parsial).
+func TestInventoryImportAtomic(t *testing.T) {
+	e := obSetup(t, "atomic", "081234640003", "GUD-AT")
+	itemID := obCreateItem(t, e, "OB-AT-1")
+
+	csvBytes := invCSV(t, [][]string{obHeader,
+		{"OB-AT-1", "GUD-AT", "", "", "5", "tablet", "program", "1000", ""},
+		{"OB-NOPE", "GUD-AT", "", "", "7", "tablet", "grant", "1000", ""}})
+
+	status, out := obUpload(t, e, http.MethodPost, "/api/v1/merchants/"+e.merchantID+"/stock/import-apply", csvBytes, "ob-at")
+	if status != http.StatusUnprocessableEntity {
+		t.Fatalf("apply expected 422, got %d: %v", status, out)
+	}
+	if got := obScalar(t, e, `SELECT COUNT(*)::text FROM inventory.stock_balance WHERE item_id = $1`, itemID); got != "0" {
+		t.Fatalf("saldo tersimpan = %s, want 0 (atomik)", got)
+	}
+	if got := obScalar(t, e, `SELECT COUNT(*)::text FROM inventory.goods_receipt WHERE merchant_id = $1`, e.merchantID); got != "0" {
+		t.Fatalf("GR tersimpan = %s, want 0 (atomik)", got)
+	}
+}
+
+// TestInventoryImportIdempotent — batch_key sama dua kali: pertama
+// applied=2; kedua applied=0 + skipped_existing=2 + batch_id lama; saldo &
+// jumlah GR tidak berubah.
+func TestInventoryImportIdempotent(t *testing.T) {
+	e := obSetup(t, "idem", "081234640004", "GUD-ID")
+	obCreateItem(t, e, "OB-ID-1")
+
+	csvBytes := invCSV(t, [][]string{obHeader,
+		{"OB-ID-1", "GUD-ID", "L1", "2027-06-30", "60", "tablet", "program", "2000", ""},
+		{"OB-ID-1", "GUD-ID", "L2", "2027-12-31", "40", "tablet", "grant", "2000", ""}})
+
+	path := "/api/v1/merchants/" + e.merchantID + "/stock/import-apply"
+	status, out := obUpload(t, e, http.MethodPost, path, csvBytes, "ob-idem")
+	if status != http.StatusOK {
+		t.Fatalf("first apply expected 200, got %d: %v", status, out)
+	}
+	data := invDataMap(t, out)
+	if data["applied"] != float64(2) {
+		t.Fatalf("first applied = %v, want 2", data["applied"])
+	}
+	batchID := data["batch_id"].(string)
+
+	status, out = obUpload(t, e, http.MethodPost, path, csvBytes, "ob-idem")
+	if status != http.StatusOK {
+		t.Fatalf("second apply expected 200, got %d: %v", status, out)
+	}
+	data = invDataMap(t, out)
+	if data["applied"] != float64(0) || data["skipped_existing"] != float64(2) {
+		t.Fatalf("second applied/skipped = %v/%v, want 0/2", data["applied"], data["skipped_existing"])
+	}
+	if data["batch_id"] != batchID {
+		t.Fatalf("second batch_id = %v, want %q", data["batch_id"], batchID)
+	}
+	if got := obScalar(t, e, `SELECT COUNT(*)::text FROM inventory.goods_receipt
+		WHERE merchant_id = $1 AND note = $2`, e.merchantID, "IMPORT:"+batchID); got != "2" {
+		t.Fatalf("GR = %s setelah replay, want 2", got)
+	}
+	if got := obScalar(t, e, `SELECT SUM(quantity)::text FROM inventory.stock_balance
+		WHERE merchant_id = $1 AND item_id = $2`, e.merchantID, itemIDByCode(t, e.ctx, e.pool, "OB-ID-1")); got != "100.000" {
+		t.Fatalf("saldo setelah replay = %s, want 100.000", got)
+	}
+}
+
+// TestInventoryImportSemicolonAndBOM — berkas titik-koma ber-BOM lolos
+// validasi impor saldo awal (pemisah terdeteksi, BOM dibuang).
+func TestInventoryImportSemicolonAndBOM(t *testing.T) {
+	e := obSetup(t, "bom", "081234640005", "GUD-BM")
+	obCreateItem(t, e, "OB-BM-1")
+
+	rows := []string{
+		strings.Join(obHeader, ";"),
+		strings.Join([]string{"OB-BM-1", "GUD-BM", "BM-1", "2027-06-30", "12.5", "tablet", "program", "750", ""}, ";"),
+	}
+	csvBytes := append([]byte{0xEF, 0xBB, 0xBF}, []byte(strings.Join(rows, "\n")+"\n")...)
+
+	status, out := obUpload(t, e, http.MethodPost, "/api/v1/merchants/"+e.merchantID+"/stock/import-validate", csvBytes, "")
+	if status != http.StatusOK {
+		t.Fatalf("validate semicolon+BOM expected 200, got %d: %v", status, out)
+	}
+	data := invDataMap(t, out)
+	if data["valid"] != float64(1) || data["total"] != float64(1) {
+		t.Fatalf("valid/total = %v/%v, want 1/1: %v", data["valid"], data["total"], data["failed"])
+	}
+}
+
+// TestInventoryItems_ImportSemicolonAccepted — impor barang 16 kolom
+// ber pemisah titik-koma + BOM kini diterima (csvio.go), valid_count tetap
+// dihitung dari isi baris.
+func TestInventoryItems_ImportSemicolonAccepted(t *testing.T) {
+	ctx := context.Background()
+	pool := newTestPostgresPool(t, ctx)
+	redisClient := newTestRedisClient(t, ctx)
+	router := server.NewRouter(pool, redisClient, testConfig())
+
+	companyID, merchantID, token := invSeed(t, ctx, pool, router, "impsemi", "081234640006")
+	invCreateCategory(t, router, token, companyID, merchantID, "", "Obat")
+
+	items := [][]string{
+		{"code", "name", "item_kind", "category_path", "base_unit", "packages",
+			"is_prescribable", "is_consumable", "manufacturer", "kfa_code",
+			"kfa_pov_code", "nie", "drug_class", "storage_temp", "min_fraction", "het_amount"},
+		{"IMP-SEMI-1", "Obat Semi", "drug", "Obat", "tablet", "tablet:1",
+			"true", "false", "", "930000071", "", "", "keras", "room", "1", "10000"},
+	}
+	lines := make([]string, len(items))
+	for i, r := range items {
+		lines[i] = strings.Join(r, ";")
+	}
+	csvBytes := append([]byte{0xEF, 0xBB, 0xBF}, []byte(strings.Join(lines, "\n")+"\n")...)
+
+	status, out := invUpload(t, router, http.MethodPost, "/api/v1/inventory/items-import/validate",
+		token, companyID, merchantID, csvBytes, "")
+	if status != http.StatusOK {
+		t.Fatalf("validate semicolon expected 200, got %d: %v", status, out)
+	}
+	data := invDataMap(t, out)
+	if data["valid_count"] != float64(1) {
+		t.Fatalf("valid_count = %v, want 1: %v", data["valid_count"], data["errors"])
+	}
+}
+
+// TestInventoryRoundTrip — ekspor saldo (template impor yang sama) →
+// validate 0 gagal → APPLY sukses; saldo & HPP konsisten.
+func TestInventoryRoundTrip(t *testing.T) {
+	e := obSetup(t, "rt", "081234640007", "GUD-RT")
+	obCreateItem(t, e, "OB-RT-1")
+
+	seed := invCSV(t, [][]string{obHeader,
+		{"OB-RT-1", "GUD-RT", "RT-A", "2027-09-30", "40", "tablet", "program", "5000", ""}})
+	path := "/api/v1/merchants/" + e.merchantID + "/stock/import-apply"
+	status, out := obUpload(t, e, http.MethodPost, path, seed, "ob-rt-1")
+	if status != http.StatusOK {
+		t.Fatalf("seed apply expected 200, got %d: %v", status, out)
+	}
+
+	// 1. Ekspor saldo (PermStockView) — header = template impor.
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/merchants/"+e.merchantID+"/stock/export.csv", nil)
+	req.Header.Set("Authorization", "Bearer "+e.token)
+	req.Header.Set("X-Company-ID", e.companyID)
+	req.Header.Set("X-Merchant-ID", e.merchantID)
+	rec := httptest.NewRecorder()
+	e.router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("export expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	records, err := csv.NewReader(bytes.NewReader(rec.Body.Bytes())).ReadAll()
+	if err != nil {
+		t.Fatalf("parse export csv: %v", err)
+	}
+	if len(records) != 2 {
+		t.Fatalf("export rows = %d, want 2 (header + 1 saldo)", len(records))
+	}
+
+	// 2. Validate file ekspor: 0 gagal (round-trip header/kolom).
+	exported := invCSV(t, records)
+	status, out = obUpload(t, e, http.MethodPost,
+		"/api/v1/merchants/"+e.merchantID+"/stock/import-validate", exported, "")
+	if status != http.StatusOK {
+		t.Fatalf("validate export expected 200, got %d: %v", status, out)
+	}
+	data := invDataMap(t, out)
+	if data["valid"] != float64(1) {
+		t.Fatalf("validate export valid = %v, want 1: %v", data["valid"], data["failed"])
+	}
+
+	// 3. APPLY file ekspor: saldo berlipat 2 (40 → 80), HPP tetap 5000.
+	status, out = obUpload(t, e, http.MethodPost, path, exported, "ob-rt-2")
+	if status != http.StatusOK {
+		t.Fatalf("apply export expected 200, got %d: %v", status, out)
+	}
+	if got := invDataMap(t, out)["applied"]; got != float64(1) {
+		t.Fatalf("apply applied = %v, want 1", got)
+	}
+	if got := obScalar(t, e, `SELECT SUM(quantity)::text FROM inventory.stock_balance
+		WHERE merchant_id = $1 AND item_id = $2`, e.merchantID, itemIDByCode(t, e.ctx, e.pool, "OB-RT-1")); got != "80.000" {
+		t.Fatalf("saldo = %s, want 80.000", got)
+	}
+	if avg := obScalar(t, e, `SELECT avg_cost::text FROM inventory.item_cost
+		WHERE merchant_id = $1 AND item_id = $2`, e.merchantID, itemIDByCode(t, e.ctx, e.pool, "OB-RT-1")); !strings.HasPrefix(avg, "5000") {
+		t.Fatalf("HPP = %s, want 5000...", avg)
+	}
+}
