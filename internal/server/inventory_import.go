@@ -444,6 +444,8 @@ func registerInventoryImportRoutes(rg *gin.RouterGroup) {
 	rg.POST("/merchants/:id/emergency-kits/import-apply", ImportKitApplyHandler)
 	rg.POST("/companies/:id/procurement-central-items/import-validate", ImportCentralItemValidateHandler)
 	rg.POST("/companies/:id/procurement-central-items/import-apply", ImportCentralItemApplyHandler)
+	rg.POST("/merchants/:id/item-barcodes/import-validate", ImportBarcodeValidateHandler)
+	rg.POST("/merchants/:id/item-barcodes/import-apply", ImportBarcodeApplyHandler)
 }
 
 // ValidateItemsImportHandler godoc

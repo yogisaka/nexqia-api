@@ -526,6 +526,17 @@ definitions:
       person_id:
         type: string
     type: object
+  server.createInventoryCategoryRequest:
+    properties:
+      description:
+        type: string
+      name:
+        type: string
+      parent_id:
+        type: string
+    required:
+    - name
+    type: object
   server.createInventoryItemRequest:
     properties:
       base_unit_id:
@@ -534,13 +545,19 @@ definitions:
         type: integer
       bud_after_reconstitution_hours:
         type: integer
+      category_id:
+        type: string
       code:
         type: string
       dosage_form:
         type: string
       drug_class:
         type: string
+      fornas_end:
+        type: string
       fornas_period:
+        type: string
+      fornas_start:
         type: string
       het_amount:
         type: string
@@ -552,6 +569,8 @@ definitions:
         type: array
       is_active:
         type: boolean
+      is_consumable:
+        type: boolean
       is_fornas:
         type: boolean
       is_generic:
@@ -561,6 +580,8 @@ definitions:
       is_lasa:
         type: boolean
       is_oot:
+        type: boolean
+      is_prescribable:
         type: boolean
       is_single_dose:
         type: boolean
@@ -572,7 +593,7 @@ definitions:
         type: string
       lasa_note:
         type: string
-      manufacturer:
+      manufacturer_id:
         type: string
       min_fraction:
         type: string
@@ -598,7 +619,6 @@ definitions:
         type: boolean
     required:
     - base_unit_id
-    - code
     - item_kind
     - name
     - pricing_category
@@ -618,6 +638,13 @@ definitions:
     required:
     - factor
     - unit_id
+    type: object
+  server.createInventoryManufacturerRequest:
+    properties:
+      name:
+        type: string
+    required:
+    - name
     type: object
   server.createKebidananEpisodeRequest:
     properties:
@@ -1181,13 +1208,24 @@ definitions:
         type: integer
       witnesses:
         items:
-          type: string
+          $ref: '#/definitions/server.destructionWitness'
         type: array
     required:
     - lines
     - location_id
     - method
     - occurred_on
+    type: object
+  server.destructionWitness:
+    properties:
+      institution:
+        type: string
+      license_no:
+        type: string
+      name:
+        type: string
+      role:
+        type: string
     type: object
   server.diagnosisConfigRequest:
     properties:
@@ -1308,11 +1346,19 @@ definitions:
     properties:
       is_active:
         type: boolean
+      kind:
+        type: string
       location_id:
         type: string
       name:
         type: string
       note:
+        type: string
+      temp_max:
+        type: number
+      temp_min:
+        type: number
+      validated_at:
         type: string
     required:
     - name
@@ -1621,6 +1667,10 @@ definitions:
     properties:
       default_vat_percent:
         type: string
+      fridge_validation_months:
+        type: integer
+      idle_days:
+        type: integer
       input_vat_creditable:
         type: boolean
       min_shelf_life_months:
@@ -1630,6 +1680,8 @@ definitions:
       near_expiry_months_1:
         type: integer
       near_expiry_months_2:
+        type: integer
+      opname_interval_days:
         type: integer
       stock_locked_until:
         type: string
@@ -2119,6 +2171,11 @@ definitions:
         type: string
       expiry_date:
         type: string
+      inspection_note:
+        description: |-
+          Catatan inspeksi penerimaan per baris (P3b T3 (a), migrasi 000127):
+          alasan tertulis bila harga/ED/kondisi baris menyimpang dari PO.
+        type: string
       item_id:
         type: string
       item_unit_id:
@@ -2381,9 +2438,7 @@ definitions:
         type: integer
     required:
     - in_lines
-    - in_location_id
     - out_lines
-    - out_location_id
     type: object
   server.saveRoleMatrixRequest:
     properties:
@@ -2542,7 +2597,6 @@ definitions:
         type: string
     required:
     - item_id
-    - location_id
     - lot_id
     - quantity
     - source
@@ -2598,6 +2652,8 @@ definitions:
     type: object
   server.stockStatusChangeRequest:
     properties:
+      effective_date:
+        type: string
       from_status:
         type: string
       location_id:
@@ -2613,11 +2669,7 @@ definitions:
       to_status:
         type: string
     required:
-    - from_status
-    - location_id
     - lot_id
-    - quantity
-    - source
     - to_status
     type: object
   server.stockTransferLineRequest:
@@ -2858,6 +2910,17 @@ definitions:
       status:
         type: string
     type: object
+  server.updateInventoryCategoryRequest:
+    properties:
+      description:
+        type: string
+      name:
+        type: string
+      parent_id:
+        type: string
+      row_version:
+        type: integer
+    type: object
   server.updateInventoryItemRequest:
     properties:
       base_unit_id:
@@ -2866,17 +2929,25 @@ definitions:
         type: integer
       bud_after_reconstitution_hours:
         type: integer
+      category_id:
+        type: string
       dosage_form:
         type: string
       drug_class:
         type: string
+      fornas_end:
+        type: string
       fornas_period:
+        type: string
+      fornas_start:
         type: string
       het_amount:
         type: string
       het_effective_from:
         type: string
       is_active:
+        type: boolean
+      is_consumable:
         type: boolean
       is_fornas:
         type: boolean
@@ -2888,6 +2959,8 @@ definitions:
         type: boolean
       is_oot:
         type: boolean
+      is_prescribable:
+        type: boolean
       is_single_dose:
         type: boolean
       kfa_code:
@@ -2896,7 +2969,7 @@ definitions:
         type: string
       lasa_note:
         type: string
-      manufacturer:
+      manufacturer_id:
         type: string
       min_fraction:
         type: string
@@ -7960,6 +8033,109 @@ paths:
       summary: Replace the whole central-item list in one transaction
       tags:
       - inventory
+  /companies/{id}/procurement-central-items/export.csv:
+    get:
+      parameters:
+      - description: Company UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - text/csv
+      responses:
+        "200":
+          description: OK
+          schema:
+            type: string
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Export the company's central procurement items as CSV
+      tags:
+      - inventory
+  /companies/{id}/procurement-central-items/import-apply:
+    post:
+      consumes:
+      - multipart/form-data
+      parameters:
+      - description: Company UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: CSV file (central-item template)
+        in: formData
+        name: file
+        required: true
+        type: file
+      - description: Idempotency key
+        in: formData
+        name: batch_key
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "422":
+          description: Unprocessable Entity
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Apply a central procurement item import (upsert per row)
+      tags:
+      - inventory
+  /companies/{id}/procurement-central-items/import-validate:
+    post:
+      consumes:
+      - multipart/form-data
+      parameters:
+      - description: Company UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: CSV file (central-item template)
+        in: formData
+        name: file
+        required: true
+        type: file
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Dry-run validate a central procurement item import CSV
+      tags:
+      - inventory
   /companies/{id}/procurement-settings:
     get:
       parameters:
@@ -8121,6 +8297,24 @@ paths:
       security:
       - BearerAuth: []
       summary: Delete a contract price row
+      tags:
+      - inventory
+  /contract-prices/export.csv:
+    get:
+      produces:
+      - text/csv
+      responses:
+        "200":
+          description: OK
+          schema:
+            type: string
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Export the company's contract prices as CSV
       tags:
       - inventory
   /counters:
@@ -9460,6 +9654,29 @@ paths:
       tags:
       - fee-rule
   /formulary/{id}:
+    delete:
+      parameters:
+      - description: Merchant item UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "204":
+          description: No Content
+          schema:
+            type: string
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Remove a formulary entry (soft delete entry + service item)
+      tags:
+      - inventory
     patch:
       consumes:
       - application/json
@@ -9587,6 +9804,29 @@ paths:
       tags:
       - inventory
   /goods-receipts/{id}:
+    delete:
+      parameters:
+      - description: Receipt UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "409":
+          description: Conflict
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Delete a draft goods receipt
+      tags:
+      - inventory
     get:
       parameters:
       - description: Receipt UUID
@@ -9635,6 +9875,103 @@ paths:
       security:
       - BearerAuth: []
       summary: Replace a draft receipt (header + full line replace)
+      tags:
+      - inventory
+  /goods-receipts/{id}/attachments:
+    get:
+      parameters:
+      - description: Active merchant UUID
+        in: header
+        name: X-Merchant-ID
+        required: true
+        type: string
+      - description: Receipt UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+      security:
+      - BearerAuth: []
+      summary: List documents attached to one goods receipt
+      tags:
+      - inventory
+    post:
+      consumes:
+      - multipart/form-data
+      parameters:
+      - description: Active merchant UUID
+        in: header
+        name: X-Merchant-ID
+        required: true
+        type: string
+      - description: Receipt UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "201":
+          description: Created
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Upload a receipt document (multipart file, ≤5 MB, pdf/jpeg/png/webp)
+      tags:
+      - inventory
+  /goods-receipts/{id}/attachments/{mediaId}:
+    delete:
+      parameters:
+      - description: Active merchant UUID
+        in: header
+        name: X-Merchant-ID
+        required: true
+        type: string
+      - description: Receipt UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Media UUID
+        in: path
+        name: mediaId
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "409":
+          description: Conflict
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Delete one attached receipt document
       tags:
       - inventory
   /goods-receipts/{id}/post:
@@ -10034,6 +10371,160 @@ paths:
       summary: Receive an in-transit transfer (transfer_in moves + HPP at receiver)
       tags:
       - inventory
+  /inventory/categories:
+    get:
+      parameters:
+      - description: Filter by name
+        in: query
+        name: q
+        type: string
+      - description: Filter by parent UUID
+        in: query
+        name: parent_id
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+      security:
+      - BearerAuth: []
+      summary: List inventory categories with item counts
+      tags:
+      - inventory
+    post:
+      consumes:
+      - application/json
+      parameters:
+      - description: Category data
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/server.createInventoryCategoryRequest'
+      produces:
+      - application/json
+      responses:
+        "201":
+          description: Created
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Create an inventory category
+      tags:
+      - inventory
+  /inventory/categories/{id}:
+    delete:
+      parameters:
+      - description: Category UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      responses:
+        "204":
+          description: No Content
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "409":
+          description: Conflict
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Soft-delete an inventory category (blocked when in use)
+      tags:
+      - inventory
+    patch:
+      consumes:
+      - application/json
+      parameters:
+      - description: Category UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Category fields
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/server.updateInventoryCategoryRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "409":
+          description: Conflict
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Update an inventory category (optimistic locking on row_version)
+      tags:
+      - inventory
+  /inventory/completeness:
+    get:
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+      security:
+      - BearerAuth: []
+      summary: Item master completeness counters
+      tags:
+      - inventory
+  /inventory/duplicates:
+    get:
+      parameters:
+      - description: Name fragment (min 3 characters)
+        in: query
+        name: q
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: List items with names similar to q (duplicate candidates)
+      tags:
+      - inventory
   /inventory/item-units/{id}:
     patch:
       consumes:
@@ -10085,6 +10576,10 @@ paths:
         in: query
         name: is_active
         type: boolean
+      - description: Only items without a category
+        in: query
+        name: uncategorized
+        type: boolean
       - description: Page size (max 200)
         in: query
         name: limit
@@ -10133,6 +10628,110 @@ paths:
       security:
       - BearerAuth: []
       summary: Create a company-level item with base unit and ingredients
+      tags:
+      - inventory
+  /inventory/items-export.csv:
+    get:
+      produces:
+      - text/csv
+      responses:
+        "200":
+          description: OK
+          schema:
+            type: string
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Export active inventory items as CSV
+      tags:
+      - inventory
+  /inventory/items-import:
+    post:
+      consumes:
+      - multipart/form-data
+      parameters:
+      - description: CSV file (16-column template)
+        in: formData
+        name: file
+        required: true
+        type: file
+      - description: Skip rows whose code already exists
+        in: formData
+        name: skip_existing
+        type: boolean
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Import inventory items from CSV (per-row transactions)
+      tags:
+      - inventory
+  /inventory/items-import/template:
+    get:
+      produces:
+      - text/csv
+      responses:
+        "200":
+          description: OK
+          schema:
+            type: string
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Download the inventory item import CSV template
+      tags:
+      - inventory
+  /inventory/items-import/validate:
+    post:
+      consumes:
+      - multipart/form-data
+      parameters:
+      - description: CSV file (16-column template)
+        in: formData
+        name: file
+        required: true
+        type: file
+      - description: Do not report rows whose code already exists
+        in: query
+        name: skip_existing
+        type: boolean
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Dry-run validate an inventory item import CSV
       tags:
       - inventory
   /inventory/items/{id}:
@@ -10295,6 +10894,51 @@ paths:
       security:
       - BearerAuth: []
       summary: Add a packaging unit to an item
+      tags:
+      - inventory
+  /inventory/manufacturers:
+    get:
+      parameters:
+      - description: Filter by name
+        in: query
+        name: q
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+      security:
+      - BearerAuth: []
+      summary: List inventory manufacturers (max 50, name filter)
+      tags:
+      - inventory
+    post:
+      consumes:
+      - application/json
+      parameters:
+      - description: Manufacturer data
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/server.createInventoryManufacturerRequest'
+      produces:
+      - application/json
+      responses:
+        "201":
+          description: Created
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "409":
+          description: Conflict
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Create an inventory manufacturer (inline create)
       tags:
       - inventory
   /inventory/units:
@@ -10746,6 +11390,377 @@ paths:
       summary: Create a claim batch for one payer and period (spec §4.2.1)
       tags:
       - claim-batch
+  /merchants/{id}/consignment-settlements:
+    get:
+      parameters:
+      - description: Active merchant UUID
+        in: header
+        name: X-Merchant-ID
+        required: true
+        type: string
+      - description: Merchant UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Filter by status (draft|submitted|paid|void)
+        in: query
+        name: status
+        type: string
+      - description: Page size (default 20, max 200)
+        in: query
+        name: limit
+        type: integer
+      - description: Page offset (default 0)
+        in: query
+        name: offset
+        type: integer
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: List consignment settlements of a merchant (paginated envelope)
+      tags:
+      - inventory
+    post:
+      consumes:
+      - application/json
+      parameters:
+      - description: Active merchant UUID
+        in: header
+        name: X-Merchant-ID
+        required: true
+        type: string
+      - description: Merchant UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "201":
+          description: Created
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "409":
+          description: Conflict
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Create a consignment settlement draft (header + lines, one tx)
+      tags:
+      - inventory
+  /merchants/{id}/consignment-settlements/{setId}:
+    delete:
+      parameters:
+      - description: Active merchant UUID
+        in: header
+        name: X-Merchant-ID
+        required: true
+        type: string
+      - description: Merchant UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Settlement UUID
+        in: path
+        name: setId
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "409":
+          description: Conflict
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Delete a draft settlement (only draft; voided rows stay as trail)
+      tags:
+      - inventory
+    get:
+      parameters:
+      - description: Active merchant UUID
+        in: header
+        name: X-Merchant-ID
+        required: true
+        type: string
+      - description: Merchant UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Settlement UUID
+        in: path
+        name: setId
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Get one consignment settlement with its lines
+      tags:
+      - inventory
+    patch:
+      consumes:
+      - application/json
+      parameters:
+      - description: Active merchant UUID
+        in: header
+        name: X-Merchant-ID
+        required: true
+        type: string
+      - description: Merchant UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Settlement UUID
+        in: path
+        name: setId
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "409":
+          description: Conflict
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Replace a draft consignment settlement (full-replace header+lines)
+      tags:
+      - inventory
+  /merchants/{id}/consignment-settlements/{setId}/paid:
+    post:
+      consumes:
+      - application/json
+      parameters:
+      - description: Active merchant UUID
+        in: header
+        name: X-Merchant-ID
+        required: true
+        type: string
+      - description: Merchant UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Settlement UUID
+        in: path
+        name: setId
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "409":
+          description: Conflict
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Mark a submitted settlement paid (submitted → paid)
+      tags:
+      - inventory
+  /merchants/{id}/consignment-settlements/{setId}/submit:
+    post:
+      parameters:
+      - description: Active merchant UUID
+        in: header
+        name: X-Merchant-ID
+        required: true
+        type: string
+      - description: Merchant UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Settlement UUID
+        in: path
+        name: setId
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "409":
+          description: Conflict
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Submit a draft consignment settlement (draft → submitted)
+      tags:
+      - inventory
+  /merchants/{id}/consignment-settlements/{setId}/void:
+    post:
+      consumes:
+      - application/json
+      parameters:
+      - description: Active merchant UUID
+        in: header
+        name: X-Merchant-ID
+        required: true
+        type: string
+      - description: Merchant UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Settlement UUID
+        in: path
+        name: setId
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "409":
+          description: Conflict
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Void a draft or submitted settlement (void_reason wajib)
+      tags:
+      - inventory
+  /merchants/{id}/consignment-settlements/export.csv:
+    get:
+      parameters:
+      - description: Merchant UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - text/csv
+      responses:
+        "200":
+          description: OK
+          schema:
+            type: string
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Export consignment settlements as CSV
+      tags:
+      - inventory
   /merchants/{id}/consignment/report:
     get:
       parameters:
@@ -10783,6 +11798,30 @@ paths:
       - BearerAuth: []
       summary: Consignment billing report per supplier and item (?from=&to=&supplier_id=,
         YYYY-MM-DD)
+      tags:
+      - inventory
+  /merchants/{id}/consignment/report/export.csv:
+    get:
+      parameters:
+      - description: Merchant UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - text/csv
+      responses:
+        "200":
+          description: OK
+          schema:
+            type: string
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Export the consignment billing report as CSV (from & to required)
       tags:
       - inventory
   /merchants/{id}/contract-prices:
@@ -10912,6 +11951,30 @@ paths:
       summary: Create a destruction draft (berita acara fields included)
       tags:
       - inventory
+  /merchants/{id}/destructions/export.csv:
+    get:
+      parameters:
+      - description: Merchant UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - text/csv
+      responses:
+        "200":
+          description: OK
+          schema:
+            type: string
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Export destructions as CSV
+      tags:
+      - inventory
   /merchants/{id}/diagnosis-config:
     delete:
       parameters:
@@ -11006,6 +12069,18 @@ paths:
         name: id
         required: true
         type: string
+      - description: Search kit name
+        in: query
+        name: q
+        type: string
+      - description: Page size (fallback default 20)
+        in: query
+        name: limit
+        type: integer
+      - description: Page offset
+        in: query
+        name: offset
+        type: integer
       produces:
       - application/json
       responses:
@@ -11047,6 +12122,109 @@ paths:
       security:
       - BearerAuth: []
       summary: Create an emergency kit with its standard contents
+      tags:
+      - inventory
+  /merchants/{id}/emergency-kits/export.csv:
+    get:
+      parameters:
+      - description: Merchant UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - text/csv
+      responses:
+        "200":
+          description: OK
+          schema:
+            type: string
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Export emergency kit compositions as CSV (import template columns)
+      tags:
+      - inventory
+  /merchants/{id}/emergency-kits/import-apply:
+    post:
+      consumes:
+      - multipart/form-data
+      parameters:
+      - description: Merchant UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: CSV file (kit template)
+        in: formData
+        name: file
+        required: true
+        type: file
+      - description: Idempotency key
+        in: formData
+        name: batch_key
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "422":
+          description: Unprocessable Entity
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Apply an emergency kit composition import (upsert per row)
+      tags:
+      - inventory
+  /merchants/{id}/emergency-kits/import-validate:
+    post:
+      consumes:
+      - multipart/form-data
+      parameters:
+      - description: Merchant UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: CSV file (kit template)
+        in: formData
+        name: file
+        required: true
+        type: file
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Dry-run validate an emergency kit composition import CSV
       tags:
       - inventory
   /merchants/{id}/fee-batches:
@@ -11170,10 +12348,22 @@ paths:
         in: query
         name: q
         type: string
-      - description: Filter by is_active
+      - description: Filter by default location UUID
         in: query
-        name: active
+        name: default_location_id
+        type: string
+      - description: 'Filter by is_active (alias: active)'
+        in: query
+        name: is_active
         type: boolean
+      - description: Page size (default 1000 when absent)
+        in: query
+        name: limit
+        type: integer
+      - description: Page offset
+        in: query
+        name: offset
+        type: integer
       produces:
       - application/json
       responses:
@@ -11284,6 +12474,70 @@ paths:
       summary: Record a fridge temperature reading (flagged outside +2..+8 °C)
       tags:
       - inventory
+  /merchants/{id}/fridge-temp-logs/{logId}/ack:
+    post:
+      consumes:
+      - application/json
+      parameters:
+      - description: Active merchant UUID
+        in: header
+        name: X-Merchant-ID
+        required: true
+        type: string
+      - description: Merchant UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Fridge temp log UUID
+        in: path
+        name: logId
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Acknowledge a fridge temperature excursion (insert-only, idempotent)
+      tags:
+      - inventory
+  /merchants/{id}/fridge-temp-logs/export.csv:
+    get:
+      parameters:
+      - description: Merchant UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - text/csv
+      responses:
+        "200":
+          description: OK
+          schema:
+            type: string
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Export fridge temperature logs as CSV
+      tags:
+      - inventory
   /merchants/{id}/fridges:
     get:
       parameters:
@@ -11333,6 +12587,109 @@ paths:
       security:
       - BearerAuth: []
       summary: Register a vaccine fridge
+      tags:
+      - inventory
+  /merchants/{id}/fridges/export.csv:
+    get:
+      parameters:
+      - description: Merchant UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - text/csv
+      responses:
+        "200":
+          description: OK
+          schema:
+            type: string
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Export vaccine fridges as CSV (import template columns)
+      tags:
+      - inventory
+  /merchants/{id}/fridges/import-apply:
+    post:
+      consumes:
+      - multipart/form-data
+      parameters:
+      - description: Merchant UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: CSV file (fridge template)
+        in: formData
+        name: file
+        required: true
+        type: file
+      - description: Idempotency key
+        in: formData
+        name: batch_key
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "422":
+          description: Unprocessable Entity
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Apply a fridge/room import
+      tags:
+      - inventory
+  /merchants/{id}/fridges/import-validate:
+    post:
+      consumes:
+      - multipart/form-data
+      parameters:
+      - description: Merchant UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: CSV file (fridge template)
+        in: formData
+        name: file
+        required: true
+        type: file
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Dry-run validate a fridge/room import CSV
       tags:
       - inventory
   /merchants/{id}/goods-receipts:
@@ -11392,6 +12749,30 @@ paths:
       security:
       - BearerAuth: []
       summary: Create a goods-receipt draft with lines
+      tags:
+      - inventory
+  /merchants/{id}/goods-receipts/export.csv:
+    get:
+      parameters:
+      - description: Merchant UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - text/csv
+      responses:
+        "200":
+          description: OK
+          schema:
+            type: string
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Export goods receipts as CSV
       tags:
       - inventory
   /merchants/{id}/integration/satusehat:
@@ -11566,6 +12947,30 @@ paths:
       summary: Send an inter-merchant transfer (status sent, transfer_out moves)
       tags:
       - inventory
+  /merchants/{id}/inter-merchant-transfers/export.csv:
+    get:
+      parameters:
+      - description: Merchant UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - text/csv
+      responses:
+        "200":
+          description: OK
+          schema:
+            type: string
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Export inter-merchant transfers as CSV
+      tags:
+      - inventory
   /merchants/{id}/inventory-settings:
     get:
       parameters:
@@ -11615,6 +13020,227 @@ paths:
       security:
       - BearerAuth: []
       summary: Update the merchant's inventory settings (lock date may not move backwards)
+      tags:
+      - inventory
+  /merchants/{id}/item-barcodes:
+    get:
+      parameters:
+      - description: Active merchant UUID
+        in: header
+        name: X-Merchant-ID
+        required: true
+        type: string
+      - description: Merchant UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Search barcode
+        in: query
+        name: q
+        type: string
+      - description: Page size (default 20, max 200)
+        in: query
+        name: limit
+        type: integer
+      - description: Page offset (default 0)
+        in: query
+        name: offset
+        type: integer
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: List item barcodes of a merchant (paginated envelope, includes global
+        company barcodes)
+      tags:
+      - inventory
+    post:
+      consumes:
+      - application/json
+      parameters:
+      - description: Active merchant UUID
+        in: header
+        name: X-Merchant-ID
+        required: true
+        type: string
+      - description: Merchant UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "201":
+          description: Created
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "409":
+          description: Conflict
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Register an item barcode (warehouse master)
+      tags:
+      - inventory
+  /merchants/{id}/item-barcodes/{barcodeId}:
+    delete:
+      parameters:
+      - description: Active merchant UUID
+        in: header
+        name: X-Merchant-ID
+        required: true
+        type: string
+      - description: Merchant UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Item barcode UUID
+        in: path
+        name: barcodeId
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Soft-delete an item barcode (active=false)
+      tags:
+      - inventory
+  /merchants/{id}/item-barcodes/export.csv:
+    get:
+      parameters:
+      - description: Merchant UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - text/csv
+      responses:
+        "200":
+          description: OK
+          schema:
+            type: string
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Export item barcodes as CSV (import template columns)
+      tags:
+      - inventory
+  /merchants/{id}/item-barcodes/import-apply:
+    post:
+      consumes:
+      - multipart/form-data
+      parameters:
+      - description: Merchant UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: CSV file (barcode template)
+        in: formData
+        name: file
+        required: true
+        type: file
+      - description: Idempotency key
+        in: formData
+        name: batch_key
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "422":
+          description: Unprocessable Entity
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Apply an item barcode import (rows already present are skipped)
+      tags:
+      - inventory
+  /merchants/{id}/item-barcodes/import-validate:
+    post:
+      consumes:
+      - multipart/form-data
+      parameters:
+      - description: Merchant UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: CSV file (barcode template)
+        in: formData
+        name: file
+        required: true
+        type: file
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Dry-run validate an item barcode import CSV
       tags:
       - inventory
   /merchants/{id}/locations:
@@ -11682,6 +13308,23 @@ paths:
         in: query
         name: admission_id
         type: string
+      - description: Requesting unit location UUID filter (paged form only)
+        in: query
+        name: unit_location_id
+        type: string
+      - description: Search patient name / medical record no / procedure name (paged
+          form only)
+        in: query
+        name: q
+        type: string
+      - description: Page size (paged form; default 20)
+        in: query
+        name: limit
+        type: integer
+      - description: Page offset (paged form)
+        in: query
+        name: offset
+        type: integer
       produces:
       - application/json
       responses:
@@ -11974,6 +13617,74 @@ paths:
       summary: Return an issued/received material request (order cancelled)
       tags:
       - inventory
+  /merchants/{id}/material-requests/{requestId}/shortage:
+    post:
+      consumes:
+      - application/json
+      parameters:
+      - description: Active merchant UUID
+        in: header
+        name: X-Merchant-ID
+        required: true
+        type: string
+      - description: Merchant UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Material request UUID
+        in: path
+        name: requestId
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "201":
+          description: Created
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Record a stock shortage seen while preparing a material request
+      tags:
+      - inventory
+  /merchants/{id}/material-requests/export.csv:
+    get:
+      parameters:
+      - description: Merchant UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - text/csv
+      responses:
+        "200":
+          description: OK
+          schema:
+            type: string
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Export material requests as CSV
+      tags:
+      - inventory
   /merchants/{id}/mrn-config:
     delete:
       parameters:
@@ -12241,7 +13952,7 @@ paths:
         name: id
         required: true
         type: string
-      - description: Filter by status (default pending)
+      - description: Filter by status (default pending; all = semua status)
         in: query
         name: status
         type: string
@@ -12332,6 +14043,30 @@ paths:
       summary: Create a purchase-order draft with lines
       tags:
       - inventory
+  /merchants/{id}/purchase-orders/export.csv:
+    get:
+      parameters:
+      - description: Merchant UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - text/csv
+      responses:
+        "200":
+          description: OK
+          schema:
+            type: string
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Export purchase orders as CSV
+      tags:
+      - inventory
   /merchants/{id}/purchase-requests:
     get:
       parameters:
@@ -12377,6 +14112,30 @@ paths:
       security:
       - BearerAuth: []
       summary: Create a purchase-request draft with lines
+      tags:
+      - inventory
+  /merchants/{id}/purchase-requests/export.csv:
+    get:
+      parameters:
+      - description: Merchant UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - text/csv
+      responses:
+        "200":
+          description: OK
+          schema:
+            type: string
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Export purchase requests as CSV
       tags:
       - inventory
   /merchants/{id}/queue-flows:
@@ -12600,6 +14359,65 @@ paths:
       security:
       - BearerAuth: []
       summary: Create a repack draft (out lines, in lines)
+      tags:
+      - inventory
+  /merchants/{id}/repacks/export.csv:
+    get:
+      parameters:
+      - description: Merchant UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - text/csv
+      responses:
+        "200":
+          description: OK
+          schema:
+            type: string
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Export repacks as CSV
+      tags:
+      - inventory
+  /merchants/{id}/scan/resolve:
+    post:
+      consumes:
+      - application/json
+      parameters:
+      - description: Active merchant UUID
+        in: header
+        name: X-Merchant-ID
+        required: true
+        type: string
+      - description: Merchant UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Resolve a scanned barcode/QR code to an item (GS1 or internal)
       tags:
       - inventory
   /merchants/{id}/schedule/calendar:
@@ -13028,6 +14846,26 @@ paths:
         in: query
         name: status
         type: string
+      - description: ed_30|ed_m1|ed_m2|below_min (idle arrives with plan P3b)
+        in: query
+        name: chip
+        type: string
+      - description: Comma list of oot|high_alert|lasa (AND)
+        in: query
+        name: flags
+        type: string
+      - description: Drug class filter
+        in: query
+        name: drug_class
+        type: string
+      - description: Page size (envelope mode; fallback default 20)
+        in: query
+        name: limit
+        type: integer
+      - description: Page offset (envelope mode)
+        in: query
+        name: offset
+        type: integer
       produces:
       - application/json
       responses:
@@ -13057,14 +14895,34 @@ paths:
         in: query
         name: location_id
         type: string
-      - description: YYYY-MM-DD inclusive
+      - description: Balance source filter (envelope mode)
+        in: query
+        name: source
+        type: string
+      - description: YYYY-MM-DD inclusive (envelope mode)
+        in: query
+        name: date_from
+        type: string
+      - description: YYYY-MM-DD inclusive (envelope mode)
+        in: query
+        name: date_to
+        type: string
+      - description: YYYY-MM-DD inclusive (legacy shape)
         in: query
         name: from
         type: string
-      - description: YYYY-MM-DD inclusive
+      - description: YYYY-MM-DD inclusive (legacy shape)
         in: query
         name: to
         type: string
+      - description: Page size (envelope mode; fallback default 20)
+        in: query
+        name: limit
+        type: integer
+      - description: Page offset (envelope mode)
+        in: query
+        name: offset
+        type: integer
       produces:
       - application/json
       responses:
@@ -13081,7 +14939,79 @@ paths:
       summary: 'Stock card: opening balance plus moves with a running balance'
       tags:
       - inventory
+  /merchants/{id}/stock-card/export.csv:
+    get:
+      parameters:
+      - description: Merchant UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Item UUID
+        in: query
+        name: item_id
+        required: true
+        type: string
+      produces:
+      - text/csv
+      responses:
+        "200":
+          description: OK
+          schema:
+            type: string
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Export stock card moves as CSV (item_id required)
+      tags:
+      - inventory
   /merchants/{id}/stock-counts:
+    get:
+      parameters:
+      - description: Merchant UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: draft|posted
+        in: query
+        name: status
+        type: string
+      - description: Filter by location UUID
+        in: query
+        name: location_id
+        type: string
+      - description: count_date >= (YYYY-MM-DD)
+        in: query
+        name: date_from
+        type: string
+      - description: count_date <= (YYYY-MM-DD)
+        in: query
+        name: date_to
+        type: string
+      - description: Page size (fallback default 20)
+        in: query
+        name: limit
+        type: integer
+      - description: Page offset
+        in: query
+        name: offset
+        type: integer
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+      security:
+      - BearerAuth: []
+      summary: List a merchant's stock counts (opname) with pagination
+      tags:
+      - inventory
     post:
       consumes:
       - application/json
@@ -13117,7 +15047,98 @@ paths:
       summary: 'Start a stock count: snapshot every balance with qty > 0'
       tags:
       - inventory
+  /merchants/{id}/stock-counts/export.csv:
+    get:
+      parameters:
+      - description: Merchant UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - text/csv
+      responses:
+        "200":
+          description: OK
+          schema:
+            type: string
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Export stock counts (opname) as CSV
+      tags:
+      - inventory
+  /merchants/{id}/stock-counts/last:
+    get:
+      parameters:
+      - description: Merchant UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+      security:
+      - BearerAuth: []
+      summary: Last posted opname per warehouse/pharmacy location
+      tags:
+      - inventory
   /merchants/{id}/stock-levels:
+    get:
+      parameters:
+      - description: Merchant UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Search item name
+        in: query
+        name: q
+        type: string
+      - description: Filter by location UUID
+        in: query
+        name: location_id
+        type: string
+      - description: Only below-min slots
+        in: query
+        name: below_min
+        type: boolean
+      - description: below_min|out
+        in: query
+        name: chip
+        type: string
+      - description: Page size (fallback default 20)
+        in: query
+        name: limit
+        type: integer
+      - description: Page offset
+        in: query
+        name: offset
+        type: integer
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Paged min/max stock levels with available saldo per slot
+      tags:
+      - inventory
     put:
       consumes:
       - application/json
@@ -13147,6 +15168,109 @@ paths:
       security:
       - BearerAuth: []
       summary: Replace the min/max set for each location sent
+      tags:
+      - inventory
+  /merchants/{id}/stock-levels/export.csv:
+    get:
+      parameters:
+      - description: Merchant UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - text/csv
+      responses:
+        "200":
+          description: OK
+          schema:
+            type: string
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Export stock level thresholds as CSV (import template columns)
+      tags:
+      - inventory
+  /merchants/{id}/stock-levels/import-apply:
+    post:
+      consumes:
+      - multipart/form-data
+      parameters:
+      - description: Merchant UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: CSV file (stock-level template)
+        in: formData
+        name: file
+        required: true
+        type: file
+      - description: Idempotency key
+        in: formData
+        name: batch_key
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "422":
+          description: Unprocessable Entity
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Apply a min/max stock level import (replace per-location sets)
+      tags:
+      - inventory
+  /merchants/{id}/stock-levels/import-validate:
+    post:
+      consumes:
+      - multipart/form-data
+      parameters:
+      - description: Merchant UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: CSV file (stock-level template)
+        in: formData
+        name: file
+        required: true
+        type: file
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Dry-run validate a min/max stock level import CSV
       tags:
       - inventory
   /merchants/{id}/stock/adjustments:
@@ -13185,6 +15309,109 @@ paths:
       summary: Signed stock adjustment per lot/source/status (reason required)
       tags:
       - inventory
+  /merchants/{id}/stock/export.csv:
+    get:
+      parameters:
+      - description: Merchant UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - text/csv
+      responses:
+        "200":
+          description: OK
+          schema:
+            type: string
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Export stock on hand as CSV (opening-balance template columns)
+      tags:
+      - inventory
+  /merchants/{id}/stock/import-apply:
+    post:
+      consumes:
+      - multipart/form-data
+      parameters:
+      - description: Merchant UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: CSV file (opening-balance template)
+        in: formData
+        name: file
+        required: true
+        type: file
+      - description: Idempotency key
+        in: formData
+        name: batch_key
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "422":
+          description: Unprocessable Entity
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Apply an opening-balance import (posted goods receipts)
+      tags:
+      - inventory
+  /merchants/{id}/stock/import-validate:
+    post:
+      consumes:
+      - multipart/form-data
+      parameters:
+      - description: Merchant UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: CSV file (opening-balance template)
+        in: formData
+        name: file
+        required: true
+        type: file
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Dry-run validate an opening-balance import CSV
+      tags:
+      - inventory
   /merchants/{id}/stock/near-expiry:
     get:
       parameters:
@@ -13203,6 +15430,132 @@ paths:
       security:
       - BearerAuth: []
       summary: Near-expiry buckets (expired, within setting 1 and 2 months)
+      tags:
+      - inventory
+  /merchants/{id}/stock/ops-history:
+    get:
+      parameters:
+      - description: Merchant UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: adjustment|status_change|repack_out|repack_in|issue|transfer_out|transfer_in
+          (comma list allowed)
+        in: query
+        name: kind
+        type: string
+      - description: Filter by item UUID
+        in: query
+        name: item_id
+        type: string
+      - description: Filter by location UUID
+        in: query
+        name: location_id
+        type: string
+      - description: Balance source filter
+        in: query
+        name: source
+        type: string
+      - description: YYYY-MM-DD inclusive
+        in: query
+        name: date_from
+        type: string
+      - description: YYYY-MM-DD inclusive
+        in: query
+        name: date_to
+        type: string
+      - description: Search item name, lot batch no, or reason (ILIKE)
+        in: query
+        name: q
+        type: string
+      - description: Page size (fallback default 20)
+        in: query
+        name: limit
+        type: integer
+      - description: Page offset
+        in: query
+        name: offset
+        type: integer
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Paged operational move history (kind single value or comma list)
+      tags:
+      - inventory
+  /merchants/{id}/stock/ops-history/export.csv:
+    get:
+      parameters:
+      - description: Merchant UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - text/csv
+      responses:
+        "200":
+          description: OK
+          schema:
+            type: string
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Export the operational move history as CSV
+      tags:
+      - inventory
+  /merchants/{id}/stock/outages:
+    get:
+      parameters:
+      - description: Active merchant UUID
+        in: header
+        name: X-Merchant-ID
+        required: true
+        type: string
+      - description: Merchant UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Filter by status (open|resolved)
+        in: query
+        name: status
+        type: string
+      - description: Page size (default 20, max 200)
+        in: query
+        name: limit
+        type: integer
+      - description: Page offset (default 0)
+        in: query
+        name: offset
+        type: integer
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: List stock outages of a merchant (paginated envelope)
       tags:
       - inventory
   /merchants/{id}/stock/reorder:
@@ -13379,6 +15732,30 @@ paths:
       - BearerAuth: []
       summary: Create a supplier-return draft (unit_cost prefilled from the lot's
         last receipt)
+      tags:
+      - inventory
+  /merchants/{id}/supplier-returns/export.csv:
+    get:
+      parameters:
+      - description: Merchant UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - text/csv
+      responses:
+        "200":
+          description: OK
+          schema:
+            type: string
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Export supplier returns as CSV
       tags:
       - inventory
   /merchants/{id}/suppliers:
@@ -19475,6 +21852,29 @@ paths:
       security:
       - BearerAuth: []
       summary: Delete a draft stock count
+      tags:
+      - inventory
+    get:
+      parameters:
+      - description: Stock count UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Fetch one stock count with its snapshot lines
       tags:
       - inventory
   /stock-counts/{id}/lines:
