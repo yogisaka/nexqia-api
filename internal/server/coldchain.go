@@ -10,6 +10,8 @@
 package server
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strconv"
@@ -34,8 +36,14 @@ const (
 
 	// Acceptable vaccine fridge temperature range in °C (spec §7.1): entries
 	// outside +2..+8 are flagged out_of_range; quarantine stays manual.
+	// Since plan 2026-12-06-gudang-p3b-api-kepatuhan T4 these are DEFAULTS
+	// for new fridge rows only; range checks use the row's own limits.
 	fridgeTempMin = 2.0
 	fridgeTempMax = 8.0
+
+	// Room temperature limits in °C (spec §5.5-F, D13): kind=room defaults.
+	roomTempMin = 15.0
+	roomTempMax = 25.0
 )
 
 // errNoBudRule marks an item without the BUD attribute needed for the chosen
@@ -62,9 +70,17 @@ func userHasPermissionNoWrite(c *gin.Context, q *sqlcgen.Queries, merchantID pgt
 }
 
 // fridgeTempOutOfRange reports whether a temperature reading falls outside
-// the +2..+8 °C vaccine range (spec §7.1).
+// the +2..+8 °C vaccine range (spec §7.1). Kept for the legacy unit test;
+// live range checks use the per-row helper below (T4c).
 func fridgeTempOutOfRange(t float64) bool {
-	return t < fridgeTempMin || t > fridgeTempMax
+	return fridgeTempOutOfRangeLimits(t, fridgeTempMin, fridgeTempMax)
+}
+
+// fridgeTempOutOfRangeLimits reports whether a reading falls outside the
+// given per-row limits (plan 2026-12-06-gudang-p3b-api-kepatuhan T4c): each
+// device is judged by its own temp_min/temp_max, inclusive bounds.
+func fridgeTempOutOfRangeLimits(t, min, max float64) bool {
+	return t < min || t > max
 }
 
 // computeBudAt derives the beyond-use date of an opened container (spec
@@ -150,18 +166,59 @@ func vvmLogJSON(r sqlcgen.InventoryVvmLog) gin.H {
 
 func fridgeJSON(r sqlcgen.InventoryFridge) gin.H {
 	return gin.H{
-		"id":          r.ID.String(),
-		"merchant_id": r.MerchantID.String(),
-		"name":        r.Name,
-		"location_id": uuidOrNil(r.LocationID),
-		"note":        textOrNil(r.Note),
-		"is_active":   r.IsActive,
+		"id":           r.ID.String(),
+		"merchant_id":  r.MerchantID.String(),
+		"name":         r.Name,
+		"location_id":  uuidOrNil(r.LocationID),
+		"note":         textOrNil(r.Note),
+		"is_active":    r.IsActive,
+		"kind":         r.Kind,
+		"temp_min":     numericExact(r.TempMin),
+		"temp_max":     numericExact(r.TempMax),
+		"validated_at": dateOrNil(r.ValidatedAt),
 	}
 }
 
+// fridgeListJSON renders one fridge list row with the per-device compliance
+// summary (plan 2026-12-06-gudang-p3b-api-kepatuhan T4d): latest reading,
+// today's morning/afternoon coverage (merchant timezone), validation status.
+func fridgeListJSON(r sqlcgen.ListFridgesRow) gin.H {
+	out := fridgeJSON(sqlcgen.InventoryFridge{
+		ID: r.ID, CompanyID: r.CompanyID, MerchantID: r.MerchantID, Name: r.Name,
+		LocationID: r.LocationID, Note: r.Note, IsActive: r.IsActive,
+		CreatedAt: r.CreatedAt, CreatedBy: r.CreatedBy, UpdatedAt: r.UpdatedAt,
+		UpdatedBy: r.UpdatedBy, Kind: r.Kind, TempMin: r.TempMin,
+		TempMax: r.TempMax, ValidatedAt: r.ValidatedAt,
+	})
+	out["location_name"] = textOrNil(r.LocationName)
+	out["last_logged_at"] = tsOrNil(r.LastLoggedAt)
+	out["last_temperature"] = numericExactOrNil(r.LastTemperature)
+	out["logged_morning"] = r.LoggedMorning
+	out["logged_afternoon"] = r.LoggedAfternoon
+	// NULL validated_at (NULL-safe comparison) counts as overdue per contract.
+	out["validation_overdue"] = !r.ValidationOverdue.Valid || r.ValidationOverdue.Bool
+	return out
+}
+
+// fridgeListPagedJSON maps the paged fridge row (identical columns) onto the
+// shared renderer.
+func fridgeListPagedJSON(r sqlcgen.ListFridgesPagedRow) gin.H {
+	return fridgeListJSON(sqlcgen.ListFridgesRow{
+		ID: r.ID, CompanyID: r.CompanyID, MerchantID: r.MerchantID, Name: r.Name,
+		LocationID: r.LocationID, Note: r.Note, IsActive: r.IsActive,
+		CreatedAt: r.CreatedAt, CreatedBy: r.CreatedBy, UpdatedAt: r.UpdatedAt,
+		UpdatedBy: r.UpdatedBy, Kind: r.Kind, TempMin: r.TempMin,
+		TempMax: r.TempMax, ValidatedAt: r.ValidatedAt, LocationName: r.LocationName,
+		LastLoggedAt: r.LastLoggedAt, LastTemperature: r.LastTemperature,
+		LoggedMorning: r.LoggedMorning, LoggedAfternoon: r.LoggedAfternoon,
+		ValidationOverdue: r.ValidationOverdue,
+	})
+}
+
 // fridgeTempLogJSON renders one temperature entry; out_of_range is computed
-// server-side from the numeric reading (spec §7.1, +2..+8 °C).
-func fridgeTempLogJSON(r sqlcgen.InventoryFridgeTempLog) gin.H {
+// server-side from the numeric reading against the owning fridge's per-row
+// limits (spec §7.1, plan 2026-12-06-gudang-p3b-api-kepatuhan T4c).
+func fridgeTempLogJSON(r sqlcgen.InventoryFridgeTempLog, min, max float64) gin.H {
 	out := gin.H{
 		"id":          r.ID.String(),
 		"merchant_id": r.MerchantID.String(),
@@ -172,9 +229,34 @@ func fridgeTempLogJSON(r sqlcgen.InventoryFridgeTempLog) gin.H {
 		"note":        textOrNil(r.Note),
 	}
 	if f, err := strconv.ParseFloat(numericExact(r.Temperature), 64); err == nil {
-		out["out_of_range"] = fridgeTempOutOfRange(f)
+		out["out_of_range"] = fridgeTempOutOfRangeLimits(f, min, max)
 	}
 	return out
+}
+
+// fridgeTempLogListJSON renders one list row: the base entry plus the
+// acknowledged flag, the handler's name (T4d2) and per-row range judgment.
+func fridgeTempLogListJSON(r sqlcgen.ListFridgeTempLogsRow) gin.H {
+	out := fridgeTempLogJSON(sqlcgen.InventoryFridgeTempLog{
+		ID: r.ID, CompanyID: r.CompanyID, MerchantID: r.MerchantID,
+		FridgeID: r.FridgeID, LoggedAt: r.LoggedAt, Temperature: r.Temperature,
+		TakenBy: r.TakenBy, Note: r.Note, CreatedAt: r.CreatedAt,
+	}, numericFloat(r.TempMin), numericFloat(r.TempMax))
+	out["acknowledged"] = r.Acknowledged
+	out["created_by_name"] = r.CreatedByName
+	return out
+}
+
+// fridgeTempLogPagedJSON maps the paged log row (identical columns) onto the
+// shared renderer.
+func fridgeTempLogPagedJSON(r sqlcgen.ListFridgeTempLogsPagedRow) gin.H {
+	return fridgeTempLogListJSON(sqlcgen.ListFridgeTempLogsRow{
+		ID: r.ID, CompanyID: r.CompanyID, MerchantID: r.MerchantID,
+		FridgeID: r.FridgeID, LoggedAt: r.LoggedAt, Temperature: r.Temperature,
+		TakenBy: r.TakenBy, Note: r.Note, CreatedAt: r.CreatedAt,
+		Acknowledged: r.Acknowledged, CreatedByName: r.CreatedByName,
+		TempMin: r.TempMin, TempMax: r.TempMax,
+	})
 }
 
 // §7.2 #1 — opened containers with BUD.
@@ -392,10 +474,60 @@ func WasteOpenedContainerHandler(c *gin.Context) {
 // §7.2 #3 — fridges.
 
 type fridgeRequest struct {
-	Name       string  `json:"name" binding:"required"`
-	LocationID *string `json:"location_id"`
-	Note       *string `json:"note"`
-	IsActive   *bool   `json:"is_active"`
+	Name        string   `json:"name" binding:"required"`
+	LocationID  *string  `json:"location_id"`
+	Note        *string  `json:"note"`
+	IsActive    *bool    `json:"is_active"`
+	Kind        *string  `json:"kind"`
+	TempMin     *float64 `json:"temp_min"`
+	TempMax     *float64 `json:"temp_max"`
+	ValidatedAt *string  `json:"validated_at"`
+}
+
+// fridgePatchRequest is the Merge Patch (RFC 7396, D15) body of
+// PATCH /fridges/:id: every field is optional; location_id / note /
+// validated_at accept null to clear, the rest must not be null.
+type fridgePatchRequest struct {
+	Name        *string  `json:"name"`
+	LocationID  *string  `json:"location_id"`
+	Note        *string  `json:"note"`
+	IsActive    *bool    `json:"is_active"`
+	Kind        *string  `json:"kind"`
+	TempMin     *float64 `json:"temp_min"`
+	TempMax     *float64 `json:"temp_max"`
+	ValidatedAt *string  `json:"validated_at"`
+}
+
+// defaultFridgeLimits returns the default temp range for a device kind
+// (spec §5.5-F): fridge 2..8, room 15..25.
+func defaultFridgeLimits(kind string) (float64, float64) {
+	if kind == "room" {
+		return roomTempMin, roomTempMax
+	}
+	return fridgeTempMin, fridgeTempMax
+}
+
+// parseFridgeKind validates the device kind (default fridge) and returns the
+// per-field error key kind on failure.
+func parseFridgeKind(c *gin.Context, kind string) (string, bool) {
+	if kind != "fridge" && kind != "room" {
+		fieldErr(c, "validation_failed", "kind", "Jenis harus fridge atau room")
+		return "", false
+	}
+	return kind, true
+}
+
+// parseValidatedAt parses the YYYY-MM-DD validation date (null/empty = NULL).
+func parseValidatedAt(c *gin.Context, raw *string) (pgtype.Date, bool) {
+	if raw == nil || *raw == "" {
+		return pgtype.Date{}, true
+	}
+	parsed, err := time.Parse("2006-01-02", *raw)
+	if err != nil {
+		fieldErr(c, "validation_failed", "validated_at", "Format tanggal validasi harus YYYY-MM-DD")
+		return pgtype.Date{}, false
+	}
+	return pgtype.Date{Time: parsed, Valid: true}, true
 }
 
 // CreateFridgeHandler godoc
@@ -423,6 +555,29 @@ func CreateFridgeHandler(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
+	kind := "fridge"
+	if req.Kind != nil && *req.Kind != "" {
+		kind = *req.Kind
+	}
+	if _, ok := parseFridgeKind(c, kind); !ok {
+		return
+	}
+	// Per-row limits (T4a): explicit values win, otherwise the kind default.
+	min, max := defaultFridgeLimits(kind)
+	if req.TempMin != nil {
+		min = *req.TempMin
+	}
+	if req.TempMax != nil {
+		max = *req.TempMax
+	}
+	if min >= max {
+		fieldErr(c, "validation_failed", "temp_max", "Batas atas harus lebih besar dari batas bawah")
+		return
+	}
+	validatedAt, okV := parseValidatedAt(c, req.ValidatedAt)
+	if !okV {
+		return
+	}
 	var locID pgtype.UUID
 	if req.LocationID != nil && *req.LocationID != "" {
 		var okL bool
@@ -437,10 +592,17 @@ func CreateFridgeHandler(c *gin.Context) {
 			return
 		}
 	}
+	minNum, errMin := parseNumeric(strconv.FormatFloat(min, 'f', -1, 64))
+	maxNum, errMax := parseNumeric(strconv.FormatFloat(max, 'f', -1, 64))
+	if errMin != nil || errMax != nil {
+		respondInternalError(c, errors.Join(errMin, errMax))
+		return
+	}
 	fridge, err := q.InsertFridge(c.Request.Context(), sqlcgen.InsertFridgeParams{
 		CompanyID: AuthCompanyID(c), MerchantID: merchantID,
 		Name: req.Name, LocationID: locID, Note: nargText(req.Note),
 		IsActive: nargBool(req.IsActive), CreatedBy: AuthUserID(c),
+		Kind: kind, TempMin: minNum, TempMax: maxNum, ValidatedAt: validatedAt,
 	})
 	if err != nil {
 		respondInternalError(c, err)
@@ -472,21 +634,52 @@ func ListFridgesHandler(c *gin.Context) {
 	fridgesPaged(c, merchantID)
 }
 
+// fridgeListScope resolves the merchant-local "today" bounds and the
+// validation-overdue cutoff (today − fridge_validation_months) shared by
+// both fridge list shapes (plan 2026-12-06-gudang-p3b-api-kepatuhan T4d).
+func fridgeListScope(ctx context.Context, q *sqlcgen.Queries, merchantID, companyID pgtype.UUID) (pgtype.Timestamptz, pgtype.Date, error) {
+	loc, errL := merchantLocation(ctx, q, merchantID)
+	if errL != nil {
+		loc, _ = time.LoadLocation(defaultMerchantTimezone)
+	}
+	ts, errT := q.TransactionTime(ctx)
+	if errT != nil {
+		return pgtype.Timestamptz{}, pgtype.Date{}, errT
+	}
+	dayStart := localDayStart(ts.Time, loc)
+	setting, errS := q.GetOrCreateMerchantSettingFull(ctx, sqlcgen.GetOrCreateMerchantSettingFullParams{
+		MerchantID: merchantID, CompanyID: companyID,
+	})
+	if errS != nil {
+		return pgtype.Timestamptz{}, pgtype.Date{}, errS
+	}
+	cutoff := pgtype.Date{Time: dayStart.AddDate(0, -int(setting.FridgeValidationMonths), 0), Valid: true}
+	return pgtype.Timestamptz{Time: dayStart, Valid: true}, cutoff, nil
+}
+
 // fridgesLegacy is the pre-r4 fridge list response (legacy shape kept
 // byte-compatible; additive-only rollout).
 func fridgesLegacy(c *gin.Context, merchantID pgtype.UUID) {
 	if !RequirePermissionForMerchant(c, PermColdChainLog, merchantID) {
 		return
 	}
+	ctx := c.Request.Context()
 	q := sqlcgen.New(TxFromContext(c))
-	rows, err := q.ListFridges(c.Request.Context(), merchantID)
+	dayStart, cutoff, errS := fridgeListScope(ctx, q, merchantID, AuthCompanyID(c))
+	if errS != nil {
+		respondInternalError(c, errS)
+		return
+	}
+	rows, err := q.ListFridges(ctx, sqlcgen.ListFridgesParams{
+		MerchantID: merchantID, DayStart: dayStart, OverdueCutoff: cutoff,
+	})
 	if err != nil {
 		respondInternalError(c, err)
 		return
 	}
 	data := make([]gin.H, 0, len(rows))
 	for _, r := range rows {
-		data = append(data, fridgeJSON(r))
+		data = append(data, fridgeListJSON(r))
 	}
 	c.JSON(http.StatusOK, gin.H{"data": data, "meta": gin.H{}})
 }
@@ -496,6 +689,7 @@ func fridgesLegacy(c *gin.Context, merchantID pgtype.UUID) {
 // non-members get exactly one RequirePermissionForMerchant(PermStockView)
 // attempt.
 func fridgesPaged(c *gin.Context, merchantID pgtype.UUID) {
+	ctx := c.Request.Context()
 	q := sqlcgen.New(TxFromContext(c))
 	has, err := userHasPermissionNoWrite(c, q, merchantID, PermColdChainLog)
 	if err != nil {
@@ -510,11 +704,18 @@ func fridgesPaged(c *gin.Context, merchantID pgtype.UUID) {
 		MerchantID: merchantID,
 		Q:          nargQueryText(c, "q"),
 	}
-	rows, err := q.ListFridgesPaged(c.Request.Context(), sqlcgen.ListFridgesPagedParams{
-		MerchantID: filter.MerchantID,
-		Q:          filter.Q,
-		Limit:      pgtype.Int4{Int32: limit, Valid: true},
-		Offset:     pgtype.Int4{Int32: offset, Valid: true},
+	dayStart, cutoff, errS := fridgeListScope(ctx, q, merchantID, AuthCompanyID(c))
+	if errS != nil {
+		respondInternalError(c, errS)
+		return
+	}
+	rows, err := q.ListFridgesPaged(ctx, sqlcgen.ListFridgesPagedParams{
+		MerchantID:    filter.MerchantID,
+		Q:             filter.Q,
+		DayStart:      dayStart,
+		OverdueCutoff: cutoff,
+		Limit:         pgtype.Int4{Int32: limit, Valid: true},
+		Offset:        pgtype.Int4{Int32: offset, Valid: true},
 	})
 	if err != nil {
 		respondInternalError(c, err)
@@ -527,7 +728,7 @@ func fridgesPaged(c *gin.Context, merchantID pgtype.UUID) {
 	}
 	data := make([]gin.H, 0, len(rows))
 	for _, r := range rows {
-		data = append(data, fridgeJSON(r))
+		data = append(data, fridgeListPagedJSON(r))
 	}
 	c.JSON(http.StatusOK, gin.H{"data": data, "meta": gin.H{
 		"limit": limit, "offset": offset, "total": total,
@@ -595,30 +796,102 @@ func UpdateFridgeHandler(c *gin.Context) {
 	if !RequirePermissionForMerchant(c, PermColdChainLog, fridge.MerchantID) {
 		return
 	}
-	var req fridgeRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
+	// Merge Patch (RFC 7396, D15): pointer fields distinguish "absent" (keep)
+	// from "null" (clear, only for the registered clearable fields) and
+	// "value" (set). Plan 2026-12-06-gudang-p3b-api-kepatuhan T4b.
+	raw, errR := c.GetRawData()
+	if errR != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": errR.Error()})
+		return
+	}
+	var req fridgePatchRequest
+	if err := json.Unmarshal(raw, &req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	var locID pgtype.UUID
-	if req.LocationID != nil && *req.LocationID != "" {
-		var okL bool
-		if locID, okL = parseUUID(*req.LocationID); !okL {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid location_id"})
-			return
+	var rawFields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &rawFields); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	clearable := map[string]bool{"location_id": true, "note": true, "validated_at": true}
+	badFields := map[string]string{}
+	for k, v := range rawFields {
+		if string(v) == "null" && !clearable[k] {
+			badFields[k] = "Tidak dapat dikosongkan"
 		}
-		if _, ok := loadMerchantRoom(c, q, locID, fridge.MerchantID); !ok {
+	}
+	if len(badFields) > 0 {
+		respondFieldErrors(c, "validation_failed", badFields)
+		return
+	}
+	setFlag := func(k string) bool { _, ok := rawFields[k]; return ok }
+	if req.Kind != nil {
+		if _, ok := parseFridgeKind(c, *req.Kind); !ok {
 			return
 		}
 	}
-	updated, err := q.UpdateFridge(c.Request.Context(), sqlcgen.UpdateFridgeParams{
-		ID:         fridgeID,
-		Name:       nargText(&req.Name),
-		LocationID: locID,
-		Note:       nargText(req.Note),
-		IsActive:   nargBool(req.IsActive),
-		UpdatedBy:  AuthUserID(c),
-	})
+	if req.TempMin != nil && req.TempMax != nil && *req.TempMin >= *req.TempMax {
+		fieldErr(c, "validation_failed", "temp_max", "Batas atas harus lebih besar dari batas bawah")
+		return
+	}
+	validatedAt, okV := parseValidatedAt(c, req.ValidatedAt)
+	if !okV {
+		return
+	}
+	params := sqlcgen.UpdateFridgeParams{ID: fridgeID, UpdatedBy: AuthUserID(c)}
+	if setFlag("name") && req.Name != nil {
+		params.NameSet = true
+		params.Name = *req.Name
+	}
+	if setFlag("location_id") {
+		params.LocationIDSet = true
+		if req.LocationID != nil && *req.LocationID != "" {
+			var okL bool
+			if params.LocationID, okL = parseUUID(*req.LocationID); !okL {
+				c.JSON(http.StatusBadRequest, gin.H{"error": "invalid location_id"})
+				return
+			}
+			if _, ok := loadMerchantRoom(c, q, params.LocationID, fridge.MerchantID); !ok {
+				return
+			}
+		}
+	}
+	if setFlag("note") {
+		params.NoteSet = true
+		params.Note = nargText(req.Note)
+	}
+	if setFlag("is_active") && req.IsActive != nil {
+		params.IsActiveSet = true
+		params.IsActive = *req.IsActive
+	}
+	if setFlag("kind") && req.Kind != nil {
+		params.KindSet = true
+		params.Kind = *req.Kind
+	}
+	if setFlag("temp_min") && req.TempMin != nil {
+		num, errN := parseNumeric(strconv.FormatFloat(*req.TempMin, 'f', -1, 64))
+		if errN != nil {
+			respondInternalError(c, errN)
+			return
+		}
+		params.TempMinSet = true
+		params.TempMin = num
+	}
+	if setFlag("temp_max") && req.TempMax != nil {
+		num, errN := parseNumeric(strconv.FormatFloat(*req.TempMax, 'f', -1, 64))
+		if errN != nil {
+			respondInternalError(c, errN)
+			return
+		}
+		params.TempMaxSet = true
+		params.TempMax = num
+	}
+	if setFlag("validated_at") {
+		params.ValidatedAtSet = true
+		params.ValidatedAt = validatedAt
+	}
+	updated, err := q.UpdateFridge(c.Request.Context(), params)
 	if err != nil {
 		respondInternalError(c, err)
 		return
@@ -671,8 +944,7 @@ func CreateFridgeTempLogHandler(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid temperature"})
 		return
 	}
-	tempFloat, errF := strconv.ParseFloat(strings.TrimSpace(req.Temperature), 64)
-	if errF != nil {
+	if _, errF := strconv.ParseFloat(strings.TrimSpace(req.Temperature), 64); errF != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid temperature"})
 		return
 	}
@@ -708,8 +980,9 @@ func CreateFridgeTempLogHandler(c *gin.Context) {
 		respondInternalError(c, err)
 		return
 	}
-	data := fridgeTempLogJSON(entry)
-	data["out_of_range"] = fridgeTempOutOfRange(tempFloat)
+	// out_of_range follows the owning fridge's per-row limits (T4c) and is
+	// already set inside fridgeTempLogJSON.
+	data := fridgeTempLogJSON(entry, numericFloat(fridge.TempMin), numericFloat(fridge.TempMax))
 	c.JSON(http.StatusCreated, gin.H{"data": data, "meta": gin.H{}})
 }
 
@@ -776,7 +1049,7 @@ func fridgeTempLogsLegacy(c *gin.Context, merchantID pgtype.UUID) {
 	}
 	data := make([]gin.H, 0, len(rows))
 	for _, r := range rows {
-		data = append(data, fridgeTempLogJSON(r))
+		data = append(data, fridgeTempLogListJSON(r))
 	}
 	c.JSON(http.StatusOK, gin.H{"data": data, "meta": gin.H{}})
 }
@@ -857,7 +1130,7 @@ func fridgeTempLogsPaged(c *gin.Context, merchantID pgtype.UUID) {
 	}
 	data := make([]gin.H, 0, len(rows))
 	for _, r := range rows {
-		data = append(data, fridgeTempLogJSON(r))
+		data = append(data, fridgeTempLogPagedJSON(r))
 	}
 	c.JSON(http.StatusOK, gin.H{"data": data, "meta": gin.H{
 		"limit": limit, "offset": offset, "total": total,

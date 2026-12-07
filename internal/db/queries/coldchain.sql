@@ -55,27 +55,75 @@ LIMIT sqlc.arg(row_limit)::integer OFFSET sqlc.arg(row_offset)::integer;
 
 -- name: InsertFridge :one
 INSERT INTO inventory.fridge
-    (company_id, merchant_id, name, location_id, note, is_active, created_by)
+    (company_id, merchant_id, name, location_id, note, is_active, created_by,
+     kind, temp_min, temp_max, validated_at)
 VALUES ($1, $2, $3, sqlc.narg('location_id')::uuid, sqlc.narg('note')::text,
-        COALESCE(sqlc.narg('is_active')::boolean, true), $4)
+        COALESCE(sqlc.narg('is_active')::boolean, true), $4,
+        sqlc.arg('kind')::text, sqlc.arg('temp_min')::numeric,
+        sqlc.arg('temp_max')::numeric, sqlc.narg('validated_at')::date)
 RETURNING *;
 
 -- name: GetFridgeByID :one
 SELECT * FROM inventory.fridge WHERE id = $1;
 
 -- name: ListFridges :many
-SELECT * FROM inventory.fridge
-WHERE merchant_id = $1
-ORDER BY name, id;
+-- Compliance summary per device (plan 2026-12-06-gudang-p3b-api-kepatuhan T4d):
+-- per-row limits, latest reading (LATERAL), today's morning/afternoon logs in
+-- the merchant timezone, validation overdue vs fridge_validation_months.
+SELECT f.*,
+       loc.name AS location_name,
+       last_log.logged_at AS last_logged_at,
+       last_log.temperature AS last_temperature,
+       EXISTS (SELECT 1 FROM inventory.fridge_temp_log m
+               WHERE m.fridge_id = f.id
+                 AND m.logged_at >= sqlc.narg('day_start')::timestamptz
+                 AND m.logged_at < sqlc.narg('day_start')::timestamptz + INTERVAL '12 hours') AS logged_morning,
+       EXISTS (SELECT 1 FROM inventory.fridge_temp_log m
+               WHERE m.fridge_id = f.id
+                 AND m.logged_at >= sqlc.narg('day_start')::timestamptz + INTERVAL '12 hours'
+                 AND m.logged_at < sqlc.narg('day_start')::timestamptz + INTERVAL '1 day') AS logged_afternoon,
+       (f.validated_at IS NULL OR f.validated_at < sqlc.narg('overdue_cutoff')::date) AS validation_overdue
+FROM inventory.fridge f
+LEFT JOIN core.location loc ON loc.id = f.location_id
+LEFT JOIN LATERAL (
+    SELECT t.logged_at, t.temperature
+    FROM inventory.fridge_temp_log t
+    WHERE t.fridge_id = f.id
+    ORDER BY t.logged_at DESC, t.id DESC
+    LIMIT 1
+) last_log ON true
+WHERE f.merchant_id = sqlc.arg('merchant_id')::uuid
+ORDER BY f.name, f.id;
 
 -- Paged fridge list for the envelope mode (plan
 -- 2026-12-05-gudang-p1a-api-list-stok Task 5): identical filters to the
 -- legacy list, plus a name search; NULL limit/offset = unbounded.
 -- name: ListFridgesPaged :many
-SELECT * FROM inventory.fridge
-WHERE merchant_id = sqlc.arg('merchant_id')::uuid
-  AND (sqlc.narg('q')::text IS NULL OR name ILIKE '%' || sqlc.narg('q') || '%')
-ORDER BY name, id
+SELECT f.*,
+       loc.name AS location_name,
+       last_log.logged_at AS last_logged_at,
+       last_log.temperature AS last_temperature,
+       EXISTS (SELECT 1 FROM inventory.fridge_temp_log m
+               WHERE m.fridge_id = f.id
+                 AND m.logged_at >= sqlc.narg('day_start')::timestamptz
+                 AND m.logged_at < sqlc.narg('day_start')::timestamptz + INTERVAL '12 hours') AS logged_morning,
+       EXISTS (SELECT 1 FROM inventory.fridge_temp_log m
+               WHERE m.fridge_id = f.id
+                 AND m.logged_at >= sqlc.narg('day_start')::timestamptz + INTERVAL '12 hours'
+                 AND m.logged_at < sqlc.narg('day_start')::timestamptz + INTERVAL '1 day') AS logged_afternoon,
+       (f.validated_at IS NULL OR f.validated_at < sqlc.narg('overdue_cutoff')::date) AS validation_overdue
+FROM inventory.fridge f
+LEFT JOIN core.location loc ON loc.id = f.location_id
+LEFT JOIN LATERAL (
+    SELECT t.logged_at, t.temperature
+    FROM inventory.fridge_temp_log t
+    WHERE t.fridge_id = f.id
+    ORDER BY t.logged_at DESC, t.id DESC
+    LIMIT 1
+) last_log ON true
+WHERE f.merchant_id = sqlc.arg('merchant_id')::uuid
+  AND (sqlc.narg('q')::text IS NULL OR f.name ILIKE '%' || sqlc.narg('q') || '%')
+ORDER BY f.name, f.id
 LIMIT sqlc.narg('limit')::int OFFSET sqlc.narg('offset')::int;
 
 -- Filtered fridge count for the envelope (identical filters to the paged
@@ -86,12 +134,18 @@ FROM inventory.fridge
 WHERE merchant_id = sqlc.arg('merchant_id')::uuid
   AND (sqlc.narg('q')::text IS NULL OR name ILIKE '%' || sqlc.narg('q') || '%');
 
+-- Merge Patch (RFC 7396, D15): <f>_set=true writes the value (NULL allowed
+-- for location_id / note / validated_at); false keeps the column untouched.
 -- name: UpdateFridge :one
 UPDATE inventory.fridge SET
-    name = COALESCE(sqlc.narg('name')::text, name),
-    location_id = COALESCE(sqlc.narg('location_id')::uuid, location_id),
-    note = COALESCE(sqlc.narg('note')::text, note),
-    is_active = COALESCE(sqlc.narg('is_active')::boolean, is_active),
+    name = CASE WHEN sqlc.arg('name_set')::bool THEN sqlc.arg('name')::text ELSE name END,
+    location_id = CASE WHEN sqlc.arg('location_id_set')::bool THEN sqlc.narg('location_id')::uuid ELSE location_id END,
+    note = CASE WHEN sqlc.arg('note_set')::bool THEN sqlc.narg('note')::text ELSE note END,
+    is_active = CASE WHEN sqlc.arg('is_active_set')::bool THEN sqlc.arg('is_active')::boolean ELSE is_active END,
+    kind = CASE WHEN sqlc.arg('kind_set')::bool THEN sqlc.arg('kind')::text ELSE kind END,
+    temp_min = CASE WHEN sqlc.arg('temp_min_set')::bool THEN sqlc.arg('temp_min')::numeric ELSE temp_min END,
+    temp_max = CASE WHEN sqlc.arg('temp_max_set')::bool THEN sqlc.arg('temp_max')::numeric ELSE temp_max END,
+    validated_at = CASE WHEN sqlc.arg('validated_at_set')::bool THEN sqlc.narg('validated_at')::date ELSE validated_at END,
     updated_at = now(),
     updated_by = sqlc.arg('updated_by')::uuid
 WHERE id = sqlc.arg('id')::uuid
@@ -104,21 +158,37 @@ VALUES ($1, $2, $3, $4, $5, $6, $7)
 RETURNING *;
 
 -- name: ListFridgeTempLogs :many
-SELECT * FROM inventory.fridge_temp_log
-WHERE merchant_id = $1
-  AND (sqlc.narg('from_date')::date IS NULL OR logged_at >= sqlc.narg('from_date')::date)
-  AND (sqlc.narg('to_date')::date IS NULL OR logged_at < sqlc.narg('to_date')::date + INTERVAL '1 day')
-ORDER BY logged_at DESC;
+-- Additive (plan 2026-12-06-gudang-p3b-api-kepatuhan T4d2): ack state from the
+-- insert-only ack table, handler name, and the owning fridge's per-row limits.
+SELECT l.*,
+       EXISTS (SELECT 1 FROM inventory.fridge_temp_log_ack a WHERE a.log_id = l.id) AS acknowledged,
+       COALESCE(p.full_name, u.username) AS created_by_name,
+       fr.temp_min, fr.temp_max
+FROM inventory.fridge_temp_log l
+JOIN inventory.fridge fr ON fr.id = l.fridge_id
+LEFT JOIN core.app_user u ON u.id = l.taken_by
+LEFT JOIN core.person p ON p.id = u.person_id
+WHERE l.merchant_id = $1
+  AND (sqlc.narg('from_date')::date IS NULL OR l.logged_at >= sqlc.narg('from_date')::date)
+  AND (sqlc.narg('to_date')::date IS NULL OR l.logged_at < sqlc.narg('to_date')::date + INTERVAL '1 day')
+ORDER BY l.logged_at DESC;
 
 -- Paged temperature log list for the envelope mode (Task 5): fridge filter
 -- plus merchant-timezone day bounds; NULL limit/offset = unbounded.
 -- name: ListFridgeTempLogsPaged :many
-SELECT * FROM inventory.fridge_temp_log
-WHERE merchant_id = sqlc.arg('merchant_id')::uuid
-  AND (sqlc.narg('fridge_id')::uuid IS NULL OR fridge_id = sqlc.narg('fridge_id')::uuid)
-  AND (sqlc.narg('from_ts')::timestamptz IS NULL OR logged_at >= sqlc.narg('from_ts')::timestamptz)
-  AND (sqlc.narg('to_ts')::timestamptz IS NULL OR logged_at < sqlc.narg('to_ts')::timestamptz)
-ORDER BY logged_at DESC, id DESC
+SELECT l.*,
+       EXISTS (SELECT 1 FROM inventory.fridge_temp_log_ack a WHERE a.log_id = l.id) AS acknowledged,
+       COALESCE(p.full_name, u.username) AS created_by_name,
+       fr.temp_min, fr.temp_max
+FROM inventory.fridge_temp_log l
+JOIN inventory.fridge fr ON fr.id = l.fridge_id
+LEFT JOIN core.app_user u ON u.id = l.taken_by
+LEFT JOIN core.person p ON p.id = u.person_id
+WHERE l.merchant_id = sqlc.arg('merchant_id')::uuid
+  AND (sqlc.narg('fridge_id')::uuid IS NULL OR l.fridge_id = sqlc.narg('fridge_id')::uuid)
+  AND (sqlc.narg('from_ts')::timestamptz IS NULL OR l.logged_at >= sqlc.narg('from_ts')::timestamptz)
+  AND (sqlc.narg('to_ts')::timestamptz IS NULL OR l.logged_at < sqlc.narg('to_ts')::timestamptz)
+ORDER BY l.logged_at DESC, l.id DESC
 LIMIT sqlc.narg('limit')::int OFFSET sqlc.narg('offset')::int;
 
 -- Filtered temperature log count for the envelope (identical filters to the
