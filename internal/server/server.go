@@ -156,6 +156,13 @@ func NewRouter(pool *pgxpool.Pool, redisClient *redis.Client, cfg config.Config)
 	// Cold chain + emergency kits (spec 2026-10-20-inventory-17b-procurement-
 	// special-cases §7, migration 000083).
 	RegisterColdChainRoutes(locked)
+	// Kekosongan stok + ack suhu + resolve scan + setoran konsinyasi + master
+	// barcode (plan 2026-12-05-gudang-p3-api-alur-baru Tasks 4–6, migrasi
+	// 000123–000125).
+	RegisterStockOutageRoutes(locked)
+	RegisterBarcodeScanRoutes(locked)
+	RegisterConsignmentSettlementRoutes(locked)
+	RegisterItemBarcodeRoutes(locked)
 	RegisterEmergencyRoutes(locked)
 	RegisterFeePayoutRoutes(locked, cfg)
 	RegisterPhysicianRoutes(locked)
