@@ -578,4 +578,123 @@ func TestInventoryListLegacyShape(t *testing.T) {
 			"created_by_name", "location_name", "unit_code", "counterpart_location_name",
 		})
 	})
+
+	// Penerimaan barang bentuk lama (Task 3 a): tanpa limit/offset →
+	// {data:[…],meta:{}} dengan kunci baris lama utuh (subset).
+	t.Run("goods-receipts", func(t *testing.T) {
+		e := ilstSetup(t, "legacygr", "+62811100308")
+		ctx := context.Background()
+		ilstSeedReceipt(t, ctx, e, "draft", "program", "2026-01-05")
+		status, out := ilstGetPath(t, e, ilstGRPath(e), "")
+		if status != http.StatusOK {
+			t.Fatalf("GET receipts legacy: %d %v", status, out)
+		}
+		rawRows, _ := out["data"].([]any)
+		if len(rawRows) != 1 {
+			t.Fatalf("legacy receipts rows: %d (%v)", len(rawRows), out)
+		}
+		meta, _ := out["meta"].(map[string]any)
+		if len(meta) != 0 {
+			t.Fatalf("legacy receipts meta tidak kosong: %v", meta)
+		}
+		first, _ := rawRows[0].(map[string]any)
+		ilstAssertKeys(t, "legacy receipt row", first, ilstGRRowKeys) // subset
+	})
+}
+
+// ilstGRPath is the goods receipts list endpoint for the env merchant.
+func ilstGRPath(e *ilstEnv) string {
+	return "/api/v1/merchants/" + e.merchantID + "/goods-receipts"
+}
+
+// ilstSeedReceipt inserts one goods_receipt header row (source program/grant
+// keeps chk_goods_receipt_supplier satisfied without a supplier; a posted row
+// carries posted_at per chk_goods_receipt_posted).
+func ilstSeedReceipt(t *testing.T, ctx context.Context, e *ilstEnv, status, source, receivedOn string) string {
+	t.Helper()
+	postedAt := "NULL"
+	if status != "draft" {
+		postedAt = "now()"
+	}
+	var id string
+	if err := e.pool.QueryRow(ctx, `
+		INSERT INTO inventory.goods_receipt
+			(company_id, merchant_id, location_id, source, received_on, status, posted_at, created_by)
+		VALUES ($1,$2,$3,$4,$5,$6,`+postedAt+`,$7)
+		RETURNING id::text`,
+		e.companyID, e.merchantID, e.warehouse, source, receivedOn, status, e.userID).Scan(&id); err != nil {
+		t.Fatalf("insert goods_receipt %s/%s: %v", status, receivedOn, err)
+	}
+	return id
+}
+
+// ilstGRRowKeys = the legacy goods-receipt row key set (goodsReceiptJSON
+// header; subset assertion — new keys may be added additively).
+var ilstGRRowKeys = []string{
+	"id", "merchant_id", "supplier_id", "location_id", "source",
+	"purchase_order_id", "invoice_no", "invoice_date", "received_on",
+	"invoice_discount", "freight", "vat_included", "vat_percent", "status",
+	"note", "void_reason", "posted_at", "row_version",
+}
+
+// TestInventoryListGoodsReceipts — envelope mode (Task 3 a): ?limit&offset →
+// {data,meta{limit,offset,total}}, filter status=draft, kunci baris = kunci
+// lama + source (source sudah bagian kunci legacy).
+func TestInventoryListGoodsReceipts(t *testing.T) {
+	e := ilstSetup(t, "grlist", "+62811100309")
+	ctx := context.Background()
+	dDraft := ilstSeedReceipt(t, ctx, e, "draft", "program", "2026-01-05")
+	dPosted := ilstSeedReceipt(t, ctx, e, "posted", "grant", "2026-01-06")
+	status, out := ilstGetPath(t, e, ilstGRPath(e), "?limit=10&offset=0&status=draft")
+	if status != http.StatusOK {
+		t.Fatalf("GET receipts paged: %d %v", status, out)
+	}
+	rows := ilstRows(t, out)
+	if len(rows) != 1 || rows[0]["id"] != dDraft {
+		t.Fatalf("status=draft rows: %v (want %s)", out, dDraft)
+	}
+	if _, ok := rows[0]["source"].(string); !ok {
+		t.Fatalf("kunci source hilang: %v", rows[0])
+	}
+	ilstAssertKeys(t, "receipt row", rows[0], ilstGRRowKeys)
+	meta, _ := out["meta"].(map[string]any)
+	if meta["limit"] != float64(10) || meta["offset"] != float64(0) || meta["total"] != float64(1) {
+		t.Fatalf("meta: %v", meta)
+	}
+	// Tanpa filter: dua baris (draft + posted).
+	status, out = ilstGetPath(t, e, ilstGRPath(e), "?limit=10&offset=0")
+	if status != http.StatusOK {
+		t.Fatalf("GET receipts unfiltered: %d %v", status, out)
+	}
+	rows = ilstRows(t, out)
+	if len(rows) != 2 {
+		t.Fatalf("unfiltered rows: %d (%v)", len(rows), out)
+	}
+	_ = dPosted
+}
+
+// TestInventoryListDateFilterMerchantTZ — filter date_from/date_to
+// (YYYY-MM-DD) membatasi received_on (Task 3 a, zona merchant di handler
+// riwayat; received_on bertipe date sehingga filter tanggal tetap eksak).
+func TestInventoryListDateFilterMerchantTZ(t *testing.T) {
+	e := ilstSetup(t, "grdate", "+62811100310")
+	ctx := context.Background()
+	dOld := ilstSeedReceipt(t, ctx, e, "draft", "program", "2026-01-05")
+	dNew := ilstSeedReceipt(t, ctx, e, "draft", "grant", "2026-01-06")
+	status, out := ilstGetPath(t, e, ilstGRPath(e), "?limit=10&offset=0&date_from=2026-01-06")
+	if status != http.StatusOK {
+		t.Fatalf("GET date_from: %d %v", status, out)
+	}
+	rows := ilstRows(t, out)
+	if len(rows) != 1 || rows[0]["id"] != dNew {
+		t.Fatalf("date_from rows: %v (want %s)", out, dNew)
+	}
+	status, out = ilstGetPath(t, e, ilstGRPath(e), "?limit=10&offset=0&date_to=2026-01-05")
+	if status != http.StatusOK {
+		t.Fatalf("GET date_to: %d %v", status, out)
+	}
+	rows = ilstRows(t, out)
+	if len(rows) != 1 || rows[0]["id"] != dOld {
+		t.Fatalf("date_to rows: %v (want %s)", out, dOld)
+	}
 }

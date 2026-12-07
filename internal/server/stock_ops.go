@@ -1674,3 +1674,222 @@ func StockOpsHistoryHandler(c *gin.Context) {
 	// audit row still lands (contract Task 2 (c)).
 	AccessLog("inventory_ops_history", "view", "")(c)
 }
+
+// §gudang opname list / detail / last (plan 2026-12-05-gudang-p1a-api-list-stok
+// Task 3 (b)–(d), spec gudang-menu-review r4 §5.5): read-only, PermStockView.
+// Registrasi route dilakukan di Task 6 — handler belum terdaftar.
+
+// stockCountListRowJSON renders one list row — kontrak (b): no `number`
+// column (skema 000071:182-198).
+func stockCountListRowJSON(r sqlcgen.ListStockCountsPagedRow) gin.H {
+	var postedByName any
+	if r.PostedByName != "" {
+		postedByName = r.PostedByName
+	}
+	return gin.H{
+		"id":             r.ID.String(),
+		"count_date":     dateText(r.CountDate),
+		"status":         r.Status,
+		"location_id":    r.LocationID.String(),
+		"location_name":  r.LocationName,
+		"note":           textOrNil(r.Note),
+		"posted_at":      tsOrNil(r.PostedAt),
+		"posted_by_name": postedByName,
+		"total_lines":    r.TotalLines,
+		"variance_lines": r.VarianceLines,
+	}
+}
+
+// ListStockCountsHandler godoc
+// @Summary List a merchant's stock counts (opname) with pagination
+// @Tags inventory
+// @Produce json
+// @Security BearerAuth
+// @Param id path string true "Merchant UUID"
+// @Param status query string false "draft|posted"
+// @Param location_id query string false "Filter by location UUID"
+// @Param date_from query string false "count_date >= (YYYY-MM-DD)"
+// @Param date_to query string false "count_date <= (YYYY-MM-DD)"
+// @Param limit query int false "Page size (fallback default 20)"
+// @Param offset query int false "Page offset"
+// @Success 200 {object} apiResponse
+// @Router /merchants/{id}/stock-counts [get]
+func ListStockCountsHandler(c *gin.Context) {
+	merchantID, ok := parseUUID(c.Param("id"))
+	if !ok {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid id"})
+		return
+	}
+	if !RequirePermissionForMerchant(c, PermStockView, merchantID) {
+		return
+	}
+	filters := sqlcgen.CountStockCountsParams{MerchantID: merchantID}
+	filters.Status = nargQueryText(c, "status")
+	locationID, okL := optionalQueryUUID(c, "location_id")
+	if !okL {
+		return
+	}
+	filters.LocationID = locationID
+	fromDate, okF := optionalQueryDate(c, "date_from")
+	if !okF {
+		return
+	}
+	filters.FromDate = fromDate
+	toDate, okT := optionalQueryDate(c, "date_to")
+	if !okT {
+		return
+	}
+	filters.ToDate = toDate
+	limit, offset := paginationParamsDefault(c, 20)
+	q := sqlcgen.New(TxFromContext(c))
+	rows, err := q.ListStockCountsPaged(c.Request.Context(), sqlcgen.ListStockCountsPagedParams{
+		MerchantID: filters.MerchantID,
+		Status:     filters.Status,
+		LocationID: filters.LocationID,
+		FromDate:   filters.FromDate,
+		ToDate:     filters.ToDate,
+		Limit:      pgtype.Int4{Int32: limit, Valid: true},
+		Offset:     pgtype.Int4{Int32: offset, Valid: true},
+	})
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	total, err := q.CountStockCounts(c.Request.Context(), filters)
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	data := make([]gin.H, 0, len(rows))
+	for _, r := range rows {
+		data = append(data, stockCountListRowJSON(r))
+	}
+	c.JSON(http.StatusOK, gin.H{"data": data, "meta": gin.H{
+		"limit": limit, "offset": offset, "total": total,
+	}})
+}
+
+// stockCountDetailLineJSON renders one detail line — kontrak (c) line keys;
+// expiring_6m dihitung di query (expiry_date ≤ count_date + 6 bulan).
+func stockCountDetailLineJSON(r sqlcgen.ListStockCountDetailLinesRow) gin.H {
+	return gin.H{
+		"id":          r.ID.String(),
+		"item_id":     r.ItemID.String(),
+		"item_code":   r.ItemCode,
+		"item_name":   r.ItemName,
+		"unit_code":   textOrNil(r.UnitCode),
+		"batch_no":    r.BatchNo,
+		"expiry_date": dateOrNil(r.ExpiryDate),
+		"source":      r.Source,
+		"status":      r.Status,
+		"system_qty":  numericExact(r.SystemQty),
+		"counted_qty": numericExactOrNil(r.CountedQty),
+		"reason":      textOrNil(r.Reason),
+		"expiring_6m": r.Expiring6m,
+	}
+}
+
+// GetStockCountDetailHandler godoc
+// @Summary Fetch one stock count with its snapshot lines
+// @Tags inventory
+// @Produce json
+// @Security BearerAuth
+// @Param id path string true "Stock count UUID"
+// @Success 200 {object} apiResponse
+// @Failure 404 {object} apiErrorResponse
+// @Router /stock-counts/{id} [get]
+func GetStockCountDetailHandler(c *gin.Context) {
+	id, ok := parseUUID(c.Param("id"))
+	if !ok {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid id"})
+		return
+	}
+	q := sqlcgen.New(TxFromContext(c))
+	r, err := q.GetStockCountDetail(c.Request.Context(), id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		c.JSON(http.StatusNotFound, gin.H{"error": "stock count not found"})
+		return
+	}
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	if !RequirePermissionForMerchant(c, PermStockView, r.MerchantID) {
+		return
+	}
+	lines, err := q.ListStockCountDetailLines(c.Request.Context(), r.ID)
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	var createdBy, postedBy any
+	if r.CreatedByName != "" {
+		createdBy = r.CreatedByName
+	}
+	if r.PostedByName != "" {
+		postedBy = r.PostedByName
+	}
+	rendered := make([]gin.H, 0, len(lines))
+	for _, l := range lines {
+		rendered = append(rendered, stockCountDetailLineJSON(l))
+	}
+	c.JSON(http.StatusOK, gin.H{"data": gin.H{
+		"id":              r.ID.String(),
+		"count_date":      dateText(r.CountDate),
+		"status":          r.Status,
+		"location_id":     r.LocationID.String(),
+		"location_name":   r.LocationName,
+		"note":            textOrNil(r.Note),
+		"created_by_name": createdBy,
+		"posted_at":       tsOrNil(r.PostedAt),
+		"posted_by_name":  postedBy,
+		"lines":           rendered,
+	}, "meta": gin.H{}})
+}
+
+// StockCountsLastHandler godoc
+// @Summary Last posted opname per warehouse/pharmacy location
+// @Tags inventory
+// @Produce json
+// @Security BearerAuth
+// @Param id path string true "Merchant UUID"
+// @Success 200 {object} apiResponse
+// @Router /merchants/{id}/stock-counts/last [get]
+func StockCountsLastHandler(c *gin.Context) {
+	merchantID, ok := parseUUID(c.Param("id"))
+	if !ok {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid id"})
+		return
+	}
+	if !RequirePermissionForMerchant(c, PermStockView, merchantID) {
+		return
+	}
+	q := sqlcgen.New(TxFromContext(c))
+	loc, errLoc := merchantLocation(c.Request.Context(), q, merchantID)
+	if errLoc != nil {
+		respondInternalError(c, errLoc)
+		return
+	}
+	// "Hari ini" = zona merchant (merchant_day.go), bukan UTC mentah.
+	today := localDayStart(time.Now(), loc)
+	rows, err := q.LastPostedStockCountPerLocation(c.Request.Context(), merchantID)
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	data := make([]gin.H, 0, len(rows))
+	for _, r := range rows {
+		var daysAgo, lastPosted any
+		if r.LastPostedOn.Valid {
+			lastPosted = dateText(r.LastPostedOn)
+			daysAgo = int(today.Sub(r.LastPostedOn.Time).Hours() / 24)
+		}
+		data = append(data, gin.H{
+			"location_id":    r.LocationID.String(),
+			"location_name":  r.LocationName,
+			"last_posted_on": lastPosted,
+			"days_ago":       daysAgo,
+		})
+	}
+	c.JSON(http.StatusOK, gin.H{"data": data, "meta": gin.H{}})
+}

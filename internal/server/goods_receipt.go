@@ -1149,6 +1149,18 @@ func ListGoodsReceiptsHandler(c *gin.Context) {
 	if !RequirePermissionForMerchant(c, PermStockReceive, merchantID) {
 		return
 	}
+	// Dual-shape (plan 2026-12-05-gudang-p1a-api-list-stok Task 3 (a)): no
+	// limit/offset → the legacy response, unchanged.
+	if c.Query("limit") == "" && c.Query("offset") == "" {
+		goodsReceiptsLegacy(c, merchantID)
+		return
+	}
+	goodsReceiptsPaged(c, merchantID)
+}
+
+// goodsReceiptsLegacy is the pre-r4 goods-receipt list response (legacy shape
+// kept byte-compatible; additive-only rollout).
+func goodsReceiptsLegacy(c *gin.Context, merchantID pgtype.UUID) {
 	var status pgtype.Text
 	if v := c.Query("status"); v != "" {
 		status = pgtype.Text{String: v, Valid: true}
@@ -1183,6 +1195,66 @@ func ListGoodsReceiptsHandler(c *gin.Context) {
 		data = append(data, goodsReceiptJSON(r, nil, nil))
 	}
 	c.JSON(http.StatusOK, gin.H{"data": data, "meta": gin.H{}})
+}
+
+// goodsReceiptsPaged serves the envelope mode: {data:[rows],meta:{limit,
+// offset,total}} with the legacy filters plus supplier_id/source/q and
+// date_from/date_to (received_on bounds). Filters are built ONCE and reused
+// by the list and the count (pola incident.go).
+func goodsReceiptsPaged(c *gin.Context, merchantID pgtype.UUID) {
+	filters := sqlcgen.CountGoodsReceiptsParams{MerchantID: merchantID}
+	if v := c.Query("status"); v != "" {
+		filters.Status = pgtype.Text{String: v, Valid: true}
+	}
+	if v := c.Query("supplier_id"); v != "" {
+		id, okS := parseUUID(v)
+		if !okS {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "INVALID_PARAM"})
+			return
+		}
+		filters.SupplierID = id
+	}
+	filters.Source = nargQueryText(c, "source")
+	filters.Q = nargQueryText(c, "q")
+	from, okF := optionalQueryDate(c, "date_from")
+	if !okF {
+		return
+	}
+	filters.FromDate = from
+	to, okT := optionalQueryDate(c, "date_to")
+	if !okT {
+		return
+	}
+	filters.ToDate = to
+	limit, offset := paginationParamsDefault(c, 20)
+	q := sqlcgen.New(TxFromContext(c))
+	rows, err := q.ListGoodsReceiptsPaged(c.Request.Context(), sqlcgen.ListGoodsReceiptsPagedParams{
+		MerchantID: filters.MerchantID,
+		Status:     filters.Status,
+		SupplierID: filters.SupplierID,
+		Source:     filters.Source,
+		Q:          filters.Q,
+		FromDate:   filters.FromDate,
+		ToDate:     filters.ToDate,
+		Limit:      pgtype.Int4{Int32: limit, Valid: true},
+		Offset:     pgtype.Int4{Int32: offset, Valid: true},
+	})
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	total, err := q.CountGoodsReceipts(c.Request.Context(), filters)
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	data := make([]gin.H, 0, len(rows))
+	for _, r := range rows {
+		data = append(data, goodsReceiptJSON(r, nil, nil))
+	}
+	c.JSON(http.StatusOK, gin.H{"data": data, "meta": gin.H{
+		"limit": limit, "offset": offset, "total": total,
+	}})
 }
 
 // GetGoodsReceiptHandler godoc

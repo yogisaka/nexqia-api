@@ -783,4 +783,120 @@ SELECT sl.location_id, sl.item_id, sl.min_qty, sl.max_qty,
 FROM inventory.stock_level sl
 JOIN inventory.item i ON i.id = sl.item_id
 WHERE sl.merchant_id = $1
-ORDER BY sl.location_id, i.code;;
+ORDER BY sl.location_id, i.code;
+
+-- §gudang P1a Task 3 (plan 2026-12-05-gudang-p1a-api-list-stok): paged
+-- goods receipts (dual-shape envelope, legacy query untouched) + stock
+-- counts list / detail / last-posted-per-location.
+
+-- Paged goods receipts — filters identical to the legacy list plus the new
+-- supplier_id/source/q; date_from/date_to bound received_on (kontrak (a)).
+-- name: ListGoodsReceiptsPaged :many
+SELECT g.* FROM inventory.goods_receipt g
+WHERE g.merchant_id = sqlc.arg('merchant_id')::uuid
+  AND (sqlc.narg('status')::text IS NULL OR g.status = sqlc.narg('status'))
+  AND (sqlc.narg('supplier_id')::uuid IS NULL OR g.supplier_id = sqlc.narg('supplier_id'))
+  AND (sqlc.narg('source')::text IS NULL OR g.source = sqlc.narg('source'))
+  AND (sqlc.narg('q')::text IS NULL
+       OR COALESCE(g.invoice_no, '') ILIKE '%' || sqlc.narg('q') || '%')
+  AND (sqlc.narg('from_date')::date IS NULL OR g.received_on >= sqlc.narg('from_date'))
+  AND (sqlc.narg('to_date')::date IS NULL OR g.received_on <= sqlc.narg('to_date'))
+ORDER BY g.received_on DESC, g.id DESC
+LIMIT sqlc.narg('limit')::int OFFSET sqlc.narg('offset')::int;
+
+-- Filtered receipt count for the envelope (identical filters to the paged
+-- list — filter dibangun SEKALI dipakai List+Count, pola Task 1).
+-- name: CountGoodsReceipts :one
+SELECT COUNT(*)::bigint
+FROM inventory.goods_receipt g
+WHERE g.merchant_id = sqlc.arg('merchant_id')::uuid
+  AND (sqlc.narg('status')::text IS NULL OR g.status = sqlc.narg('status'))
+  AND (sqlc.narg('supplier_id')::uuid IS NULL OR g.supplier_id = sqlc.narg('supplier_id'))
+  AND (sqlc.narg('source')::text IS NULL OR g.source = sqlc.narg('source'))
+  AND (sqlc.narg('q')::text IS NULL
+       OR COALESCE(g.invoice_no, '') ILIKE '%' || sqlc.narg('q') || '%')
+  AND (sqlc.narg('from_date')::date IS NULL OR g.received_on >= sqlc.narg('from_date'))
+  AND (sqlc.narg('to_date')::date IS NULL OR g.received_on <= sqlc.narg('to_date'));
+
+-- Paged stock counts (opname) — kontrak (b): no `number` column (skema
+-- 000071:182-198); total/variance line counts as lateral subselects.
+-- name: ListStockCountsPaged :many
+SELECT sc.id, sc.count_date, sc.status, sc.location_id, loc.name AS location_name,
+       sc.note, sc.posted_at,
+       COALESCE(pu.full_name, uu.username, '')::text AS posted_by_name,
+       (SELECT COUNT(*) FROM inventory.stock_count_line cl
+         WHERE cl.count_id = sc.id)::bigint AS total_lines,
+       (SELECT COUNT(*) FROM inventory.stock_count_line cl
+         WHERE cl.count_id = sc.id AND cl.counted_qty IS NOT NULL
+           AND cl.counted_qty <> cl.system_qty)::bigint AS variance_lines
+FROM inventory.stock_count sc
+JOIN core.location loc ON loc.id = sc.location_id
+LEFT JOIN core.app_user uu ON uu.id = sc.posted_by
+LEFT JOIN core.person pu ON pu.id = uu.person_id
+WHERE sc.merchant_id = sqlc.arg('merchant_id')::uuid
+  AND (sqlc.narg('status')::text IS NULL OR sc.status = sqlc.narg('status'))
+  AND (sqlc.narg('location_id')::uuid IS NULL OR sc.location_id = sqlc.narg('location_id'))
+  AND (sqlc.narg('from_date')::date IS NULL OR sc.count_date >= sqlc.narg('from_date'))
+  AND (sqlc.narg('to_date')::date IS NULL OR sc.count_date <= sqlc.narg('to_date'))
+ORDER BY sc.count_date DESC, sc.id DESC
+LIMIT sqlc.narg('limit')::int OFFSET sqlc.narg('offset')::int;
+
+-- Filtered stock-count count for the envelope.
+-- name: CountStockCounts :one
+SELECT COUNT(*)::bigint
+FROM inventory.stock_count sc
+WHERE sc.merchant_id = sqlc.arg('merchant_id')::uuid
+  AND (sqlc.narg('status')::text IS NULL OR sc.status = sqlc.narg('status'))
+  AND (sqlc.narg('location_id')::uuid IS NULL OR sc.location_id = sqlc.narg('location_id'))
+  AND (sqlc.narg('from_date')::date IS NULL OR sc.count_date >= sqlc.narg('from_date'))
+  AND (sqlc.narg('to_date')::date IS NULL OR sc.count_date <= sqlc.narg('to_date'));
+
+-- Detail header of one stock count — kontrak (c) root keys + merchant_id
+-- (permission check). Names via app_user → person (pola stock_out.sql:219).
+-- name: GetStockCountDetail :one
+SELECT sc.id, sc.merchant_id, sc.count_date, sc.status, sc.location_id,
+       loc.name AS location_name, sc.note, sc.posted_at,
+       COALESCE(pc.full_name, uc.username, '')::text AS created_by_name,
+       COALESCE(pu.full_name, uu.username, '')::text AS posted_by_name
+FROM inventory.stock_count sc
+JOIN core.location loc ON loc.id = sc.location_id
+LEFT JOIN core.app_user uc ON uc.id = sc.created_by
+LEFT JOIN core.person pc ON pc.id = uc.person_id
+LEFT JOIN core.app_user uu ON uu.id = sc.posted_by
+LEFT JOIN core.person pu ON pu.id = uu.person_id
+WHERE sc.id = $1;
+
+-- Detail lines — kontrak (c) line keys; expiring_6m = expiry_date ≤
+-- count_date + 6 bulan (NULL expiry → false); unit_code = base unit item.
+-- name: ListStockCountDetailLines :many
+SELECT cl.id, b.item_id, i.code AS item_code, i.name AS item_name,
+       un.code AS unit_code, l.batch_no, l.expiry_date, b.source, b.status,
+       cl.system_qty, cl.counted_qty, cl.reason,
+       (l.expiry_date IS NOT NULL
+        AND l.expiry_date <= (sc.count_date + INTERVAL '6 months')::date) AS expiring_6m
+FROM inventory.stock_count_line cl
+JOIN inventory.stock_count sc ON sc.id = cl.count_id
+JOIN inventory.stock_balance b ON b.id = cl.balance_id
+JOIN inventory.item i ON i.id = b.item_id
+LEFT JOIN inventory.unit un ON un.id = i.base_unit_id
+JOIN inventory.lot l ON l.id = b.lot_id
+WHERE cl.count_id = $1
+ORDER BY cl.id;
+
+-- Kontrak (d): satu baris per lokasi fungsi gudang/apotek merchant, LEFT
+-- JOIN lateral opname posted terakhir — lokasi tanpa riwayat tetap muncul
+-- dengan last_posted_on NULL (spec §5.5-C:227).
+-- name: LastPostedStockCountPerLocation :many
+SELECT loc.id AS location_id, loc.name AS location_name,
+       last_sc.count_date AS last_posted_on
+FROM core.location loc
+LEFT JOIN LATERAL (
+    SELECT c.count_date FROM inventory.stock_count c
+    WHERE c.location_id = loc.id AND c.status = 'posted'
+    ORDER BY c.count_date DESC, c.id DESC
+    LIMIT 1
+) last_sc ON true
+WHERE loc.merchant_id = $1
+  AND (loc.functions @> ARRAY['warehouse']::text[]
+       OR loc.functions @> ARRAY['pharmacy']::text[])
+ORDER BY loc.name, loc.id;
