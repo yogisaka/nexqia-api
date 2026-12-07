@@ -307,3 +307,99 @@ func TestGoodsReceiptDeleteDraftOnly(t *testing.T) {
 		t.Fatalf("error = %v, want INVALID_STATE", out["error"])
 	}
 }
+
+// TestGoodsReceiptPostPriceMismatch — kontrak Task 3 (b): baris ber-PO
+// dengan pack_price ≠ harga baris PO tanpa inspection_note → 409
+// PRICE_MISMATCH + data.lines[0] {line:1, receipt:15200, order:14500};
+// dengan catatan → 200 posted.
+func TestGoodsReceiptPostPriceMismatch(t *testing.T) {
+	e := grSetup(t, "rcpm", "081234620106")
+	itemID, unitRowID := grItem(t, e, "RCM-ITEM-6", nil)
+	supplierID := grCreateSupplier(t, e, "RCM-SUP-6")
+	// PO line priced 14500 (data-setup override; poLineIn default is 10000).
+	po := poCreateAndAssert(t, e, e.merchantID, e.token, poBody(supplierID, e.locationID,
+		[]map[string]any{poLineIn(itemID, unitRowID, map[string]any{"pack_price": "14500"})}, nil), http.StatusCreated)
+	poID := po["id"].(string)
+	poLineID := po["lines"].([]any)[0].(map[string]any)["id"].(string)
+	poSend(t, e, poID)
+
+	rcpmLine := func(extra map[string]any) map[string]any {
+		l := map[string]any{
+			"item_id": itemID, "item_unit_id": unitRowID,
+			"pack_qty": "5", "pack_content": "10", "pack_price": "15200",
+			"purchase_order_line_id": poLineID,
+			"batch_no":               "B-PM", "expiry_date": grToday(700),
+		}
+		for k, v := range extra {
+			l[k] = v
+		}
+		return l
+	}
+	rcpmBody := func(extra map[string]any) map[string]any {
+		return map[string]any{
+			"supplier_id": supplierID, "location_id": e.locationID, "source": "purchase",
+			"received_on": grToday(0), "purchase_order_id": poID,
+			"lines": []map[string]any{rcpmLine(extra)},
+		}
+	}
+
+	// Without a note → 409 PRICE_MISMATCH; 1-based line index and both
+	// prices reported (expected values from the contract example).
+	status, out, id := grCreateDraft(t, e, rcpmBody(nil))
+	if status != http.StatusCreated || id == "" {
+		t.Fatalf("create draft expected 201, got %d: %v", status, out)
+	}
+	status, out = grPost(t, e, id)
+	if status != http.StatusConflict || out["error"] != "PRICE_MISMATCH" {
+		t.Fatalf("post mismatch expected 409 PRICE_MISMATCH, got %d: %v", status, out)
+	}
+	rows, _ := out["data"].(map[string]any)["lines"].([]any)
+	if len(rows) != 1 {
+		t.Fatalf("mismatch lines expected 1, got %d: %v", len(rows), out)
+	}
+	row := rows[0].(map[string]any)
+	if row["line"] != float64(1) || row["receipt"] != float64(15200) || row["order"] != float64(14500) {
+		t.Fatalf("mismatch row = %v, want line 1 receipt 15200 order 14500", row)
+	}
+
+	// With an inspection note → posts (200, status posted).
+	status, out, id = grCreateDraft(t, e, rcpmBody(map[string]any{
+		"inspection_note": "Harga naik, disetujui purchaser via email",
+	}))
+	if status != http.StatusCreated || id == "" {
+		t.Fatalf("create noted draft expected 201, got %d: %v", status, out)
+	}
+	status, out = grPost(t, e, id)
+	if status != http.StatusOK {
+		t.Fatalf("post with note expected 200, got %d: %v", status, out)
+	}
+	if out["data"].(map[string]any)["status"] != "posted" {
+		t.Fatalf("posted status = %v", out["data"])
+	}
+}
+
+// TestGoodsReceiptPostFieldErrors — kontrak Task 3 (c): baris item
+// track_expiry tanpa ED saat post → 400 respondFieldErrors dengan kunci
+// lines.1.expiry_date "Tanggal kedaluwarsa wajib diisi".
+func TestGoodsReceiptPostFieldErrors(t *testing.T) {
+	e := grSetup(t, "rcfe", "081234620107")
+	itemID, unitRowID := grItem(t, e, "RCM-ITEM-7", nil)
+	supplierID := grCreateSupplier(t, e, "RCM-SUP-7")
+
+	// Items created via the API track batch+expiry by default (grDraftBody
+	// fills both); clear the ED so posting must answer the per-line error.
+	body := grDraftBody(e, supplierID, itemID, unitRowID, nil)
+	body["lines"].([]map[string]any)[0]["expiry_date"] = ""
+	status, out, id := grCreateDraft(t, e, body)
+	if status != http.StatusCreated || id == "" {
+		t.Fatalf("create draft expected 201, got %d: %v", status, out)
+	}
+	status, out = grPost(t, e, id)
+	if status != http.StatusBadRequest {
+		t.Fatalf("post without ED expected 400, got %d: %v", status, out)
+	}
+	fields, _ := out["fields"].(map[string]any)
+	if fields["lines.1.expiry_date"] != "Tanggal kedaluwarsa wajib diisi" {
+		t.Fatalf("fields.lines.1.expiry_date = %v, want 'Tanggal kedaluwarsa wajib diisi'", fields["lines.1.expiry_date"])
+	}
+}

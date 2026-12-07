@@ -211,9 +211,9 @@ DELETE FROM inventory.goods_receipt_line WHERE receipt_id = $1;
 INSERT INTO inventory.goods_receipt_line (
     company_id, merchant_id, receipt_id, item_id, item_unit_id, pack_qty,
     pack_content, bonus_pack_qty, pack_price, line_discount_percent,
-    batch_no, expiry_date, short_shelf_life_reason, sort_order
+    batch_no, expiry_date, short_shelf_life_reason, inspection_note, sort_order
 ) VALUES (
-    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14
+    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15
 ) RETURNING *;
 
 -- name: ListGoodsReceiptLines :many
