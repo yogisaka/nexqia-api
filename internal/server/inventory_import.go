@@ -105,7 +105,15 @@ func readCSVRecords(fh *multipart.FileHeader) ([][]string, error) {
 	}
 	delim, errDelim := csvDetectDelimiter(csvHeaderLine(buf))
 	if errDelim != nil {
-		return nil, &csvFileError{"invalid_template", invalidTemplateMsg}
+		// Baris header TANPA koma/titik-koma sama sekali (template satu
+		// kolom, mis. item sentral) tetap parseable dengan koma — csvDetect-
+		//Delimiter hanya error untuk kasus ini; kolom tetap divalidasi
+		// pemanggil (Task 5 gudang P2).
+		hdr := csvHeaderLine(buf)
+		if bytes.ContainsRune(hdr, ',') || bytes.ContainsRune(hdr, ';') {
+			return nil, &csvFileError{"invalid_template", invalidTemplateMsg}
+		}
+		delim = ','
 	}
 	reader := csv.NewReader(bytes.NewReader(buf))
 	reader.Comma = delim
@@ -428,6 +436,14 @@ func registerInventoryImportRoutes(rg *gin.RouterGroup) {
 	rg.POST("/inventory/items-import", ImportItemsImportHandler)
 	rg.POST("/merchants/:id/stock/import-validate", ImportOpeningBalanceValidateHandler)
 	rg.POST("/merchants/:id/stock/import-apply", ImportOpeningBalanceApplyHandler)
+	rg.POST("/merchants/:id/stock-levels/import-validate", ImportStockLevelValidateHandler)
+	rg.POST("/merchants/:id/stock-levels/import-apply", ImportStockLevelApplyHandler)
+	rg.POST("/merchants/:id/fridges/import-validate", ImportFridgeValidateHandler)
+	rg.POST("/merchants/:id/fridges/import-apply", ImportFridgeApplyHandler)
+	rg.POST("/merchants/:id/emergency-kits/import-validate", ImportKitValidateHandler)
+	rg.POST("/merchants/:id/emergency-kits/import-apply", ImportKitApplyHandler)
+	rg.POST("/companies/:id/procurement-central-items/import-validate", ImportCentralItemValidateHandler)
+	rg.POST("/companies/:id/procurement-central-items/import-apply", ImportCentralItemApplyHandler)
 }
 
 // ValidateItemsImportHandler godoc
