@@ -107,6 +107,41 @@ func RegisterInventoryExportRoutes(rg *gin.RouterGroup) {
 		AccessLog("inventory_supplier_returns", "export", "view"), ExportSupplierReturnsCSVHandler)
 	rg.GET("/merchants/:id/destructions/export.csv",
 		AccessLog("inventory_destructions", "export", "view"), ExportDestructionsCSVHandler)
+
+	// §5.1 pengadaan + gudang lainnya (plan 2026-12-05-gudang-p2 Task 3) —
+	// izin = izin endpoint list pasangannya.
+	rg.GET("/merchants/:id/purchase-requests/export.csv",
+		AccessLog("inventory_purchase_requests", "export", "view"), ExportPurchaseRequestsCSVHandler)
+	rg.GET("/merchants/:id/purchase-orders/export.csv",
+		AccessLog("inventory_purchase_orders", "export", "view"), ExportPurchaseOrdersCSVHandler)
+	rg.GET("/contract-prices/export.csv",
+		AccessLog("inventory_contract_prices", "export", "view"), ExportContractPricesCSVHandler)
+	rg.GET("/companies/:id/procurement-central-items/export.csv",
+		AccessLog("inventory_procurement_central_items", "export", "view"), ExportProcurementCentralItemsCSVHandler)
+	rg.GET("/merchants/:id/material-requests/export.csv",
+		AccessLog("inventory_material_requests", "export", "view"), ExportMaterialRequestsCSVHandler)
+	rg.GET("/merchants/:id/stock-counts/export.csv",
+		AccessLog("inventory_stock_counts", "export", "view"), ExportStockCountsCSVHandler)
+	rg.GET("/merchants/:id/stock-levels/export.csv",
+		AccessLog("inventory_stock_levels", "export", "view"), ExportStockLevelsCSVHandler)
+	rg.GET("/merchants/:id/fridges/export.csv",
+		AccessLog("inventory_fridges", "export", "view"), ExportFridgesCSVHandler)
+	rg.GET("/merchants/:id/fridge-temp-logs/export.csv",
+		AccessLog("inventory_fridge_temp_logs", "export", "view"), ExportFridgeTempLogsCSVHandler)
+	rg.GET("/merchants/:id/emergency-kits/export.csv",
+		AccessLog("inventory_emergency_kits", "export", "view"), ExportEmergencyKitsCSVHandler)
+	rg.GET("/merchants/:id/consignment/report/export.csv",
+		AccessLog("inventory_consignment_report", "export", "view"), ExportConsignmentReportCSVHandler)
+	rg.GET("/merchants/:id/consignment-settlements/export.csv",
+		AccessLog("inventory_consignment_settlements", "export", "view"), ExportConsignmentSettlementsCSVHandler)
+	rg.GET("/merchants/:id/inter-merchant-transfers/export.csv",
+		AccessLog("inventory_inter_merchant_transfers", "export", "view"), ExportInterMerchantTransfersCSVHandler)
+	rg.GET("/merchants/:id/repacks/export.csv",
+		AccessLog("inventory_repacks", "export", "view"), ExportRepacksCSVHandler)
+	rg.GET("/merchants/:id/stock/ops-history/export.csv",
+		AccessLog("inventory_ops_history", "export", "view"), ExportStockOpsHistoryCSVHandler)
+	rg.GET("/merchants/:id/item-barcodes/export.csv",
+		AccessLog("inventory_item_barcodes", "export", "view"), ExportItemBarcodesCSVHandler)
 }
 
 // stockExportCSVHeader is EXACTLY the opening-balance import template header.
