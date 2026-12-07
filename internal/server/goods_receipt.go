@@ -9,6 +9,7 @@ package server
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math/big"
 	"net/http"
 	"strings"
@@ -603,6 +604,9 @@ type receiptLineRequest struct {
 	BatchNo              string `json:"batch_no"`
 	ExpiryDate           string `json:"expiry_date"`
 	ShortShelfLifeReason string `json:"short_shelf_life_reason"`
+	// Catatan inspeksi penerimaan per baris (P3b T3 (a), migrasi 000127):
+	// alasan tertulis bila harga/ED/kondisi baris menyimpang dari PO.
+	InspectionNote string `json:"inspection_note"`
 	// Optional PO linkage (spec §4.2 #4): the PO line this receipt line
 	// fulfils; null/empty = a line without a purchase order.
 	PurchaseOrderLineID *string `json:"purchase_order_line_id"`
@@ -677,6 +681,7 @@ type receiptLine struct {
 	BatchNo              pgtype.Text
 	ExpiryDate           pgtype.Date
 	ShortShelfLifeReason pgtype.Text
+	InspectionNote       pgtype.Text
 	PurchaseOrderLineID  pgtype.UUID
 	// Consignment supplier of the line (validated against the header
 	// supplier; the line table carries no supplier column, so posting keys
@@ -872,6 +877,7 @@ func parseReceiptRequest(c *gin.Context, q *sqlcgen.Queries, req receiptRequest,
 		}
 		line.ExpiryDate = ed
 		line.ShortShelfLifeReason = pgText(lr.ShortShelfLifeReason)
+		line.InspectionNote = pgText(lr.InspectionNote)
 		if lr.PurchaseOrderLineID != nil && strings.TrimSpace(*lr.PurchaseOrderLineID) != "" {
 			plid, okPL := parseUUID(*lr.PurchaseOrderLineID)
 			if !okPL || !validPOLine[plid] {
@@ -1029,7 +1035,8 @@ func insertReceiptLines(c *gin.Context, q *sqlcgen.Queries, receipt sqlcgen.Inve
 			PackQty: l.PackQty, PackContent: l.PackContent, BonusPackQty: l.BonusPackQty,
 			PackPrice: l.PackPrice, LineDiscountPercent: l.LineDiscountPercent,
 			BatchNo: l.BatchNo, ExpiryDate: l.ExpiryDate,
-			ShortShelfLifeReason: l.ShortShelfLifeReason, SortOrder: int32(i),
+			ShortShelfLifeReason: l.ShortShelfLifeReason,
+			InspectionNote:       l.InspectionNote, SortOrder: int32(i),
 		})
 		if err != nil {
 			respondInternalError(c, err)
@@ -1577,27 +1584,59 @@ type receiptLinePosting struct {
 
 // validateReceiptLines checks batch/ED/minimum shelf life per line (spec
 // §4.1.3). Past EDs are always 400; short shelf life collects a 409 line
-// report unless the line carries an override reason.
+// report unless the line carries an override reason. P3b T3: per-line
+// field errors use respondFieldErrors with `lines.<i>.<field>` keys
+// (kontrak (c)) and PO-linked lines priced differently from their order
+// line without an inspection note answer 409 PRICE_MISMATCH (kontrak (b)).
 func validateReceiptLines(c *gin.Context, q *sqlcgen.Queries, r sqlcgen.InventoryGoodsReceipt, lines []sqlcgen.InventoryGoodsReceiptLine, setting stockSetting) ([]receiptLinePosting, bool) {
 	posting := make([]receiptLinePosting, 0, len(lines))
 	shorts := make([]gin.H, 0)
-	for _, l := range lines {
+	// Per-line field errors (kontrak (c)): collected so one response lists
+	// every offending line, keyed lines.<i>.<field> (1-based).
+	fields := make(map[string]string)
+	// PO line prices for the price-mismatch rule (kontrak (b)); every
+	// PO-linked receipt line belongs to the header order (validated at
+	// draft parse time).
+	poPrices := map[pgtype.UUID]pgtype.Numeric{}
+	if r.PurchaseOrderID.Valid {
+		poLines, err := q.ListPurchaseOrderLines(c.Request.Context(), r.PurchaseOrderID)
+		if err != nil {
+			respondInternalError(c, err)
+			return nil, false
+		}
+		for _, pl := range poLines {
+			poPrices[pl.ID] = pl.PackPrice
+		}
+	}
+	mismatches := make([]gin.H, 0)
+	for i, l := range lines {
 		item, err := q.GetInventoryItemByID(c.Request.Context(), l.ItemID)
 		if err != nil {
 			respondInternalError(c, err)
 			return nil, false
 		}
 		if item.TrackExpiry && !l.ExpiryDate.Valid {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "expiry date is required"})
-			return nil, false
+			fields[fmt.Sprintf("lines.%d.expiry_date", i+1)] = "Tanggal kedaluwarsa wajib diisi"
 		}
 		if item.TrackBatch && !l.BatchNo.Valid {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "batch number is required"})
-			return nil, false
+			fields[fmt.Sprintf("lines.%d.batch_no", i+1)] = "Nomor bets wajib diisi"
 		}
 		if l.ExpiryDate.Valid && l.ExpiryDate.Time.Before(r.ReceivedOn.Time) {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "expiry date is in the past"})
 			return nil, false
+		}
+		// Price mismatch (kontrak (b)): a PO-linked line priced differently
+		// from its order line is allowed only with a written inspection note.
+		if l.PurchaseOrderLineID.Valid {
+			if orderPrice, okP := poPrices[l.PurchaseOrderLineID]; okP &&
+				numericToRat(l.PackPrice).Cmp(numericToRat(orderPrice)) != 0 &&
+				!(l.InspectionNote.Valid && strings.TrimSpace(l.InspectionNote.String) != "") {
+				mismatches = append(mismatches, gin.H{
+					"line":    i + 1,
+					"receipt": numericOrNil(l.PackPrice),
+					"order":   numericOrNil(orderPrice),
+				})
+			}
 		}
 		if l.ExpiryDate.Valid {
 			minMonths := setting.MinShelfLife
@@ -1616,6 +1655,14 @@ func validateReceiptLines(c *gin.Context, q *sqlcgen.Queries, r sqlcgen.Inventor
 			}
 		}
 		posting = append(posting, receiptLinePosting{Line: l, Item: item})
+	}
+	if len(fields) > 0 {
+		respondFieldErrors(c, "validation_failed", fields)
+		return nil, false
+	}
+	if len(mismatches) > 0 {
+		c.JSON(http.StatusConflict, gin.H{"error": "PRICE_MISMATCH", "data": gin.H{"lines": mismatches}})
+		return nil, false
 	}
 	if len(shorts) > 0 {
 		c.JSON(http.StatusConflict, gin.H{"error": "short_shelf_life", "lines": shorts})

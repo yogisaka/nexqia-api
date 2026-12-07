@@ -175,12 +175,45 @@ func CreateEmergencyKitHandler(c *gin.Context) {
 	c.JSON(http.StatusCreated, gin.H{"data": kitJSON(kit), "meta": gin.H{}})
 }
 
+// kitListFields renders one list row — the legacy kit keys plus the r4
+// additive columns (seal_status, items_total, items_ok) present on BOTH
+// shapes (kontrak Task 6 (a), ADDITIVE-ONLY).
+func kitListFields(id, merchantID, locationID pgtype.UUID, name string,
+	note pgtype.Text, isActive bool, sealStatus string, itemsTotal, itemsOk int64) gin.H {
+	return gin.H{
+		"id":          id.String(),
+		"merchant_id": merchantID.String(),
+		"name":        name,
+		"location_id": locationID.String(),
+		"note":        textOrNil(note),
+		"is_active":   isActive,
+		"seal_status": sealStatus,
+		"items_total": itemsTotal,
+		"items_ok":    itemsOk,
+	}
+}
+
+// kitListJSON renders a legacy-list row (r4 columns included).
+func kitListJSON(r sqlcgen.ListEmergencyKitsRow) gin.H {
+	return kitListFields(r.ID, r.MerchantID, r.LocationID, r.Name,
+		r.Note, r.IsActive, r.SealStatus, r.ItemsTotal, r.ItemsOk)
+}
+
+// kitPagedJSON renders a paged-list row (identical shape).
+func kitPagedJSON(r sqlcgen.ListEmergencyKitsPagedRow) gin.H {
+	return kitListFields(r.ID, r.MerchantID, r.LocationID, r.Name,
+		r.Note, r.IsActive, r.SealStatus, r.ItemsTotal, r.ItemsOk)
+}
+
 // ListEmergencyKitsHandler godoc
 // @Summary List the merchant's emergency kits
 // @Tags inventory
 // @Produce json
 // @Security BearerAuth
 // @Param id path string true "Merchant UUID"
+// @Param q query string false "Search kit name"
+// @Param limit query int false "Page size (fallback default 20)"
+// @Param offset query int false "Page offset"
 // @Success 200 {object} apiResponse
 // @Router /merchants/{id}/emergency-kits [get]
 func ListEmergencyKitsHandler(c *gin.Context) {
@@ -193,16 +226,49 @@ func ListEmergencyKitsHandler(c *gin.Context) {
 		return
 	}
 	q := sqlcgen.New(TxFromContext(c))
-	rows, err := q.ListEmergencyKits(c.Request.Context(), merchantID)
+	// Dual-shape (plan 2026-12-05-gudang-p1a-api-list-stok Task 6 (a)): no
+	// limit/offset → the legacy response (keys unchanged, the r4 columns are
+	// additive); with → envelope + CountEmergencyKits.
+	if c.Query("limit") == "" && c.Query("offset") == "" {
+		rows, err := q.ListEmergencyKits(c.Request.Context(), merchantID)
+		if err != nil {
+			respondInternalError(c, err)
+			return
+		}
+		data := make([]gin.H, 0, len(rows))
+		for _, r := range rows {
+			data = append(data, kitListJSON(r))
+		}
+		c.JSON(http.StatusOK, gin.H{"data": data, "meta": gin.H{}})
+		return
+	}
+	filter := sqlcgen.CountEmergencyKitsParams{
+		MerchantID: merchantID,
+		Q:          nargQueryText(c, "q"),
+	}
+	limit, offset := paginationParamsDefault(c, 20)
+	rows, err := q.ListEmergencyKitsPaged(c.Request.Context(), sqlcgen.ListEmergencyKitsPagedParams{
+		MerchantID: filter.MerchantID,
+		Q:          filter.Q,
+		Limit:      pgtype.Int4{Int32: limit, Valid: true},
+		Offset:     pgtype.Int4{Int32: offset, Valid: true},
+	})
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	total, err := q.CountEmergencyKits(c.Request.Context(), filter)
 	if err != nil {
 		respondInternalError(c, err)
 		return
 	}
 	data := make([]gin.H, 0, len(rows))
 	for _, r := range rows {
-		data = append(data, kitJSON(r))
+		data = append(data, kitPagedJSON(r))
 	}
-	c.JSON(http.StatusOK, gin.H{"data": data, "meta": gin.H{}})
+	c.JSON(http.StatusOK, gin.H{"data": data, "meta": gin.H{
+		"limit": limit, "offset": offset, "total": total,
+	}})
 }
 
 // emergencyKitReportItem is one row of the periodic check report: the kit's

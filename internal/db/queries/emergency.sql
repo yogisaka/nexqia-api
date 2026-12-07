@@ -16,10 +16,83 @@ RETURNING *;
 -- name: GetEmergencyKitByID :one
 SELECT * FROM inventory.emergency_kit WHERE id = $1;
 
+-- ListEmergencyKits — legacy list plus the r4 additive columns (plan
+-- 2026-12-05-gudang-p1a-api-list-stok Task 6 (a)): seal_status ('utuh' when
+-- an active seal exists — uq_emergency_kit_seal_active, 000083:121;
+-- 'dipecahkan' when every seal is broken; 'belum_tersegel' without any
+-- seal), items_total and items_ok (kit items whose available saldo at the
+-- kit location covers base_qty).
 -- name: ListEmergencyKits :many
-SELECT * FROM inventory.emergency_kit
-WHERE merchant_id = $1
-ORDER BY name, id;
+SELECT k.*,
+       seal.seal_status,
+       COALESCE(stats.items_total, 0)::bigint AS items_total,
+       COALESCE(stats.items_ok, 0)::bigint AS items_ok
+FROM inventory.emergency_kit k
+LEFT JOIN LATERAL (
+    SELECT CASE
+        WHEN COUNT(*) FILTER (WHERE s.broken_at IS NULL) > 0 THEN 'utuh'
+        WHEN COUNT(*) > 0 THEN 'dipecahkan'
+        ELSE 'belum_tersegel'
+    END::text AS seal_status
+    FROM inventory.emergency_kit_seal s
+    WHERE s.kit_id = k.id
+) seal ON TRUE
+LEFT JOIN LATERAL (
+    SELECT COUNT(*)::bigint AS items_total,
+           COUNT(*) FILTER (WHERE COALESCE(sb.qty, 0) >= ki.base_qty)::bigint AS items_ok
+    FROM inventory.emergency_kit_item ki
+    LEFT JOIN LATERAL (
+        SELECT SUM(b.quantity) AS qty
+        FROM inventory.stock_balance b
+        WHERE b.merchant_id = k.merchant_id AND b.location_id = k.location_id
+          AND b.item_id = ki.item_id AND b.status = 'available'
+    ) sb ON TRUE
+    WHERE ki.kit_id = k.id
+) stats ON TRUE
+WHERE k.merchant_id = sqlc.arg('merchant_id')::uuid
+ORDER BY k.name, k.id;
+
+-- Paged kit list for the envelope mode (Task 6 (a)): identical columns to
+-- the legacy list plus a name search; NULL limit/offset = unbounded.
+-- name: ListEmergencyKitsPaged :many
+SELECT k.*,
+       seal.seal_status,
+       COALESCE(stats.items_total, 0)::bigint AS items_total,
+       COALESCE(stats.items_ok, 0)::bigint AS items_ok
+FROM inventory.emergency_kit k
+LEFT JOIN LATERAL (
+    SELECT CASE
+        WHEN COUNT(*) FILTER (WHERE s.broken_at IS NULL) > 0 THEN 'utuh'
+        WHEN COUNT(*) > 0 THEN 'dipecahkan'
+        ELSE 'belum_tersegel'
+    END::text AS seal_status
+    FROM inventory.emergency_kit_seal s
+    WHERE s.kit_id = k.id
+) seal ON TRUE
+LEFT JOIN LATERAL (
+    SELECT COUNT(*)::bigint AS items_total,
+           COUNT(*) FILTER (WHERE COALESCE(sb.qty, 0) >= ki.base_qty)::bigint AS items_ok
+    FROM inventory.emergency_kit_item ki
+    LEFT JOIN LATERAL (
+        SELECT SUM(b.quantity) AS qty
+        FROM inventory.stock_balance b
+        WHERE b.merchant_id = k.merchant_id AND b.location_id = k.location_id
+          AND b.item_id = ki.item_id AND b.status = 'available'
+    ) sb ON TRUE
+    WHERE ki.kit_id = k.id
+) stats ON TRUE
+WHERE k.merchant_id = sqlc.arg('merchant_id')::uuid
+  AND (sqlc.narg('q')::text IS NULL OR k.name ILIKE '%' || sqlc.narg('q') || '%')
+ORDER BY k.name, k.id
+LIMIT sqlc.narg('limit')::int OFFSET sqlc.narg('offset')::int;
+
+-- Filtered kit count for the envelope (identical filters to the paged
+-- list — filter dibangun SEKALI dipakai List+Count, pola incident.go).
+-- name: CountEmergencyKits :one
+SELECT COUNT(*)::bigint
+FROM inventory.emergency_kit k
+WHERE k.merchant_id = sqlc.arg('merchant_id')::uuid
+  AND (sqlc.narg('q')::text IS NULL OR k.name ILIKE '%' || sqlc.narg('q') || '%');
 
 -- name: UpdateEmergencyKit :one
 UPDATE inventory.emergency_kit SET

@@ -20,6 +20,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/yogisaka/nexqia-api/internal/auth"
 	"github.com/yogisaka/nexqia-api/internal/server"
 )
 
@@ -649,6 +650,99 @@ func TestInventoryListLegacyShape(t *testing.T) {
 			"taken_by", "note", "out_of_range",
 		})
 	})
+
+	// Retur supplier bentuk lama (Task 4): {data:[…], meta:{}} kunci utuh.
+	t.Run("supplier-returns", func(t *testing.T) {
+		e := ilstSetup(t, "legacyret", "+62811100312")
+		ctx := context.Background()
+		sup := ilstSeedSupplier(t, ctx, e, "SUP-LEG", "Supplier Legacy")
+		ilstSeedReturn(t, ctx, e, sup, "RET-LEG-1", "barang rusak")
+		status, out := ilstGetPath(t, e, ilstReturnsPath(e), "")
+		if status != http.StatusOK {
+			t.Fatalf("GET returns legacy: %d %v", status, out)
+		}
+		ilstAssertLegacyListShape(t, "return", out, ilstReturnRowKeys)
+	})
+
+	// Pemusnahan bentuk lama (Task 4): {data:[…], meta:{}} kunci utuh.
+	t.Run("destructions", func(t *testing.T) {
+		e := ilstSetup(t, "legacydes", "+62811100313")
+		ctx := context.Background()
+		ilstSeedDestruction(t, ctx, e, "DES-LEG-1", "insinerasi")
+		status, out := ilstGetPath(t, e, ilstDestructionsPath(e), "")
+		if status != http.StatusOK {
+			t.Fatalf("GET destructions legacy: %d %v", status, out)
+		}
+		ilstAssertLegacyListShape(t, "destruction", out, ilstDestructionRowKeys)
+	})
+
+	// IMT bentuk lama (Task 4): {data:[…], meta:{}} kunci utuh.
+	t.Run("inter-merchant-transfers", func(t *testing.T) {
+		e := ilstSetup(t, "legacyimt", "+62811100314")
+		ctx := context.Background()
+		toMerchant, toLoc := ilstSeedSecondMerchant(t, ctx, e, "LEG")
+		ilstSeedIMT(t, ctx, e, toMerchant, toLoc, "IMT-LEG-1")
+		status, out := ilstGetPath(t, e, ilstIMTPath(e), "")
+		if status != http.StatusOK {
+			t.Fatalf("GET IMT legacy: %d %v", status, out)
+		}
+		ilstAssertLegacyListShape(t, "imt", out, ilstIMTRowKeys)
+	})
+
+	// Repack bentuk lama (Task 4): {data:[…], meta:{}} kunci utuh.
+	t.Run("repacks", func(t *testing.T) {
+		e := ilstSetup(t, "legacyrep", "+62811100315")
+		ctx := context.Background()
+		ilstSeedRepack(t, ctx, e, "repack legacy")
+		status, out := ilstGetPath(t, e, ilstRepacksPath(e), "")
+		if status != http.StatusOK {
+			t.Fatalf("GET repacks legacy: %d %v", status, out)
+		}
+		ilstAssertLegacyListShape(t, "repack", out, ilstRepackRowKeys)
+	})
+
+	// Konsinyasi bentuk lama (Task 4): data grouped {suppliers:[…]}, meta {}.
+	t.Run("consignment-report", func(t *testing.T) {
+		e := ilstSetup(t, "legacycons", "+62811100316")
+		ctx := context.Background()
+		sup := ilstSeedSupplier(t, ctx, e, "SUP-CONS", "Supplier Konsinyasi")
+		itemID := ilstItemID(t, ctx, e, "ITM-IL-FLAG")
+		lot := ilstSeedLot(t, ctx, e, itemID, "IL-CONS", time.Now().UTC().AddDate(0, 0, 200).Format("2006-01-02"))
+		ilstSeedConsignmentUsage(t, ctx, e, sup, itemID, lot)
+		today := time.Now().Format("2006-01-02")
+		status, out := ilstGetPath(t, e, ilstConsignmentPath(e),
+			"?from=2020-01-01&to="+today)
+		if status != http.StatusOK {
+			t.Fatalf("GET consignment legacy: %d %v", status, out)
+		}
+		data, _ := out["data"].(map[string]any)
+		if data == nil || data["suppliers"] == nil {
+			t.Fatalf("bentuk lama konsinyasi: data bukan objek ber-suppliers: %v", out["data"])
+		}
+		rawSup, _ := data["suppliers"].([]any)
+		if len(rawSup) != 1 {
+			t.Fatalf("legacy suppliers: %d (%v)", len(rawSup), out)
+		}
+		meta, _ := out["meta"].(map[string]any)
+		if len(meta) != 0 {
+			t.Fatalf("legacy konsinyasi meta tidak kosong: %v", meta)
+		}
+	})
+
+	// Troli emergensi bentuk lama (Task 6 a): {data:[…], meta:{}} kunci lama
+	// utuh; kolom r4 (seal_status, items_total, items_ok) boleh hadir.
+	t.Run("emergency-kits", func(t *testing.T) {
+		e := ilstSetup(t, "legacykit", "+62811100317")
+		ctx := context.Background()
+		ilstSeedKit(t, ctx, e, "Troli Legacy", e.warehouse)
+		status, out := ilstGetPath(t, e, ilstKitsPath(e), "")
+		if status != http.StatusOK {
+			t.Fatalf("GET kits legacy: %d %v", status, out)
+		}
+		ilstAssertLegacyListShape(t, "kit", out, ilstKitLegacyRowKeys)
+		first := ilstFirstRow(t, out)
+		ilstAssertKeys(t, "legacy kit row additive", first, []string{"seal_status"})
+	})
 }
 
 // ilstFridgesPath is the fridge list endpoint for the env merchant.
@@ -787,10 +881,11 @@ func ilstSeedReceipt(t *testing.T, ctx context.Context, e *ilstEnv, status, sour
 	var id string
 	if err := e.pool.QueryRow(ctx, `
 		INSERT INTO inventory.goods_receipt
-			(company_id, merchant_id, location_id, source, received_on, status, posted_at, created_by)
-		VALUES ($1,$2,$3,$4,$5,$6,`+postedAt+`,$7)
+			(company_id, merchant_id, location_id, source, received_on, status, posted_at, receipt_no, created_by)
+		VALUES ($1,$2,$3,$4,$5,$6,`+postedAt+`,$8,$7)
 		RETURNING id::text`,
-		e.companyID, e.merchantID, e.warehouse, source, receivedOn, status, e.userID).Scan(&id); err != nil {
+		e.companyID, e.merchantID, e.warehouse, source, receivedOn, status, e.userID,
+		"RN-IL-"+receivedOn).Scan(&id); err != nil {
 		t.Fatalf("insert goods_receipt %s/%s: %v", status, receivedOn, err)
 	}
 	return id
@@ -864,5 +959,879 @@ func TestInventoryListDateFilterMerchantTZ(t *testing.T) {
 	rows = ilstRows(t, out)
 	if len(rows) != 1 || rows[0]["id"] != dOld {
 		t.Fatalf("date_to rows: %v (want %s)", out, dOld)
+	}
+}
+
+// ===== Gudang P1a Task 6: endpoint baru + kits dual-shape + meta =====
+
+// ilstFirstRow decodes the first data row of an envelope body.
+func ilstFirstRow(t *testing.T, out map[string]any) map[string]any {
+	t.Helper()
+	rows := ilstRows(t, out)
+	if len(rows) == 0 {
+		t.Fatalf("data kosong: %v", out["data"])
+	}
+	return rows[0]
+}
+
+// ilstAssertLegacyListShape asserts the legacy list shape {data:[…],
+// meta:{}} with a subset row-key assertion.
+func ilstAssertLegacyListShape(t *testing.T, label string, out map[string]any, keys []string) {
+	t.Helper()
+	rawRows, _ := out["data"].([]any)
+	if len(rawRows) != 1 {
+		t.Fatalf("legacy %s rows: %d (%v)", label, len(rawRows), out)
+	}
+	meta, _ := out["meta"].(map[string]any)
+	if len(meta) != 0 {
+		t.Fatalf("legacy %s meta tidak kosong: %v", label, meta)
+	}
+	first, _ := rawRows[0].(map[string]any)
+	ilstAssertKeys(t, "legacy "+label+" row", first, keys)
+}
+
+// ilstStaffToken seeds a staff user granted exactly perms and returns a
+// token for it (pola poStaffToken, purchase_test.go:67).
+func ilstStaffToken(t *testing.T, ctx context.Context, e *ilstEnv, label string, perms ...string) string {
+	t.Helper()
+	userID := seedMerchantStaff(t, ctx, e.pool, e.companyID, e.merchantID, "staff."+label, "", perms...)
+	token, err := auth.GenerateToken(testJWTSecret, userID, e.companyID, e.merchantID, "", "staff."+label, label+"-device", time.Hour)
+	if err != nil {
+		t.Fatalf("generate staff token: %v", err)
+	}
+	return token
+}
+
+func ilstReturnsPath(e *ilstEnv) string {
+	return "/api/v1/merchants/" + e.merchantID + "/supplier-returns"
+}
+
+func ilstDestructionsPath(e *ilstEnv) string {
+	return "/api/v1/merchants/" + e.merchantID + "/destructions"
+}
+
+func ilstIMTPath(e *ilstEnv) string {
+	return "/api/v1/merchants/" + e.merchantID + "/inter-merchant-transfers"
+}
+
+func ilstRepacksPath(e *ilstEnv) string {
+	return "/api/v1/merchants/" + e.merchantID + "/repacks"
+}
+
+func ilstConsignmentPath(e *ilstEnv) string {
+	return "/api/v1/merchants/" + e.merchantID + "/consignment/report"
+}
+
+func ilstKitsPath(e *ilstEnv) string {
+	return "/api/v1/merchants/" + e.merchantID + "/emergency-kits"
+}
+
+func ilstStockLevelsPath(e *ilstEnv) string {
+	return "/api/v1/merchants/" + e.merchantID + "/stock-levels"
+}
+
+func ilstOpsHistoryPath(e *ilstEnv) string {
+	return "/api/v1/merchants/" + e.merchantID + "/stock/ops-history"
+}
+
+func ilstStockCountsPath(e *ilstEnv) string {
+	return "/api/v1/merchants/" + e.merchantID + "/stock-counts"
+}
+
+// ilstReturnRowKeys = legacy supplier-return row keys (supplierReturnJSON).
+var ilstReturnRowKeys = []string{
+	"id", "merchant_id", "supplier_id", "return_no", "status", "reason",
+	"note", "posted_at", "posted_by", "void_reason", "created_at", "row_version",
+}
+
+// ilstDestructionRowKeys = legacy destruction row keys (destructionJSON).
+var ilstDestructionRowKeys = []string{
+	"id", "merchant_id", "location_id", "occurred_on", "destruction_no",
+	"method", "witnesses", "status", "note", "posted_at", "posted_by",
+	"void_reason", "created_at", "row_version",
+}
+
+// ilstIMTRowKeys = legacy IMT row keys (interMerchantTransferJSON).
+var ilstIMTRowKeys = []string{
+	"id", "company_id", "from_merchant_id", "to_merchant_id",
+	"from_location_id", "to_location_id", "imt_no", "status", "note",
+	"sent_at", "sent_by", "received_at", "received_by", "received_on",
+	"created_at", "row_version",
+}
+
+// ilstRepackRowKeys = legacy repack row keys (repackJSON, tanpa lines).
+var ilstRepackRowKeys = []string{
+	"id", "merchant_id", "out_location_id", "in_location_id", "status",
+	"note", "posted_at", "void_reason", "created_at", "row_version",
+}
+
+// ilstKitLegacyRowKeys = legacy kit row keys (kitJSON).
+var ilstKitLegacyRowKeys = []string{
+	"id", "merchant_id", "name", "location_id", "note", "is_active",
+}
+
+// ilstSeedSupplier inserts one supplier and returns its id.
+func ilstSeedSupplier(t *testing.T, ctx context.Context, e *ilstEnv, code, name string) string {
+	t.Helper()
+	var id string
+	if err := e.pool.QueryRow(ctx, `
+		INSERT INTO core.supplier (company_id, merchant_id, code, name)
+		VALUES ($1,$2,$3,$4) RETURNING id::text`,
+		e.companyID, e.merchantID, code, name).Scan(&id); err != nil {
+		t.Fatalf("insert supplier %s: %v", code, err)
+	}
+	return id
+}
+
+// ilstSeedReturn inserts one draft supplier_return header and returns its id.
+func ilstSeedReturn(t *testing.T, ctx context.Context, e *ilstEnv, supplierID, returnNo, reason string) string {
+	t.Helper()
+	var id string
+	if err := e.pool.QueryRow(ctx, `
+		INSERT INTO inventory.supplier_return
+			(company_id, merchant_id, supplier_id, return_no, reason)
+		VALUES ($1,$2,$3,$4,$5) RETURNING id::text`,
+		e.companyID, e.merchantID, supplierID, returnNo, reason).Scan(&id); err != nil {
+		t.Fatalf("insert supplier_return %s: %v", returnNo, err)
+	}
+	return id
+}
+
+// ilstSeedReturnLine inserts one supplier_return_line.
+func ilstSeedReturnLine(t *testing.T, ctx context.Context, e *ilstEnv, returnID, itemID, lotID, source string) {
+	t.Helper()
+	if _, err := e.pool.Exec(ctx, `
+		INSERT INTO inventory.supplier_return_line
+			(company_id, merchant_id, return_id, item_id, lot_id, source, base_qty)
+		VALUES ($1,$2,$3,$4,$5,$6,1)`,
+		e.companyID, e.merchantID, returnID, itemID, lotID, source); err != nil {
+		t.Fatalf("insert supplier_return_line: %v", err)
+	}
+}
+
+// ilstSeedDestruction inserts one draft destruction header.
+func ilstSeedDestruction(t *testing.T, ctx context.Context, e *ilstEnv, no, method string) string {
+	t.Helper()
+	var id string
+	if err := e.pool.QueryRow(ctx, `
+		INSERT INTO inventory.destruction
+			(company_id, merchant_id, location_id, occurred_on, destruction_no, method)
+		VALUES ($1,$2,$3,CURRENT_DATE,$4,$5) RETURNING id::text`,
+		e.companyID, e.merchantID, e.warehouse, no, method).Scan(&id); err != nil {
+		t.Fatalf("insert destruction %s: %v", no, err)
+	}
+	return id
+}
+
+// ilstSeedDestructionLine inserts one destruction_line.
+func ilstSeedDestructionLine(t *testing.T, ctx context.Context, e *ilstEnv, destructionID, itemID, lotID, source string) {
+	t.Helper()
+	if _, err := e.pool.Exec(ctx, `
+		INSERT INTO inventory.destruction_line
+			(company_id, merchant_id, destruction_id, item_id, lot_id, source, from_status, base_qty)
+		VALUES ($1,$2,$3,$4,$5,$6,'available',1)`,
+		e.companyID, e.merchantID, destructionID, itemID, lotID, source); err != nil {
+		t.Fatalf("insert destruction_line: %v", err)
+	}
+}
+
+// ilstSeedSecondMerchant inserts one sibling merchant of the same company
+// plus a warehouse location, returns (merchantID, locationID).
+func ilstSeedSecondMerchant(t *testing.T, ctx context.Context, e *ilstEnv, code string) (string, string) {
+	t.Helper()
+	var merchantID string
+	if err := e.pool.QueryRow(ctx, `
+		INSERT INTO core.merchant (company_id, code, name)
+		VALUES ($1,$2,'Merchant Kedua Uji') RETURNING id::text`,
+		e.companyID, "MERCH-"+code).Scan(&merchantID); err != nil {
+		t.Fatalf("insert second merchant: %v", err)
+	}
+	var locID string
+	if err := e.pool.QueryRow(ctx, `
+		INSERT INTO core.location (company_id, merchant_id, kind, code, name, functions)
+		VALUES ($1,$2,'room','GUD-ILX','Gudang Merchant Kedua', ARRAY['warehouse']::text[])
+		RETURNING id::text`,
+		e.companyID, merchantID).Scan(&locID); err != nil {
+		t.Fatalf("insert second merchant location: %v", err)
+	}
+	return merchantID, locID
+}
+
+// ilstSeedIMT inserts one sent inter_merchant_transfer header.
+func ilstSeedIMT(t *testing.T, ctx context.Context, e *ilstEnv, toMerchantID, toLocationID, imtNo string) string {
+	t.Helper()
+	var id string
+	if err := e.pool.QueryRow(ctx, `
+		INSERT INTO inventory.inter_merchant_transfer
+			(company_id, from_merchant_id, to_merchant_id, from_location_id, to_location_id, imt_no)
+		VALUES ($1,$2,$3,$4,$5,$6) RETURNING id::text`,
+		e.companyID, e.merchantID, toMerchantID, e.warehouse, toLocationID, imtNo).Scan(&id); err != nil {
+		t.Fatalf("insert IMT %s: %v", imtNo, err)
+	}
+	return id
+}
+
+// ilstSeedRepack inserts one draft repack header.
+func ilstSeedRepack(t *testing.T, ctx context.Context, e *ilstEnv, note string) string {
+	t.Helper()
+	var id string
+	if err := e.pool.QueryRow(ctx, `
+		INSERT INTO inventory.repack
+			(company_id, merchant_id, out_location_id, in_location_id, note, created_by)
+		VALUES ($1,$2,$3,$4,$5,$6) RETURNING id::text`,
+		e.companyID, e.merchantID, e.warehouse, e.otherLoc, note, e.userID).Scan(&id); err != nil {
+		t.Fatalf("insert repack: %v", err)
+	}
+	return id
+}
+
+// ilstSeedConsignmentUsage inserts one consignment_usage row.
+func ilstSeedConsignmentUsage(t *testing.T, ctx context.Context, e *ilstEnv, supplierID, itemID, lotID string) {
+	t.Helper()
+	if _, err := e.pool.Exec(ctx, `
+		INSERT INTO inventory.consignment_usage
+			(company_id, merchant_id, supplier_id, item_id, lot_id, base_qty, unit_price, used_on)
+		VALUES ($1,$2,$3,$4,$5,2,1000,'2026-01-15')`,
+		e.companyID, e.merchantID, supplierID, itemID, lotID); err != nil {
+		t.Fatalf("insert consignment_usage: %v", err)
+	}
+}
+
+// ilstSeedKit inserts one emergency kit and returns its id.
+func ilstSeedKit(t *testing.T, ctx context.Context, e *ilstEnv, name, locationID string) string {
+	t.Helper()
+	var id string
+	if err := e.pool.QueryRow(ctx, `
+		INSERT INTO inventory.emergency_kit
+			(company_id, merchant_id, name, location_id, created_by)
+		VALUES ($1,$2,$3,$4,$5) RETURNING id::text`,
+		e.companyID, e.merchantID, name, locationID, e.userID).Scan(&id); err != nil {
+		t.Fatalf("insert kit %s: %v", name, err)
+	}
+	return id
+}
+
+// ilstSeedKitItem inserts one emergency_kit_item.
+func ilstSeedKitItem(t *testing.T, ctx context.Context, e *ilstEnv, kitID, itemID, baseQty string) {
+	t.Helper()
+	if _, err := e.pool.Exec(ctx, `
+		INSERT INTO inventory.emergency_kit_item
+			(company_id, merchant_id, kit_id, item_id, base_qty, created_by)
+		VALUES ($1,$2,$3,$4,$5,$6)`,
+		e.companyID, e.merchantID, kitID, itemID, baseQty, e.userID); err != nil {
+		t.Fatalf("insert kit item: %v", err)
+	}
+}
+
+// ilstSeedKitSeal inserts one seal (broken=true plants a broken seal only).
+func ilstSeedKitSeal(t *testing.T, ctx context.Context, e *ilstEnv, kitID, sealNo string, broken bool) {
+	t.Helper()
+	brokenAt := "NULL"
+	if broken {
+		brokenAt = "now()"
+	}
+	if _, err := e.pool.Exec(ctx, `
+		INSERT INTO inventory.emergency_kit_seal
+			(company_id, merchant_id, kit_id, seal_no, sealed_at, sealed_by, broken_at)
+		VALUES ($1,$2,$3,$4,now(),$5,`+brokenAt+`)`,
+		e.companyID, e.merchantID, kitID, sealNo, e.userID); err != nil {
+		t.Fatalf("insert kit seal %s: %v", sealNo, err)
+	}
+}
+
+// ilstSeedStockCount inserts one stock_count header and returns its id.
+func ilstSeedStockCount(t *testing.T, ctx context.Context, e *ilstEnv, status, locationID, countDate, note string) string {
+	t.Helper()
+	post := "NULL,NULL"
+	if status == "posted" {
+		post = "now(),$7"
+	}
+	var id string
+	err := e.pool.QueryRow(ctx, `
+		INSERT INTO inventory.stock_count
+			(company_id, merchant_id, location_id, count_date, status, note, created_by, posted_at, posted_by)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,`+post+`) RETURNING id::text`,
+		e.companyID, e.merchantID, locationID, countDate, status, note, e.userID).Scan(&id)
+	if err != nil {
+		t.Fatalf("insert stock_count %s/%s: %v", status, countDate, err)
+	}
+	return id
+}
+
+// ilstSeedStockCountLine inserts one stock_count_line on a balance.
+func ilstSeedStockCountLine(t *testing.T, ctx context.Context, e *ilstEnv, countID, balanceID, systemQty, countedQty string) {
+	t.Helper()
+	if _, err := e.pool.Exec(ctx, `
+		INSERT INTO inventory.stock_count_line
+			(company_id, merchant_id, count_id, balance_id, system_qty, counted_qty)
+		VALUES ($1,$2,$3,$4,$5,NULLIF($6,'')::numeric)`,
+		e.companyID, e.merchantID, countID, balanceID, systemQty, countedQty); err != nil {
+		t.Fatalf("insert stock_count_line: %v", err)
+	}
+}
+
+// ilstBalanceIDByLot looks up the balance id of one lot.
+func ilstBalanceIDByLot(t *testing.T, ctx context.Context, e *ilstEnv, lotID string) string {
+	t.Helper()
+	var id string
+	if err := e.pool.QueryRow(ctx,
+		"SELECT id::text FROM inventory.stock_balance WHERE lot_id = $1", lotID).Scan(&id); err != nil {
+		t.Fatalf("lookup balance by lot %s: %v", lotID, err)
+	}
+	return id
+}
+
+// ilstSeedDatedMove plants one adjustment move with an explicit created_at
+// (created_at seed for the DESC-order assertion).
+func ilstSeedDatedMove(t *testing.T, ctx context.Context, e *ilstEnv, locationID, itemID, lotID, qty string, createdAt time.Time) {
+	t.Helper()
+	if _, err := e.pool.Exec(ctx, `
+		INSERT INTO inventory.stock_move
+			(company_id, merchant_id, move_date, move_type, location_id, item_id, lot_id,
+			 source, status, quantity, created_at, created_by)
+		VALUES ($1,$2,CURRENT_DATE,'adjustment',$3,$4,$5,'purchase','available',$6,$7,$8)`,
+		e.companyID, e.merchantID, locationID, itemID, lotID, qty, createdAt, e.userID); err != nil {
+		t.Fatalf("insert dated move: %v", err)
+	}
+}
+
+// TestInventoryListStockLevels — envelope stock-levels (Task 2 b): default
+// hanya slot bersaldo, meta.counts{below_min,out}, chip=out menampilkan slot
+// nol; slot item×lokasi tanpa stock_level menjawab min_qty/max_qty null
+// (keputusan ledger T2 #2).
+func TestInventoryListStockLevels(t *testing.T) {
+	e := ilstSetup(t, "levels", "+62811100318")
+
+	status, out := ilstGetPath(t, e, ilstStockLevelsPath(e), "?limit=10&offset=0")
+	if status != http.StatusOK {
+		t.Fatalf("GET stock-levels: %d %v", status, out)
+	}
+	rows := ilstRows(t, out)
+	if len(rows) != 2 {
+		t.Fatalf("stock-levels rows: %d (%v)", len(rows), out)
+	}
+	ilstAssertKeys(t, "stock-level row", rows[0], []string{
+		"item_id", "item_code", "item_name", "location_id", "location_name",
+		"min_qty", "max_qty", "qty_on_hand", "unit_code", "status",
+	})
+	// Slot item1@warehouse TANPA baris stock_level → min/max null.
+	var warehouseRow map[string]any
+	for _, r := range rows {
+		if r["location_id"] == e.warehouse {
+			warehouseRow = r
+		}
+	}
+	if warehouseRow == nil {
+		t.Fatalf("baris warehouse hilang: %v", rows)
+	}
+	if warehouseRow["min_qty"] != nil || warehouseRow["max_qty"] != nil {
+		t.Fatalf("min/max tanpa stock_level harus null: %v", warehouseRow)
+	}
+	if warehouseRow["status"] != "ok" {
+		t.Fatalf("status slot tanpa level: %v", warehouseRow["status"])
+	}
+
+	counts := ilstCounts(t, out)
+	// below_min = slot min>0 dengan saldo < min: item2@other (5<100) DAN
+	// item1@other (0<10); out = slot min>0 saldo 0: item1@other.
+	if counts["below_min"] != float64(2) || counts["out"] != float64(1) {
+		t.Fatalf("counts: %v", counts)
+	}
+
+	// chip=out → hanya slot min>0 dengan saldo 0 (item1 @ other warehouse).
+	status, out = ilstGetPath(t, e, ilstStockLevelsPath(e), "?limit=10&offset=0&chip=out")
+	if status != http.StatusOK {
+		t.Fatalf("GET chip=out: %d %v", status, out)
+	}
+	rows = ilstRows(t, out)
+	if len(rows) != 1 || rows[0]["qty_on_hand"] != "0" || rows[0]["status"] != "below_min" {
+		t.Fatalf("chip=out rows: %v", out)
+	}
+
+	// below_min=true → semua slot below-min, termasuk slot saldo 0:
+	// item2@other (5<100) dan item1@other (0<10).
+	status, out = ilstGetPath(t, e, ilstStockLevelsPath(e), "?limit=10&offset=0&below_min=true")
+	if status != http.StatusOK {
+		t.Fatalf("GET below_min: %d %v", status, out)
+	}
+	rows = ilstRows(t, out)
+	if len(rows) != 2 {
+		t.Fatalf("below_min rows: %d (%v)", len(rows), out)
+	}
+	for _, r := range rows {
+		if r["status"] != "below_min" {
+			t.Fatalf("below_min row status: %v", r)
+		}
+	}
+}
+
+// TestInventoryListOpsHistory — envelope ops-history (Task 2 c): urutan
+// waktu TERBARU dulu (ORDER BY created_at DESC, id DESC — keputusan ledger
+// T2 #1 mengikuti spec r4 §5.1 "waktu desc"), filter kind tunggal hanya
+// kind itu, filter source membatasi baris.
+func TestInventoryListOpsHistory(t *testing.T) {
+	e := ilstSetup(t, "ops", "+62811100319")
+	ctx := context.Background()
+	itemID := ilstItemID(t, ctx, e, "ITM-IL-FLAG")
+	lot := ilstSeedLot(t, ctx, e, itemID, "IL-OPS", time.Now().UTC().AddDate(0, 0, 100).Format("2006-01-02"))
+	ilstSeedDatedMove(t, ctx, e, e.warehouse, itemID, lot, "2.000", time.Now().UTC().Add(-2*time.Hour))
+	ilstSeedDatedMove(t, ctx, e, e.warehouse, itemID, lot, "3.000", time.Now().UTC().Add(-1*time.Hour))
+
+	status, out := ilstGetPath(t, e, ilstOpsHistoryPath(e), "?limit=10&offset=0")
+	if status != http.StatusOK {
+		t.Fatalf("GET ops-history: %d %v", status, out)
+	}
+	rows := ilstRows(t, out)
+	if len(rows) != 2 {
+		t.Fatalf("ops rows: %d (%v)", len(rows), out)
+	}
+	if rows[0]["qty_delta"] != "3.000" {
+		t.Fatalf("urutan bukan terbaru dulu: %v", rows)
+	}
+	ilstAssertKeys(t, "ops row", rows[0], []string{
+		"id", "kind", "item_id", "item_code", "item_name", "location_id",
+		"location_name", "lot_id", "batch_no", "qty_delta", "source",
+		"reason", "ref_id", "created_at", "created_by_name",
+	})
+
+	// kind=repack_out → tidak ada baris (kedua gerakan adjustment).
+	status, out = ilstGetPath(t, e, ilstOpsHistoryPath(e), "?limit=10&offset=0&kind=repack_out")
+	if status != http.StatusOK {
+		t.Fatalf("GET kind=repack_out: %d %v", status, out)
+	}
+	if rows = ilstRows(t, out); len(rows) != 0 {
+		t.Fatalf("kind=repack_out harus kosong: %v", out)
+	}
+	if meta, _ := out["meta"].(map[string]any); meta["total"] != float64(0) {
+		t.Fatalf("kind=repack_out total: %v", meta["total"])
+	}
+
+	// source=grant → 0; source=purchase → 2.
+	status, out = ilstGetPath(t, e, ilstOpsHistoryPath(e), "?limit=10&offset=0&source=grant")
+	if status != http.StatusOK {
+		t.Fatalf("GET source=grant: %d %v", status, out)
+	}
+	if meta, _ := out["meta"].(map[string]any); meta["total"] != float64(0) {
+		t.Fatalf("source=grant total: %v", meta["total"])
+	}
+	status, out = ilstGetPath(t, e, ilstOpsHistoryPath(e), "?limit=10&offset=0&source=purchase")
+	if status != http.StatusOK {
+		t.Fatalf("GET source=purchase: %d %v", status, out)
+	}
+	if meta, _ := out["meta"].(map[string]any); meta["total"] != float64(2) {
+		t.Fatalf("source=purchase total: %v", meta["total"])
+	}
+}
+
+// TestInventoryListStockCounts — envelope opname list (Task 3 b): kunci
+// baris kontrak tanpa kolom `number`, filter status/location_id.
+func TestInventoryListStockCounts(t *testing.T) {
+	e := ilstSetup(t, "countslist", "+62811100320")
+	ctx := context.Background()
+	scDraft := ilstSeedStockCount(t, ctx, e, "draft", e.warehouse, "2026-01-10", "opname uji")
+	ilstSeedStockCount(t, ctx, e, "posted", e.otherLoc, "2026-01-11", "")
+
+	status, out := ilstGetPath(t, e, ilstStockCountsPath(e), "?limit=10&offset=0")
+	if status != http.StatusOK {
+		t.Fatalf("GET stock-counts: %d %v", status, out)
+	}
+	rows := ilstRows(t, out)
+	if len(rows) != 2 {
+		t.Fatalf("stock-counts rows: %d (%v)", len(rows), out)
+	}
+	if _, ada := rows[0]["number"]; ada {
+		t.Fatalf("kolom number tidak boleh ada (kontrak b): %v", rows[0])
+	}
+	ilstAssertKeys(t, "stock-count row", rows[0], []string{
+		"id", "count_date", "status", "location_id", "location_name", "note",
+		"posted_at", "posted_by_name", "total_lines", "variance_lines",
+	})
+	// posted (2026-01-11) lebih baru → urutan count_date DESC.
+	if rows[0]["status"] != "posted" {
+		t.Fatalf("urutan count_date DESC: %v", rows[0])
+	}
+
+	status, out = ilstGetPath(t, e, ilstStockCountsPath(e), "?limit=10&offset=0&status=draft&location_id="+e.warehouse)
+	if status != http.StatusOK {
+		t.Fatalf("GET stock-counts filter: %d %v", status, out)
+	}
+	rows = ilstRows(t, out)
+	if len(rows) != 1 || rows[0]["id"] != scDraft {
+		t.Fatalf("filter rows: %v (want %s)", out, scDraft)
+	}
+}
+
+// TestInventoryListStockCountDetail — detail opname (Task 3 c): kunci root +
+// lines kontrak; expiring_6m = expiry_date ≤ count_date + 6 bulan.
+func TestInventoryListStockCountDetail(t *testing.T) {
+	e := ilstSetup(t, "countdetail", "+62811100321")
+	ctx := context.Background()
+	lotA := ilstSeedLot(t, ctx, e, ilstItemID(t, ctx, e, "ITM-IL-FLAG"), "IL-DET-A",
+		time.Now().UTC().AddDate(0, 0, 10).Format("2006-01-02")) // ≤ 6 bulan → true
+	lotB := ilstSeedLot(t, ctx, e, ilstItemID(t, ctx, e, "ITM-IL-FLAG"), "IL-DET-B",
+		time.Now().UTC().AddDate(0, 0, 400).Format("2006-01-02")) // > 6 bulan → false
+	countID := ilstSeedStockCount(t, ctx, e, "draft", e.warehouse, time.Now().Format("2006-01-02"), "detail uji")
+	// stock_count_line merujuk balance_id — tanam saldo untuk kedua lot.
+	ilstSeedBalance(t, ctx, e, e.warehouse, ilstItemID(t, ctx, e, "ITM-IL-FLAG"), lotA, "purchase", "available", "10.000")
+	ilstSeedBalance(t, ctx, e, e.warehouse, ilstItemID(t, ctx, e, "ITM-IL-FLAG"), lotB, "purchase", "available", "5.000")
+	ilstSeedStockCountLine(t, ctx, e, countID, ilstBalanceIDByLot(t, ctx, e, lotA), "10.000", "9.000")
+	ilstSeedStockCountLine(t, ctx, e, countID, ilstBalanceIDByLot(t, ctx, e, lotB), "5.000", "")
+
+	status, out := ilstGetPath(t, e, "/api/v1/stock-counts/"+countID, "")
+	if status != http.StatusOK {
+		t.Fatalf("GET stock-count detail: %d %v", status, out)
+	}
+	data, _ := out["data"].(map[string]any)
+	if data == nil {
+		t.Fatalf("detail data bukan objek: %v", out["data"])
+	}
+	ilstAssertKeys(t, "detail root", data, []string{
+		"id", "count_date", "status", "location_id", "location_name", "note",
+		"created_by_name", "posted_at", "posted_by_name", "lines",
+	})
+	rawLines, _ := data["lines"].([]any)
+	if len(rawLines) != 2 {
+		t.Fatalf("detail lines: %d (%v)", len(rawLines), out)
+	}
+	expiring := map[bool]int{true: 0, false: 0}
+	for _, raw := range rawLines {
+		line, _ := raw.(map[string]any)
+		ilstAssertKeys(t, "detail line", line, []string{
+			"id", "item_id", "item_code", "item_name", "unit_code", "batch_no",
+			"expiry_date", "source", "status", "system_qty", "counted_qty",
+			"reason", "expiring_6m",
+		})
+		if v, ok := line["expiring_6m"].(bool); ok {
+			expiring[v]++
+		}
+	}
+	if expiring[true] != 1 || expiring[false] != 1 {
+		t.Fatalf("expiring_6m: %v", rawLines)
+	}
+
+	// UUID valid tapi tidak ada → 404.
+	status, out = ilstGetPath(t, e, "/api/v1/stock-counts/00000000-0000-0000-0000-0000000000ff", "")
+	if status != http.StatusNotFound {
+		t.Fatalf("detail 404: %d %v", status, out)
+	}
+}
+
+// TestInventoryListStockCountLast — kontrak (d): satu baris per lokasi
+// gudang merchant, lokasi tanpa riwayat → last_posted_on null.
+func TestInventoryListStockCountLast(t *testing.T) {
+	e := ilstSetup(t, "countlast", "+62811100322")
+	ctx := context.Background()
+	ilstSeedStockCount(t, ctx, e, "posted", e.warehouse, time.Now().Format("2006-01-02"), "")
+
+	status, out := ilstGetPath(t, e, ilstStockCountsPath(e)+"/last", "")
+	if status != http.StatusOK {
+		t.Fatalf("GET stock-counts/last: %d %v", status, out)
+	}
+	rows := ilstRows(t, out)
+	if len(rows) != 2 {
+		t.Fatalf("last rows: %d (%v)", len(rows), out)
+	}
+	byLoc := map[string]map[string]any{}
+	for _, r := range rows {
+		ilstAssertKeys(t, "last row", r, []string{
+			"location_id", "location_name", "last_posted_on", "days_ago",
+		})
+		byLoc[r["location_id"].(string)] = r
+	}
+	wRow, okW := byLoc[e.warehouse]
+	oRow, okO := byLoc[e.otherLoc]
+	if !okW || !okO {
+		t.Fatalf("baris per lokasi hilang: %v", rows)
+	}
+	if wRow["last_posted_on"] == nil || wRow["days_ago"] != float64(0) {
+		t.Fatalf("warehouse row: %v", wRow)
+	}
+	if oRow["last_posted_on"] != nil || oRow["days_ago"] != nil {
+		t.Fatalf("lokasi tanpa riwayat harus null: %v", oRow)
+	}
+}
+
+// TestInventoryListReturns — envelope supplier-returns (Task 4): kunci lama
+// utuh, filter source = EXISTS baris line dengan source itu.
+func TestInventoryListReturns(t *testing.T) {
+	e := ilstSetup(t, "returns", "+62811100323")
+	ctx := context.Background()
+	sup := ilstSeedSupplier(t, ctx, e, "SUP-RET", "Supplier Retur Uji")
+	itemID := ilstItemID(t, ctx, e, "ITM-IL-FLAG")
+	lot := ilstSeedLot(t, ctx, e, itemID, "IL-RET", time.Now().UTC().AddDate(0, 0, 100).Format("2006-01-02"))
+	retA := ilstSeedReturn(t, ctx, e, sup, "RET-UJI-1", "expired")
+	retB := ilstSeedReturn(t, ctx, e, sup, "RET-UJI-2", "salah kirim")
+	ilstSeedReturnLine(t, ctx, e, retA, itemID, lot, "purchase")
+	ilstSeedReturnLine(t, ctx, e, retB, itemID, lot, "consignment")
+
+	status, out := ilstGetPath(t, e, ilstReturnsPath(e), "?limit=10&offset=0")
+	if status != http.StatusOK {
+		t.Fatalf("GET returns: %d %v", status, out)
+	}
+	rows := ilstRows(t, out)
+	if len(rows) != 2 {
+		t.Fatalf("returns rows: %d (%v)", len(rows), out)
+	}
+	ilstAssertKeys(t, "return row", rows[0], ilstReturnRowKeys)
+
+	status, out = ilstGetPath(t, e, ilstReturnsPath(e), "?limit=10&offset=0&source=purchase")
+	if status != http.StatusOK {
+		t.Fatalf("GET source=purchase: %d %v", status, out)
+	}
+	rows = ilstRows(t, out)
+	if len(rows) != 1 || rows[0]["id"] != retA {
+		t.Fatalf("source=purchase rows: %v (want %s)", out, retA)
+	}
+	status, out = ilstGetPath(t, e, ilstReturnsPath(e), "?limit=10&offset=0&source=consignment")
+	if status != http.StatusOK {
+		t.Fatalf("GET source=consignment: %d %v", status, out)
+	}
+	rows = ilstRows(t, out)
+	if len(rows) != 1 || rows[0]["id"] != retB {
+		t.Fatalf("source=consignment rows: %v (want %s)", out, retB)
+	}
+}
+
+// TestInventoryListDestructions — envelope destructions (Task 4): kunci
+// lama utuh, filter source = EXISTS baris line.
+func TestInventoryListDestructions(t *testing.T) {
+	e := ilstSetup(t, "destr", "+62811100324")
+	ctx := context.Background()
+	itemID := ilstItemID(t, ctx, e, "ITM-IL-FLAG")
+	lot := ilstSeedLot(t, ctx, e, itemID, "IL-DES", time.Now().UTC().AddDate(0, 0, 100).Format("2006-01-02"))
+	desA := ilstSeedDestruction(t, ctx, e, "DES-UJI-1", "insinerasi")
+	desB := ilstSeedDestruction(t, ctx, e, "DES-UJI-2", "dimusnahkan")
+	ilstSeedDestructionLine(t, ctx, e, desA, itemID, lot, "purchase")
+	ilstSeedDestructionLine(t, ctx, e, desB, itemID, lot, "consignment")
+
+	status, out := ilstGetPath(t, e, ilstDestructionsPath(e), "?limit=10&offset=0")
+	if status != http.StatusOK {
+		t.Fatalf("GET destructions: %d %v", status, out)
+	}
+	rows := ilstRows(t, out)
+	if len(rows) != 2 {
+		t.Fatalf("destructions rows: %d (%v)", len(rows), out)
+	}
+	ilstAssertKeys(t, "destruction row", rows[0], ilstDestructionRowKeys)
+
+	status, out = ilstGetPath(t, e, ilstDestructionsPath(e), "?limit=10&offset=0&source=consignment")
+	if status != http.StatusOK {
+		t.Fatalf("GET source=consignment: %d %v", status, out)
+	}
+	rows = ilstRows(t, out)
+	if len(rows) != 1 || rows[0]["id"] != desB {
+		t.Fatalf("source=consignment rows: %v (want %s)", out, desB)
+	}
+}
+
+// TestInventoryListIMT — envelope inter-merchant-transfers (Task 4): kunci
+// lama utuh, filter q pada imt_no.
+func TestInventoryListIMT(t *testing.T) {
+	e := ilstSetup(t, "imt", "+62811100325")
+	ctx := context.Background()
+	toMerchant, toLoc := ilstSeedSecondMerchant(t, ctx, e, "IMT")
+	ilstSeedIMT(t, ctx, e, toMerchant, toLoc, "IMT-UJI-0001")
+
+	status, out := ilstGetPath(t, e, ilstIMTPath(e), "?limit=10&offset=0")
+	if status != http.StatusOK {
+		t.Fatalf("GET IMT: %d %v", status, out)
+	}
+	rows := ilstRows(t, out)
+	if len(rows) != 1 {
+		t.Fatalf("IMT rows: %d (%v)", len(rows), out)
+	}
+	ilstAssertKeys(t, "imt row", rows[0], ilstIMTRowKeys)
+
+	status, out = ilstGetPath(t, e, ilstIMTPath(e), "?limit=10&offset=0&q=IMT-UJI-0001")
+	if status != http.StatusOK {
+		t.Fatalf("GET q: %d %v", status, out)
+	}
+	if rows = ilstRows(t, out); len(rows) != 1 {
+		t.Fatalf("q rows: %v", out)
+	}
+	status, out = ilstGetPath(t, e, ilstIMTPath(e), "?limit=10&offset=0&q=IMT-UJI-9999")
+	if status != http.StatusOK {
+		t.Fatalf("GET q miss: %d %v", status, out)
+	}
+	if meta, _ := out["meta"].(map[string]any); meta["total"] != float64(0) {
+		t.Fatalf("q miss total: %v", meta["total"])
+	}
+}
+
+// TestInventoryListRepacksConsignment — envelope repacks + consignment
+// report (Task 4): kunci lama utuh; konsinyasi data tetap grouped
+// {suppliers:[…]} dan meta.total menghitung baris item terfilter.
+func TestInventoryListRepacksConsignment(t *testing.T) {
+	e := ilstSetup(t, "repackcons", "+62811100326")
+	ctx := context.Background()
+	rep := ilstSeedRepack(t, ctx, e, "repack uji")
+
+	status, out := ilstGetPath(t, e, ilstRepacksPath(e), "?limit=10&offset=0")
+	if status != http.StatusOK {
+		t.Fatalf("GET repacks: %d %v", status, out)
+	}
+	rows := ilstRows(t, out)
+	if len(rows) != 1 || rows[0]["id"] != rep {
+		t.Fatalf("repacks rows: %v (want %s)", out, rep)
+	}
+	ilstAssertKeys(t, "repack row", rows[0], ilstRepackRowKeys)
+
+	sup := ilstSeedSupplier(t, ctx, e, "SUP-CONS-UJI", "Supplier Konsinyasi Uji")
+	itemID := ilstItemID(t, ctx, e, "ITM-IL-FLAG")
+	lot := ilstSeedLot(t, ctx, e, itemID, "IL-CONS-UJI", time.Now().UTC().AddDate(0, 0, 200).Format("2006-01-02"))
+	ilstSeedConsignmentUsage(t, ctx, e, sup, itemID, lot)
+	status, out = ilstGetPath(t, e, ilstConsignmentPath(e), "?from=2026-01-01&to=2026-02-28&limit=10&offset=0")
+	if status != http.StatusOK {
+		t.Fatalf("GET consignment: %d %v", status, out)
+	}
+	data, _ := out["data"].(map[string]any)
+	rawSup, _ := data["suppliers"].([]any)
+	if len(rawSup) != 1 {
+		t.Fatalf("consignment suppliers: %d (%v)", len(rawSup), out)
+	}
+	supplier, _ := rawSup[0].(map[string]any)
+	rawItems, _ := supplier["items"].([]any)
+	if len(rawItems) != 1 {
+		t.Fatalf("consignment items: %d (%v)", len(rawItems), out)
+	}
+	item, _ := rawItems[0].(map[string]any)
+	if _, ada := item["item_name"]; !ada {
+		t.Fatalf("kunci item_name hilang: %v", item)
+	}
+	if meta, _ := out["meta"].(map[string]any); meta["total"] != float64(1) ||
+		meta["limit"] != float64(10) || meta["offset"] != float64(0) {
+		t.Fatalf("consignment meta: %v", meta)
+	}
+	// Rentang di luar pemakaian → suppliers kosong, total 0.
+	status, out = ilstGetPath(t, e, ilstConsignmentPath(e), "?from=2020-01-01&to=2020-01-31&limit=10&offset=0")
+	if status != http.StatusOK {
+		t.Fatalf("GET consignment kosong: %d %v", status, out)
+	}
+	if data, _ = out["data"].(map[string]any); data == nil {
+		t.Fatalf("data kosong bukan objek: %v", out["data"])
+	}
+	if meta, _ := out["meta"].(map[string]any); meta["total"] != float64(0) {
+		t.Fatalf("konsinyasi total kosong: %v", meta["total"])
+	}
+}
+
+// TestInventoryListEmergencyKits — kits dual-shape (Task 6 a): envelope +
+// kolom tambahan seal_status/items_total/items_ok pada KEDUA bentuk;
+// seal aktif → utuh, tanpa segel → belum_tersegel, semua broken →
+// dipecahkan; items_ok = item standar bersaldo ≥ base_qty.
+func TestInventoryListEmergencyKits(t *testing.T) {
+	e := ilstSetup(t, "kits", "+62811100327")
+	ctx := context.Background()
+	item1 := ilstItemID(t, ctx, e, "ITM-IL-FLAG") // saldo warehouse 15 available
+	item2 := ilstItemID(t, ctx, e, "ITM-IL-PLAIN")
+	kitA := ilstSeedKit(t, ctx, e, "Troli A", e.warehouse)
+	ilstSeedKit(t, ctx, e, "Troli B", e.warehouse) // tanpa segel, tanpa item
+	kitC := ilstSeedKit(t, ctx, e, "Troli C", e.warehouse)
+	ilstSeedKitItem(t, ctx, e, kitA, item1, "5")   // 15 ≥ 5 → ok
+	ilstSeedKitItem(t, ctx, e, kitA, item2, "100") // saldo item2 di warehouse 0 → kurang
+	ilstSeedKitSeal(t, ctx, e, kitA, "SEGEL-A", false)
+	ilstSeedKitSeal(t, ctx, e, kitC, "SEGEL-C", true)
+
+	status, out := ilstGetPath(t, e, ilstKitsPath(e), "?limit=10&offset=0")
+	if status != http.StatusOK {
+		t.Fatalf("GET kits paged: %d %v", status, out)
+	}
+	rows := ilstRows(t, out)
+	if len(rows) != 3 {
+		t.Fatalf("kits rows: %d (%v)", len(rows), out)
+	}
+	if meta, _ := out["meta"].(map[string]any); meta["total"] != float64(3) {
+		t.Fatalf("kits meta: %v", meta)
+	}
+	ilstAssertKeys(t, "kit row", rows[0], []string{
+		"id", "merchant_id", "name", "location_id", "note", "is_active",
+		"seal_status", "items_total", "items_ok",
+	})
+	byName := map[string]map[string]any{}
+	for _, r := range rows {
+		byName[r["name"].(string)] = r
+	}
+	if got := byName["Troli A"]; got == nil || got["seal_status"] != "utuh" ||
+		got["items_total"] != float64(2) || got["items_ok"] != float64(1) {
+		t.Fatalf("Troli A: %v", got)
+	}
+	if got := byName["Troli B"]; got == nil || got["seal_status"] != "belum_tersegel" ||
+		got["items_total"] != float64(0) || got["items_ok"] != float64(0) {
+		t.Fatalf("Troli B: %v", got)
+	}
+	if got := byName["Troli C"]; got == nil || got["seal_status"] != "dipecahkan" {
+		t.Fatalf("Troli C: %v", got)
+	}
+
+	// q filter envelope.
+	status, out = ilstGetPath(t, e, ilstKitsPath(e), "?limit=10&offset=0&q=Troli+A")
+	if status != http.StatusOK {
+		t.Fatalf("GET kits q: %d %v", status, out)
+	}
+	if rows = ilstRows(t, out); len(rows) != 1 || rows[0]["name"] != "Troli A" {
+		t.Fatalf("q rows: %v", out)
+	}
+
+	// Bentuk lama: kolom tambahan tetap hadir (additive kedua bentuk).
+	status, out = ilstGetPath(t, e, ilstKitsPath(e), "")
+	if status != http.StatusOK {
+		t.Fatalf("GET kits legacy: %d %v", status, out)
+	}
+	first := ilstFirstRow(t, out)
+	ilstAssertKeys(t, "kit legacy row", first, []string{"seal_status", "items_total", "items_ok"})
+}
+
+// TestInventoryListPaginationMeta — konvensi paginasi repo: limit di luar
+// 1..200 → fallback default 20 (bukan clamp), total = baris terfilter.
+func TestInventoryListPaginationMeta(t *testing.T) {
+	e := ilstSetup(t, "paging", "+62811100328")
+
+	status, out := ilstGet(t, e, "?limit=1&offset=1")
+	if status != http.StatusOK {
+		t.Fatalf("GET paging: %d %v", status, out)
+	}
+	meta, _ := out["meta"].(map[string]any)
+	if meta["limit"] != float64(1) || meta["offset"] != float64(1) || meta["total"] != float64(3) {
+		t.Fatalf("meta limit=1&offset=1: %v", meta)
+	}
+	status, out = ilstGet(t, e, "?limit=500&offset=0")
+	if status != http.StatusOK {
+		t.Fatalf("GET limit=500: %d %v", status, out)
+	}
+	if meta, _ = out["meta"].(map[string]any); meta["limit"] != float64(20) || meta["total"] != float64(3) {
+		t.Fatalf("limit=500 harus fallback 20: %v", meta)
+	}
+
+	// Endpoint baru mengikuti konvensi yang sama.
+	status, out = ilstGetPath(t, e, ilstStockLevelsPath(e), "?limit=999&offset=0")
+	if status != http.StatusOK {
+		t.Fatalf("GET levels limit=999: %d %v", status, out)
+	}
+	if meta, _ = out["meta"].(map[string]any); meta["limit"] != float64(20) {
+		t.Fatalf("levels limit=999 harus fallback 20: %v", meta)
+	}
+}
+
+// TestInventoryListNewEndpointsPermission — endpoint baru menolak akun
+// staf tanpa izinnya (403): gudang list butuh inventory.stock.view, troli
+// emergensi butuh inventory.emergency.use. SATU staf tanpa izin apa pun
+// (seedMerchantStaff memakai role UUID tetap → satu staf per company).
+func TestInventoryListNewEndpointsPermission(t *testing.T) {
+	e := ilstSetup(t, "perm", "+62811100329")
+	ctx := context.Background()
+	countID := ilstSeedStockCount(t, ctx, e, "draft", e.warehouse, time.Now().Format("2006-01-02"), "")
+	token := ilstStaffToken(t, ctx, e, "noperm")
+	for _, tc := range []struct{ path, query string }{
+		{ilstStockLevelsPath(e), "?limit=10&offset=0"},
+		{ilstOpsHistoryPath(e), "?limit=10&offset=0"},
+		{ilstStockCountsPath(e), "?limit=10&offset=0"},
+		{ilstStockCountsPath(e) + "/last", ""},
+		{"/api/v1/stock-counts/" + countID, ""},
+		{ilstKitsPath(e), "?limit=10&offset=0"},
+	} {
+		rec := accountRequest(e.router, http.MethodGet, tc.path+tc.query, token, e.companyID, e.merchantID, nil)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("%s tanpa izin: %d (want 403)", tc.path, rec.Code)
+		}
 	}
 }
