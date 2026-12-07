@@ -659,7 +659,37 @@ func ListRepacksHandler(c *gin.Context) {
 		return
 	}
 	q := sqlcgen.New(TxFromContext(c))
-	rows, err := q.ListRepacks(c.Request.Context(), merchantID)
+	// Dual-shape (plan 2026-12-05-gudang-p1a-api-list-stok Task 4): no
+	// limit/offset → the legacy response, unchanged.
+	if c.Query("limit") == "" && c.Query("offset") == "" {
+		rows, err := q.ListRepacks(c.Request.Context(), merchantID)
+		if err != nil {
+			respondInternalError(c, err)
+			return
+		}
+		data := make([]gin.H, 0, len(rows))
+		for _, r := range rows {
+			data = append(data, repackJSON(r, nil, nil))
+		}
+		c.JSON(http.StatusOK, gin.H{"data": data, "meta": gin.H{}})
+		return
+	}
+	filters := sqlcgen.CountRepacksParams{MerchantID: merchantID}
+	filters.Status = nargQueryText(c, "status")
+	filters.Q = nargQueryText(c, "q")
+	limit, offset := paginationParamsDefault(c, 20)
+	rows, err := q.ListRepacksPaged(c.Request.Context(), sqlcgen.ListRepacksPagedParams{
+		MerchantID: filters.MerchantID,
+		Status:     filters.Status,
+		Q:          filters.Q,
+		Limit:      pgtype.Int4{Int32: limit, Valid: true},
+		Offset:     pgtype.Int4{Int32: offset, Valid: true},
+	})
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	total, err := q.CountRepacks(c.Request.Context(), filters)
 	if err != nil {
 		respondInternalError(c, err)
 		return
@@ -668,7 +698,9 @@ func ListRepacksHandler(c *gin.Context) {
 	for _, r := range rows {
 		data = append(data, repackJSON(r, nil, nil))
 	}
-	c.JSON(http.StatusOK, gin.H{"data": data, "meta": gin.H{}})
+	c.JSON(http.StatusOK, gin.H{"data": data, "meta": gin.H{
+		"limit": limit, "offset": offset, "total": total,
+	}})
 }
 
 // GetRepackHandler godoc
@@ -1097,20 +1129,50 @@ func ConsignmentReportHandler(c *gin.Context) {
 	if !RequirePermissionForMerchant(c, PermStockView, merchantID) {
 		return
 	}
+	// Dual-shape (plan 2026-12-05-gudang-p1a-api-list-stok Task 4): no
+	// limit/offset → the legacy grouped report, unchanged.
+	if c.Query("limit") == "" && c.Query("offset") == "" {
+		consignmentReportLegacy(c, merchantID)
+		return
+	}
+	consignmentReportPaged(c, merchantID)
+}
+
+// consignmentReportFilters parses from/to/supplier_id shared by both shapes;
+// legacyErrors keeps the pre-r4 error strings on the legacy path, the paged
+// path answers 400 INVALID_PARAM (kontrak Task 4).
+func consignmentReportFilters(c *gin.Context, legacyErrors bool) (from, to pgtype.Date, supplierID pgtype.UUID, ok bool) {
 	from, okF := parseDateStr(c.Query("from"))
 	to, okT := parseDateStr(c.Query("to"))
 	if c.Query("from") == "" || c.Query("to") == "" || !okF || !okT {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid from/to"})
-		return
+		if legacyErrors {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid from/to"})
+		} else {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "INVALID_PARAM"})
+		}
+		return pgtype.Date{}, pgtype.Date{}, pgtype.UUID{}, false
 	}
-	var supplierID pgtype.UUID
 	if v := c.Query("supplier_id"); v != "" {
 		id, okS := parseUUID(v)
 		if !okS {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid supplier_id"})
-			return
+			if legacyErrors {
+				c.JSON(http.StatusBadRequest, gin.H{"error": "invalid supplier_id"})
+			} else {
+				c.JSON(http.StatusBadRequest, gin.H{"error": "INVALID_PARAM"})
+			}
+			return pgtype.Date{}, pgtype.Date{}, pgtype.UUID{}, false
 		}
 		supplierID = id
+	}
+	return from, to, supplierID, true
+}
+
+// consignmentReportLegacy is the pre-r4 grouped report response (legacy shape
+// kept byte-compatible; additive-only rollout).
+func consignmentReportLegacy(c *gin.Context, merchantID pgtype.UUID) {
+	from, to, supplierID, ok := consignmentReportFilters(c, true)
+	if !ok {
+		return
 	}
 	q := sqlcgen.New(TxFromContext(c))
 	rows, err := q.ListConsignmentReport(c.Request.Context(), sqlcgen.ListConsignmentReportParams{
@@ -1120,16 +1182,92 @@ func ConsignmentReportHandler(c *gin.Context) {
 		respondInternalError(c, err)
 		return
 	}
-	details, err := q.ListConsignmentReportDetails(c.Request.Context(), sqlcgen.ListConsignmentReportDetailsParams{
-		MerchantID: merchantID, Column2: from, Column3: to, SupplierID: supplierID,
+	aggRows := make([]consignmentReportAggRow, 0, len(rows))
+	for _, r := range rows {
+		aggRows = append(aggRows, consignmentReportAggRow{
+			SupplierID: r.SupplierID, ItemID: r.ItemID, Qty: r.Qty, Value: r.Value,
+		})
+	}
+	suppliers, err := consignmentReportSuppliers(c, q, merchantID, from, to, supplierID, aggRows)
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"data": gin.H{"suppliers": suppliers}, "meta": gin.H{}})
+}
+
+// consignmentReportPaged serves the envelope mode: data stays the grouped
+// {suppliers:[{…,items:[…]}]} shape, meta:{limit,offset,total} counts the
+// filtered ITEM rows (kontrak Task 4).
+func consignmentReportPaged(c *gin.Context, merchantID pgtype.UUID) {
+	from, to, supplierID, ok := consignmentReportFilters(c, false)
+	if !ok {
+		return
+	}
+	qFilter := nargQueryText(c, "q")
+	limit, offset := paginationParamsDefault(c, 20)
+	q := sqlcgen.New(TxFromContext(c))
+	rows, err := q.ListConsignmentReportPaged(c.Request.Context(), sqlcgen.ListConsignmentReportPagedParams{
+		MerchantID: merchantID,
+		FromDate:   from,
+		ToDate:     to,
+		SupplierID: supplierID,
+		Q:          qFilter,
+		Limit:      pgtype.Int4{Int32: limit, Valid: true},
+		Offset:     pgtype.Int4{Int32: offset, Valid: true},
 	})
 	if err != nil {
 		respondInternalError(c, err)
 		return
 	}
+	total, err := q.CountConsignmentReport(c.Request.Context(), sqlcgen.CountConsignmentReportParams{
+		MerchantID: merchantID,
+		FromDate:   from,
+		ToDate:     to,
+		SupplierID: supplierID,
+		Q:          qFilter,
+	})
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	aggRows := make([]consignmentReportAggRow, 0, len(rows))
+	for _, r := range rows {
+		aggRows = append(aggRows, consignmentReportAggRow{
+			SupplierID: r.SupplierID, ItemID: r.ItemID, Qty: r.Qty, Value: r.Value,
+		})
+	}
+	suppliers, err := consignmentReportSuppliers(c, q, merchantID, from, to, supplierID, aggRows)
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"data": gin.H{"suppliers": suppliers}, "meta": gin.H{
+		"limit": limit, "offset": offset, "total": total,
+	}})
+}
+
+// consignmentReportAggRow normalizes the legacy and paged aggregate rows
+// (distinct sqlc row types, identical fields).
+type consignmentReportAggRow struct {
+	SupplierID pgtype.UUID
+	ItemID     pgtype.UUID
+	Qty        pgtype.Numeric
+	Value      pgtype.Numeric
+}
+
+// consignmentReportSuppliers fetches the per-date details for the range and
+// groups aggregate rows per supplier (shared by the legacy and paged shapes).
+func consignmentReportSuppliers(c *gin.Context, q *sqlcgen.Queries, merchantID pgtype.UUID, from, to pgtype.Date, supplierID pgtype.UUID, aggRows []consignmentReportAggRow) ([]gin.H, error) {
+	details, err := q.ListConsignmentReportDetails(c.Request.Context(), sqlcgen.ListConsignmentReportDetailsParams{
+		MerchantID: merchantID, Column2: from, Column3: to, SupplierID: supplierID,
+	})
+	if err != nil {
+		return nil, err
+	}
 	supplierNames := map[pgtype.UUID]string{}
 	itemNames := map[pgtype.UUID]string{}
-	order := make([]pgtype.UUID, 0, len(rows))
+	order := make([]pgtype.UUID, 0, len(aggRows))
 	perSupplier := map[pgtype.UUID][]*consignmentReportItem{}
 	perItem := map[pgtype.UUID]map[pgtype.UUID]*consignmentReportItem{}
 	getSupplierName := func(id pgtype.UUID) (string, error) {
@@ -1154,17 +1292,15 @@ func ConsignmentReportHandler(c *gin.Context) {
 		itemNames[id] = it.Name
 		return it.Name, nil
 	}
-	for _, row := range rows {
+	for _, row := range aggRows {
 		name, err := getSupplierName(row.SupplierID)
 		if err != nil {
-			respondInternalError(c, err)
-			return
+			return nil, err
 		}
 		supplierNames[row.SupplierID] = name
 		itemName, err := getItemName(row.ItemID)
 		if err != nil {
-			respondInternalError(c, err)
-			return
+			return nil, err
 		}
 		if _, seen := perSupplier[row.SupplierID]; !seen {
 			order = append(order, row.SupplierID)
@@ -1211,5 +1347,5 @@ func ConsignmentReportHandler(c *gin.Context) {
 			"items":         items,
 		})
 	}
-	c.JSON(http.StatusOK, gin.H{"data": gin.H{"suppliers": suppliers}, "meta": gin.H{}})
+	return suppliers, nil
 }

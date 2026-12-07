@@ -247,3 +247,81 @@ WHERE b.merchant_id = $1 AND b.quantity > 0 AND b.status = sqlc.arg('status')::t
   AND (sqlc.narg('item_id')::uuid IS NULL OR b.item_id = sqlc.narg('item_id'))
   AND (sqlc.narg('q')::text IS NULL OR i.code ILIKE '%' || sqlc.narg('q') || '%' OR i.name ILIKE '%' || sqlc.narg('q') || '%')
 ORDER BY b.location_id, i.code, l.batch_no, b.id;
+
+-- §gudang P1a Task 4 (plan 2026-12-05-gudang-p1a-api-list-stok): paged
+-- supplier returns / destructions / inter-merchant transfers for the
+-- dual-shape envelope (legacy queries above stay untouched). `source` filters
+-- documents that HAVE at least one line with that source (EXISTS, kontrak).
+
+-- Paged supplier returns — legacy filters (merchant) plus status, q
+-- (return_no) and source (EXISTS on return lines).
+-- name: ListSupplierReturnsPaged :many
+SELECT r.* FROM inventory.supplier_return r
+WHERE r.merchant_id = sqlc.arg('merchant_id')::uuid
+  AND (sqlc.narg('status')::text IS NULL OR r.status = sqlc.narg('status'))
+  AND (sqlc.narg('q')::text IS NULL
+       OR COALESCE(r.return_no, '') ILIKE '%' || sqlc.narg('q') || '%')
+  AND (sqlc.narg('source')::text IS NULL OR EXISTS (
+        SELECT 1 FROM inventory.supplier_return_line rl
+        WHERE rl.return_id = r.id AND rl.source = sqlc.narg('source')))
+ORDER BY r.created_at DESC, r.id DESC
+LIMIT sqlc.narg('limit')::int OFFSET sqlc.narg('offset')::int;
+
+-- Filtered supplier-return count (identical filters to the paged list —
+-- filter built once, reused by list + count).
+-- name: CountSupplierReturns :one
+SELECT COUNT(*)::bigint
+FROM inventory.supplier_return r
+WHERE r.merchant_id = sqlc.arg('merchant_id')::uuid
+  AND (sqlc.narg('status')::text IS NULL OR r.status = sqlc.narg('status'))
+  AND (sqlc.narg('q')::text IS NULL
+       OR COALESCE(r.return_no, '') ILIKE '%' || sqlc.narg('q') || '%')
+  AND (sqlc.narg('source')::text IS NULL OR EXISTS (
+        SELECT 1 FROM inventory.supplier_return_line rl
+        WHERE rl.return_id = r.id AND rl.source = sqlc.narg('source')));
+
+-- Paged destructions — legacy filters plus status, q (destruction_no) and
+-- source (EXISTS on destruction lines).
+-- name: ListDestructionsPaged :many
+SELECT d.* FROM inventory.destruction d
+WHERE d.merchant_id = sqlc.arg('merchant_id')::uuid
+  AND (sqlc.narg('status')::text IS NULL OR d.status = sqlc.narg('status'))
+  AND (sqlc.narg('q')::text IS NULL
+       OR COALESCE(d.destruction_no, '') ILIKE '%' || sqlc.narg('q') || '%')
+  AND (sqlc.narg('source')::text IS NULL OR EXISTS (
+        SELECT 1 FROM inventory.destruction_line dl
+        WHERE dl.destruction_id = d.id AND dl.source = sqlc.narg('source')))
+ORDER BY d.created_at DESC, d.id DESC
+LIMIT sqlc.narg('limit')::int OFFSET sqlc.narg('offset')::int;
+
+-- Filtered destruction count (identical filters to the paged list).
+-- name: CountDestructions :one
+SELECT COUNT(*)::bigint
+FROM inventory.destruction d
+WHERE d.merchant_id = sqlc.arg('merchant_id')::uuid
+  AND (sqlc.narg('status')::text IS NULL OR d.status = sqlc.narg('status'))
+  AND (sqlc.narg('q')::text IS NULL
+       OR COALESCE(d.destruction_no, '') ILIKE '%' || sqlc.narg('q') || '%')
+  AND (sqlc.narg('source')::text IS NULL OR EXISTS (
+        SELECT 1 FROM inventory.destruction_line dl
+        WHERE dl.destruction_id = d.id AND dl.source = sqlc.narg('source')));
+
+-- Paged inter-merchant transfers — legacy filters (company) plus status and
+-- q (imt_no).
+-- name: ListInterMerchantTransfersPaged :many
+SELECT t.* FROM inventory.inter_merchant_transfer t
+WHERE t.company_id = sqlc.arg('company_id')::uuid
+  AND (sqlc.narg('status')::text IS NULL OR t.status = sqlc.narg('status'))
+  AND (sqlc.narg('q')::text IS NULL
+       OR COALESCE(t.imt_no, '') ILIKE '%' || sqlc.narg('q') || '%')
+ORDER BY t.sent_at DESC, t.id DESC
+LIMIT sqlc.narg('limit')::int OFFSET sqlc.narg('offset')::int;
+
+-- Filtered inter-merchant-transfer count (identical filters).
+-- name: CountInterMerchantTransfers :one
+SELECT COUNT(*)::bigint
+FROM inventory.inter_merchant_transfer t
+WHERE t.company_id = sqlc.arg('company_id')::uuid
+  AND (sqlc.narg('status')::text IS NULL OR t.status = sqlc.narg('status'))
+  AND (sqlc.narg('q')::text IS NULL
+       OR COALESCE(t.imt_no, '') ILIKE '%' || sqlc.narg('q') || '%');

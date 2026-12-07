@@ -403,7 +403,39 @@ func ListSupplierReturnsHandler(c *gin.Context) {
 		return
 	}
 	q := sqlcgen.New(TxFromContext(c))
-	rows, err := q.ListSupplierReturns(c.Request.Context(), merchantID)
+	// Dual-shape (plan 2026-12-05-gudang-p1a-api-list-stok Task 4): no
+	// limit/offset → the legacy response, unchanged.
+	if c.Query("limit") == "" && c.Query("offset") == "" {
+		rows, err := q.ListSupplierReturns(c.Request.Context(), merchantID)
+		if err != nil {
+			respondInternalError(c, err)
+			return
+		}
+		data := make([]gin.H, 0, len(rows))
+		for _, r := range rows {
+			data = append(data, supplierReturnJSON(r, nil))
+		}
+		c.JSON(http.StatusOK, gin.H{"data": data, "meta": gin.H{}})
+		return
+	}
+	filters := sqlcgen.CountSupplierReturnsParams{MerchantID: merchantID}
+	filters.Status = nargQueryText(c, "status")
+	filters.Q = nargQueryText(c, "q")
+	filters.Source = nargQueryText(c, "source")
+	limit, offset := paginationParamsDefault(c, 20)
+	rows, err := q.ListSupplierReturnsPaged(c.Request.Context(), sqlcgen.ListSupplierReturnsPagedParams{
+		MerchantID: filters.MerchantID,
+		Status:     filters.Status,
+		Q:          filters.Q,
+		Source:     filters.Source,
+		Limit:      pgtype.Int4{Int32: limit, Valid: true},
+		Offset:     pgtype.Int4{Int32: offset, Valid: true},
+	})
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	total, err := q.CountSupplierReturns(c.Request.Context(), filters)
 	if err != nil {
 		respondInternalError(c, err)
 		return
@@ -412,7 +444,9 @@ func ListSupplierReturnsHandler(c *gin.Context) {
 	for _, r := range rows {
 		data = append(data, supplierReturnJSON(r, nil))
 	}
-	c.JSON(http.StatusOK, gin.H{"data": data, "meta": gin.H{}})
+	c.JSON(http.StatusOK, gin.H{"data": data, "meta": gin.H{
+		"limit": limit, "offset": offset, "total": total,
+	}})
 }
 
 // GetSupplierReturnHandler godoc
@@ -1094,7 +1128,39 @@ func ListDestructionsHandler(c *gin.Context) {
 		return
 	}
 	q := sqlcgen.New(TxFromContext(c))
-	rows, err := q.ListDestructions(c.Request.Context(), merchantID)
+	// Dual-shape (plan 2026-12-05-gudang-p1a-api-list-stok Task 4): no
+	// limit/offset → the legacy response, unchanged.
+	if c.Query("limit") == "" && c.Query("offset") == "" {
+		rows, err := q.ListDestructions(c.Request.Context(), merchantID)
+		if err != nil {
+			respondInternalError(c, err)
+			return
+		}
+		data := make([]gin.H, 0, len(rows))
+		for _, d := range rows {
+			data = append(data, destructionJSON(d, nil))
+		}
+		c.JSON(http.StatusOK, gin.H{"data": data, "meta": gin.H{}})
+		return
+	}
+	filters := sqlcgen.CountDestructionsParams{MerchantID: merchantID}
+	filters.Status = nargQueryText(c, "status")
+	filters.Q = nargQueryText(c, "q")
+	filters.Source = nargQueryText(c, "source")
+	limit, offset := paginationParamsDefault(c, 20)
+	rows, err := q.ListDestructionsPaged(c.Request.Context(), sqlcgen.ListDestructionsPagedParams{
+		MerchantID: filters.MerchantID,
+		Status:     filters.Status,
+		Q:          filters.Q,
+		Source:     filters.Source,
+		Limit:      pgtype.Int4{Int32: limit, Valid: true},
+		Offset:     pgtype.Int4{Int32: offset, Valid: true},
+	})
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	total, err := q.CountDestructions(c.Request.Context(), filters)
 	if err != nil {
 		respondInternalError(c, err)
 		return
@@ -1103,7 +1169,9 @@ func ListDestructionsHandler(c *gin.Context) {
 	for _, d := range rows {
 		data = append(data, destructionJSON(d, nil))
 	}
-	c.JSON(http.StatusOK, gin.H{"data": data, "meta": gin.H{}})
+	c.JSON(http.StatusOK, gin.H{"data": data, "meta": gin.H{
+		"limit": limit, "offset": offset, "total": total,
+	}})
 }
 
 // GetDestructionHandler godoc
@@ -1824,9 +1892,38 @@ func ListInterMerchantTransfersHandler(c *gin.Context) {
 		status = pgtype.Text{String: v, Valid: true}
 	}
 	q := sqlcgen.New(TxFromContext(c))
-	rows, err := q.ListInterMerchantTransfers(c.Request.Context(), sqlcgen.ListInterMerchantTransfersParams{
-		CompanyID: AuthCompanyID(c), Status: status,
+	// Dual-shape (plan 2026-12-05-gudang-p1a-api-list-stok Task 4): no
+	// limit/offset → the legacy response, unchanged.
+	if c.Query("limit") == "" && c.Query("offset") == "" {
+		rows, err := q.ListInterMerchantTransfers(c.Request.Context(), sqlcgen.ListInterMerchantTransfersParams{
+			CompanyID: AuthCompanyID(c), Status: status,
+		})
+		if err != nil {
+			respondInternalError(c, err)
+			return
+		}
+		data := make([]gin.H, 0, len(rows))
+		for _, t := range rows {
+			data = append(data, interMerchantTransferJSON(t, nil))
+		}
+		c.JSON(http.StatusOK, gin.H{"data": data, "meta": gin.H{}})
+		return
+	}
+	filters := sqlcgen.CountInterMerchantTransfersParams{CompanyID: AuthCompanyID(c), Status: status}
+	filters.Q = nargQueryText(c, "q")
+	limit, offset := paginationParamsDefault(c, 20)
+	rows, err := q.ListInterMerchantTransfersPaged(c.Request.Context(), sqlcgen.ListInterMerchantTransfersPagedParams{
+		CompanyID: filters.CompanyID,
+		Status:    filters.Status,
+		Q:         filters.Q,
+		Limit:     pgtype.Int4{Int32: limit, Valid: true},
+		Offset:    pgtype.Int4{Int32: offset, Valid: true},
 	})
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	total, err := q.CountInterMerchantTransfers(c.Request.Context(), filters)
 	if err != nil {
 		respondInternalError(c, err)
 		return
@@ -1835,7 +1932,9 @@ func ListInterMerchantTransfersHandler(c *gin.Context) {
 	for _, t := range rows {
 		data = append(data, interMerchantTransferJSON(t, nil))
 	}
-	c.JSON(http.StatusOK, gin.H{"data": data, "meta": gin.H{}})
+	c.JSON(http.StatusOK, gin.H{"data": data, "meta": gin.H{
+		"limit": limit, "offset": offset, "total": total,
+	}})
 }
 
 // GetInterMerchantTransferHandler godoc

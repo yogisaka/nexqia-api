@@ -161,3 +161,58 @@ WHERE merchant_id = $1
   AND (sqlc.narg('supplier_id')::uuid IS NULL OR supplier_id = sqlc.narg('supplier_id'))
 GROUP BY supplier_id, item_id, used_on, ref_type, unit_price
 ORDER BY supplier_id, item_id, used_on, unit_price;
+
+-- §gudang P1a Task 4 (plan 2026-12-05-gudang-p1a-api-list-stok): paged
+-- repacks and consignment report for the dual-shape envelope (legacy queries
+-- above stay untouched).
+
+-- Paged repacks — legacy filters (merchant) plus status and q (note).
+-- name: ListRepacksPaged :many
+SELECT r.* FROM inventory.repack r
+WHERE r.merchant_id = sqlc.arg('merchant_id')::uuid
+  AND (sqlc.narg('status')::text IS NULL OR r.status = sqlc.narg('status'))
+  AND (sqlc.narg('q')::text IS NULL
+       OR COALESCE(r.note, '') ILIKE '%' || sqlc.narg('q') || '%')
+ORDER BY r.created_at DESC, r.id DESC
+LIMIT sqlc.narg('limit')::int OFFSET sqlc.narg('offset')::int;
+
+-- Filtered repack count (identical filters to the paged list).
+-- name: CountRepacks :one
+SELECT COUNT(*)::bigint
+FROM inventory.repack r
+WHERE r.merchant_id = sqlc.arg('merchant_id')::uuid
+  AND (sqlc.narg('status')::text IS NULL OR r.status = sqlc.narg('status'))
+  AND (sqlc.narg('q')::text IS NULL
+       OR COALESCE(r.note, '') ILIKE '%' || sqlc.narg('q') || '%');
+
+-- Paged consignment report: one row per supplier+item aggregate (kontrak:
+-- meta.total counts filtered ITEM rows, not suppliers). q matches item name.
+-- name: ListConsignmentReportPaged :many
+SELECT cu.supplier_id, cu.item_id,
+       SUM(cu.base_qty)::numeric AS qty,
+       ROUND(SUM(cu.base_qty * cu.unit_price), 6)::numeric AS value
+FROM inventory.consignment_usage cu
+JOIN inventory.item i ON i.id = cu.item_id
+WHERE cu.merchant_id = sqlc.arg('merchant_id')::uuid
+  AND used_on >= sqlc.arg('from_date')::date
+  AND used_on <= sqlc.arg('to_date')::date
+  AND (sqlc.narg('supplier_id')::uuid IS NULL OR cu.supplier_id = sqlc.narg('supplier_id'))
+  AND (sqlc.narg('q')::text IS NULL OR i.name ILIKE '%' || sqlc.narg('q') || '%')
+GROUP BY cu.supplier_id, cu.item_id
+ORDER BY cu.supplier_id, cu.item_id
+LIMIT sqlc.narg('limit')::int OFFSET sqlc.narg('offset')::int;
+
+-- Filtered consignment aggregate-row (item) count for the envelope.
+-- name: CountConsignmentReport :one
+SELECT COUNT(*)::bigint
+FROM (
+  SELECT cu.supplier_id, cu.item_id
+  FROM inventory.consignment_usage cu
+  JOIN inventory.item i ON i.id = cu.item_id
+  WHERE cu.merchant_id = sqlc.arg('merchant_id')::uuid
+    AND used_on >= sqlc.arg('from_date')::date
+    AND used_on <= sqlc.arg('to_date')::date
+    AND (sqlc.narg('supplier_id')::uuid IS NULL OR cu.supplier_id = sqlc.narg('supplier_id'))
+    AND (sqlc.narg('q')::text IS NULL OR i.name ILIKE '%' || sqlc.narg('q') || '%')
+  GROUP BY cu.supplier_id, cu.item_id
+) g;
