@@ -42,6 +42,16 @@ func RegisterStockRoutes(rg *gin.RouterGroup) {
 	rg.POST("/goods-receipts/:id/post", PostGoodsReceiptHandler)
 	rg.POST("/goods-receipts/:id/void", VoidGoodsReceiptHandler)
 
+	// Gudang P3b (plan 2026-12-06-gudang-p3b-api-kepatuhan Task 2 (d)/(e)):
+	// lampiran dokumen penerimaan + hapus draf. AccessLog mengikuti kontrak.
+	rg.POST("/goods-receipts/:id/attachments",
+		AccessLog("goods_receipt", "attachment-upload", ":id"), UploadGoodsReceiptAttachmentHandler)
+	rg.GET("/goods-receipts/:id/attachments", ListGoodsReceiptAttachmentsHandler)
+	rg.DELETE("/goods-receipts/:id/attachments/:mediaId",
+		AccessLog("goods_receipt", "attachment-delete", ":id"), DeleteGoodsReceiptAttachmentHandler)
+	rg.DELETE("/goods-receipts/:id",
+		AccessLog("goods_receipt", "delete", ":id"), DeleteGoodsReceiptHandler)
+
 	// Stock reports (Task 6, spec §4.6) — read-only, PermStockView.
 	rg.GET("/merchants/:id/stock", StockOnHandHandler)
 	rg.GET("/merchants/:id/stock/near-expiry", StockNearExpiryHandler)
@@ -59,6 +69,13 @@ func RegisterStockRoutes(rg *gin.RouterGroup) {
 	rg.POST("/stock-counts/:id/post", PostStockCountHandler)
 	rg.DELETE("/stock-counts/:id", DeleteStockCountHandler)
 	rg.PUT("/merchants/:id/stock-levels", PutStockLevelsHandler)
+	// Gudang list endpoints (plan 2026-12-05-gudang-p1a-api-list-stok
+	// Task 6 (b)): read-only, PermStockView di dalam handler.
+	rg.GET("/merchants/:id/stock-levels", GetStockLevelsHandler)
+	rg.GET("/merchants/:id/stock/ops-history", StockOpsHistoryHandler)
+	rg.GET("/merchants/:id/stock-counts", ListStockCountsHandler)
+	rg.GET("/merchants/:id/stock-counts/last", StockCountsLastHandler)
+	rg.GET("/stock-counts/:id", GetStockCountDetailHandler)
 	rg.GET("/merchants/:id/inventory-settings", GetInventorySettingsHandler)
 	rg.PATCH("/merchants/:id/inventory-settings", PatchInventorySettingsHandler)
 }
@@ -546,6 +563,7 @@ func goodsReceiptJSON(r sqlcgen.InventoryGoodsReceipt, lines []sqlcgen.Inventory
 	out := gin.H{
 		"id":                r.ID.String(),
 		"merchant_id":       r.MerchantID.String(),
+		"receipt_no":        r.ReceiptNo,
 		"supplier_id":       uuidOrNil(r.SupplierID),
 		"location_id":       r.LocationID.String(),
 		"source":            r.Source,
@@ -1093,6 +1111,18 @@ func CreateGoodsReceiptHandler(c *gin.Context) {
 	if !ok {
 		return
 	}
+	// Nomor dokumen penerimaan (plan P3b kontrak (a)): assigned saat Create,
+	// bukan saat post — lock harian per merchant lalu GR-YYYYMMDD-NNNN.
+	receiptNo, _, err := nextProcurementNo(c.Request.Context(), q, merchantID, "GR-", "gr:",
+		func(dayStart time.Time) (int64, error) {
+			return q.CountGoodsReceiptsSince(c.Request.Context(), sqlcgen.CountGoodsReceiptsSinceParams{
+				MerchantID: merchantID, CreatedAt: pgtype.Timestamptz{Time: dayStart, Valid: true},
+			})
+		})
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
 	receipt, err := q.InsertGoodsReceipt(c.Request.Context(), sqlcgen.InsertGoodsReceiptParams{
 		CompanyID: AuthCompanyID(c), MerchantID: merchantID,
 		SupplierID: supplierID, LocationID: locationID, Source: source,
@@ -1100,6 +1130,7 @@ func CreateGoodsReceiptHandler(c *gin.Context) {
 		InvoiceDiscount: invoiceDiscount, Freight: freight,
 		VatIncluded: vatIncluded, VatPercent: vatPercent,
 		Note: pgText(req.Note), CreatedBy: AuthUserID(c),
+		ReceiptNo: receiptNo,
 	})
 	if err != nil {
 		respondInternalError(c, err)
@@ -1185,6 +1216,7 @@ func goodsReceiptsLegacy(c *gin.Context, merchantID pgtype.UUID) {
 	q := sqlcgen.New(TxFromContext(c))
 	rows, err := q.ListGoodsReceipts(c.Request.Context(), sqlcgen.ListGoodsReceiptsParams{
 		MerchantID: merchantID, Status: status, FromDate: from, ToDate: to,
+		Q: nargQueryText(c, "q"),
 	})
 	if err != nil {
 		respondInternalError(c, err)
@@ -1276,7 +1308,106 @@ func GetGoodsReceiptHandler(c *gin.Context) {
 		respondInternalError(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"data": goodsReceiptJSON(r, lines, receiptSerialCounts(c, r, lines)), "meta": gin.H{}})
+	out := goodsReceiptJSON(r, lines, receiptSerialCounts(c, r, lines))
+	if !appendGoodsReceiptCompliance(c, q, r, out) {
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"data": out, "meta": gin.H{}})
+}
+
+// appendGoodsReceiptCompliance overlays the P3b document-print keys onto a
+// rendered receipt map (kontrak (b)): root location_name, supplier_name,
+// created_by_name, posted_by_name, receiver_license, po_no and the per-line
+// item_code/item_name/item_kind/unit_label/ordered_pack_qty/ordered_pack_price/
+// price_diff/inspection_note/short_shelf_life_reason. Writes the response and
+// returns false on failure.
+func appendGoodsReceiptCompliance(c *gin.Context, q *sqlcgen.Queries, r sqlcgen.InventoryGoodsReceipt, out gin.H) bool {
+	ctx := c.Request.Context()
+	det, err := q.GetGoodsReceiptCompliance(ctx, r.ID)
+	if err != nil {
+		respondInternalError(c, err)
+		return false
+	}
+	out["location_name"] = det.LocationName
+	out["supplier_name"] = det.SupplierName
+	out["created_by_name"] = det.CreatedByName
+	out["posted_by_name"] = det.PostedByName
+	out["po_no"] = textOrNil(det.PoNo)
+	// receiver_license = SIPA AKTIF milik created_by (null bila tidak ada /
+	// created_by kosong).
+	if r.CreatedBy.Valid {
+		if sipa, errS := q.GetActiveSipaByUser(ctx, r.CreatedBy); errS == nil {
+			vu := any(nil)
+			if sipa.ValidUntil.Valid {
+				vu = dateText(sipa.ValidUntil)
+			}
+			out["receiver_license"] = gin.H{
+				"kind": "sipa", "license_number": sipa.LicenseNumber, "valid_until": vu,
+			}
+		} else if !errors.Is(errS, pgx.ErrNoRows) {
+			respondInternalError(c, errS)
+			return false
+		} else {
+			out["receiver_license"] = nil
+		}
+	} else {
+		out["receiver_license"] = nil
+	}
+	comp, err := q.ListGoodsReceiptComplianceLines(ctx, r.ID)
+	if err != nil {
+		respondInternalError(c, err)
+		return false
+	}
+	byID := make(map[string]sqlcgen.ListGoodsReceiptComplianceLinesRow, len(comp))
+	for _, cl := range comp {
+		byID[cl.ID.String()] = cl
+	}
+	rendered, _ := out["lines"].([]gin.H)
+	for i, line := range rendered {
+		cl, okC := byID[line["id"].(string)]
+		if !okC {
+			continue
+		}
+		rendered[i]["item_code"] = cl.ItemCode
+		rendered[i]["item_name"] = cl.ItemName
+		rendered[i]["item_kind"] = cl.ItemKind
+		rendered[i]["unit_label"] = cl.UnitLabel
+		rendered[i]["ordered_pack_qty"] = numericOrNil(cl.OrderedPackQty)
+		rendered[i]["ordered_pack_price"] = numericOrNil(cl.OrderedPackPrice)
+		rendered[i]["price_diff"] = numericOrNil(cl.PriceDiff)
+		rendered[i]["inspection_note"] = textOrNil(cl.InspectionNote)
+		rendered[i]["short_shelf_life_reason"] = textOrNil(cl.ShortShelfLifeReason)
+	}
+	return true
+}
+
+// DeleteGoodsReceiptHandler godoc
+// @Summary Delete a draft goods receipt
+// @Tags inventory
+// @Produce json
+// @Security BearerAuth
+// @Param id path string true "Receipt UUID"
+// @Success 200 {object} apiResponse
+// @Failure 409 {object} apiErrorResponse
+// @Router /goods-receipts/{id} [delete]
+func DeleteGoodsReceiptHandler(c *gin.Context) {
+	q := sqlcgen.New(TxFromContext(c))
+	r, ok := loadGoodsReceipt(c, q, c.Param("id"))
+	if !ok {
+		return
+	}
+	// Kontrak (e): hanya draf yang boleh dihapus (baris + serial draf
+	// ter-cascade lewat FK ON DELETE CASCADE / pembersihan serial).
+	rows, err := q.DeleteGoodsReceiptDraft(c.Request.Context(), r.ID)
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	if rows == 0 {
+		c.JSON(http.StatusConflict, gin.H{"error": "INVALID_STATE"})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"data": gin.H{"id": r.ID.String()}, "meta": gin.H{}})
 }
 
 // UpdateGoodsReceiptHandler godoc
@@ -1300,9 +1431,34 @@ func UpdateGoodsReceiptHandler(c *gin.Context) {
 		c.JSON(http.StatusConflict, gin.H{"error": "receipt is not draft"})
 		return
 	}
+	// Merge Patch (RFC 7396, plan P3b kontrak (c)): decode the body twice —
+	// into the full draft request and the raw key set — so omitted keys keep
+	// the stored value and JSON null clears the field. Only note/invoice_no
+	// are clearable; null on any other registered field → 400 fields.<f>.
+	raw, errR := c.GetRawData()
+	if errR != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": errR.Error()})
+		return
+	}
 	var req receiptRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
+	if err := json.Unmarshal(raw, &req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	var rawFields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &rawFields); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	clearable := map[string]bool{"note": true, "invoice_no": true}
+	badFields := map[string]string{}
+	for k, v := range rawFields {
+		if string(v) == "null" && !clearable[k] {
+			badFields[k] = "Tidak dapat dikosongkan"
+		}
+	}
+	if len(badFields) > 0 {
+		respondFieldErrors(c, "validation_failed", badFields)
 		return
 	}
 	if req.RowVersion <= 0 {
@@ -1313,15 +1469,33 @@ func UpdateGoodsReceiptHandler(c *gin.Context) {
 		c.JSON(http.StatusConflict, gin.H{"error": "receipt changed, reload"})
 		return
 	}
+	noteSet := false
+	noteVal := pgText(req.Note)
+	if rawNote, okN := rawFields["note"]; okN {
+		noteSet = true
+		if string(rawNote) == "null" {
+			noteVal = pgtype.Text{}
+		}
+	}
+	invoiceNoSet := false
+	invoiceNoVal := pgText(req.InvoiceNo)
+	if rawInv, okI := rawFields["invoice_no"]; okI {
+		invoiceNoSet = true
+		if string(rawInv) == "null" {
+			invoiceNoVal = pgtype.Text{}
+		}
+	}
 	supplierID, locationID, source, invoiceDate, receivedOn, invoiceDiscount, freight, vatIncluded, vatPercent, po, lines, ok := parseReceiptRequest(c, q, req, r.MerchantID)
 	if !ok {
 		return
 	}
 	updated, err := q.UpdateGoodsReceiptDraft(c.Request.Context(), sqlcgen.UpdateGoodsReceiptDraftParams{
 		SupplierID: supplierID, LocationID: locationID, Source: source,
-		InvoiceNo: pgText(req.InvoiceNo), InvoiceDate: invoiceDate, ReceivedOn: receivedOn,
+		InvoiceNo: invoiceNoVal, InvoiceNoSet: invoiceNoSet,
+		InvoiceDate: invoiceDate, ReceivedOn: receivedOn,
 		InvoiceDiscount: invoiceDiscount, Freight: freight,
-		VatIncluded: vatIncluded, VatPercent: vatPercent, Note: pgText(req.Note),
+		VatIncluded: vatIncluded, VatPercent: vatPercent,
+		Note: noteVal, NoteSet: noteSet,
 		UpdatedBy: AuthUserID(c), ReceiptID: r.ID, ExpectedRowVersion: r.RowVersion,
 	})
 	if err != nil {

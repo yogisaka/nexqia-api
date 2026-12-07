@@ -162,10 +162,15 @@ WHERE id = sqlc.arg('supplier_id')::uuid AND deleted_at IS NULL;
 INSERT INTO inventory.goods_receipt (
     company_id, merchant_id, supplier_id, location_id, source, invoice_no,
     invoice_date, received_on, invoice_discount, freight, vat_included,
-    vat_percent, note, created_by
+    vat_percent, note, created_by, receipt_no
 ) VALUES (
-    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14
+    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15
 ) RETURNING *;
+
+-- Daily numbering mirror of CountPurchaseRequestsSince (pola P3b kontrak (a)).
+-- name: CountGoodsReceiptsSince :one
+SELECT COUNT(*) FROM inventory.goods_receipt
+WHERE merchant_id = $1 AND created_at >= $2;
 
 -- name: GetGoodsReceiptByID :one
 SELECT * FROM inventory.goods_receipt WHERE id = $1;
@@ -176,6 +181,8 @@ WHERE merchant_id = $1
   AND (sqlc.narg('status')::text IS NULL OR status = sqlc.narg('status'))
   AND (sqlc.narg('from_date')::date IS NULL OR received_on >= sqlc.narg('from_date'))
   AND (sqlc.narg('to_date')::date IS NULL OR received_on <= sqlc.narg('to_date'))
+  AND (sqlc.narg('q')::text IS NULL OR COALESCE(invoice_no, '') ILIKE '%' || sqlc.narg('q') || '%'
+       OR receipt_no ILIKE '%' || sqlc.narg('q') || '%')
 ORDER BY received_on DESC, id DESC;
 
 -- name: UpdateGoodsReceiptDraft :one
@@ -183,14 +190,14 @@ UPDATE inventory.goods_receipt g SET
     supplier_id = sqlc.narg('supplier_id')::uuid,
     location_id = sqlc.arg('location_id')::uuid,
     source = sqlc.arg('source')::text,
-    invoice_no = sqlc.narg('invoice_no')::text,
+    invoice_no = CASE WHEN sqlc.arg('invoice_no_set')::bool THEN sqlc.narg('invoice_no')::text ELSE g.invoice_no END,
     invoice_date = sqlc.narg('invoice_date')::date,
     received_on = sqlc.arg('received_on')::date,
     invoice_discount = sqlc.arg('invoice_discount')::numeric,
     freight = sqlc.arg('freight')::numeric,
     vat_included = sqlc.arg('vat_included')::boolean,
     vat_percent = sqlc.arg('vat_percent')::numeric,
-    note = sqlc.narg('note')::text,
+    note = CASE WHEN sqlc.arg('note_set')::bool THEN sqlc.narg('note')::text ELSE g.note END,
     updated_by = sqlc.arg('updated_by')::uuid
 WHERE g.id = sqlc.arg('receipt_id')::uuid
   AND g.status = 'draft'
@@ -732,7 +739,7 @@ WHERE m.merchant_id = $1
   AND (sqlc.narg('source')::text IS NULL OR m.source = sqlc.narg('source'))
   AND (sqlc.narg('from_date')::date IS NULL OR m.move_date >= sqlc.narg('from_date'))
   AND (sqlc.narg('to_date')::date IS NULL OR m.move_date <= sqlc.narg('to_date'))
-ORDER BY m.created_at, m.id
+ORDER BY m.created_at DESC, m.id DESC
 LIMIT sqlc.narg('limit')::int OFFSET sqlc.narg('offset')::int;
 
 -- Filtered move count for the ops-history envelope.
@@ -798,7 +805,8 @@ WHERE g.merchant_id = sqlc.arg('merchant_id')::uuid
   AND (sqlc.narg('supplier_id')::uuid IS NULL OR g.supplier_id = sqlc.narg('supplier_id'))
   AND (sqlc.narg('source')::text IS NULL OR g.source = sqlc.narg('source'))
   AND (sqlc.narg('q')::text IS NULL
-       OR COALESCE(g.invoice_no, '') ILIKE '%' || sqlc.narg('q') || '%')
+       OR COALESCE(g.invoice_no, '') ILIKE '%' || sqlc.narg('q') || '%'
+       OR g.receipt_no ILIKE '%' || sqlc.narg('q') || '%')
   AND (sqlc.narg('from_date')::date IS NULL OR g.received_on >= sqlc.narg('from_date'))
   AND (sqlc.narg('to_date')::date IS NULL OR g.received_on <= sqlc.narg('to_date'))
 ORDER BY g.received_on DESC, g.id DESC
@@ -814,7 +822,8 @@ WHERE g.merchant_id = sqlc.arg('merchant_id')::uuid
   AND (sqlc.narg('supplier_id')::uuid IS NULL OR g.supplier_id = sqlc.narg('supplier_id'))
   AND (sqlc.narg('source')::text IS NULL OR g.source = sqlc.narg('source'))
   AND (sqlc.narg('q')::text IS NULL
-       OR COALESCE(g.invoice_no, '') ILIKE '%' || sqlc.narg('q') || '%')
+       OR COALESCE(g.invoice_no, '') ILIKE '%' || sqlc.narg('q') || '%'
+       OR g.receipt_no ILIKE '%' || sqlc.narg('q') || '%')
   AND (sqlc.narg('from_date')::date IS NULL OR g.received_on >= sqlc.narg('from_date'))
   AND (sqlc.narg('to_date')::date IS NULL OR g.received_on <= sqlc.narg('to_date'));
 
@@ -900,3 +909,92 @@ WHERE loc.merchant_id = $1
   AND (loc.functions @> ARRAY['warehouse']::text[]
        OR loc.functions @> ARRAY['pharmacy']::text[])
 ORDER BY loc.name, loc.id;
+
+-- §gudang P3b (plan 2026-12-06-gudang-p3b-api-kepatuhan Task 2): kolom
+-- dokumen cetak GR, Merge Patch, lampiran, hapus draf.
+
+-- Kontrak (b): detail compliance root — nama lokasi/supplier/petugas +
+-- nomor PO tertaut (NULL bila bukan dari PO).
+-- name: GetGoodsReceiptCompliance :one
+SELECT g.receipt_no,
+       loc.name AS location_name,
+       COALESCE(s.name, '')::text AS supplier_name,
+       COALESCE(pc.full_name, uc.username, '')::text AS created_by_name,
+       COALESCE(pu.full_name, uu.username, '')::text AS posted_by_name,
+       po.po_no
+FROM inventory.goods_receipt g
+JOIN core.location loc ON loc.id = g.location_id
+LEFT JOIN core.supplier s ON s.id = g.supplier_id
+LEFT JOIN core.app_user uc ON uc.id = g.created_by
+LEFT JOIN core.person pc ON pc.id = uc.person_id
+LEFT JOIN core.app_user uu ON uu.id = g.posted_by
+LEFT JOIN core.person pu ON pu.id = uu.person_id
+LEFT JOIN inventory.purchase_order po ON po.id = g.purchase_order_id
+WHERE g.id = sqlc.arg('id')::uuid;
+
+-- Kontrak (b): per-line kolom dokumen; ordered_* / price_diff hanya terisi
+-- bila baris tertaut ke purchase_order_line (LEFT JOIN → NULL selain itu).
+-- name: ListGoodsReceiptComplianceLines :many
+SELECT l.id, i.code AS item_code, i.name AS item_name, i.item_kind AS item_kind,
+       un.name AS unit_label,
+       pol.pack_qty::numeric AS ordered_pack_qty,
+       pol.pack_price::numeric AS ordered_pack_price,
+       (l.pack_price - pol.pack_price)::numeric AS price_diff,
+       l.inspection_note, l.short_shelf_life_reason
+FROM inventory.goods_receipt_line l
+JOIN inventory.item i ON i.id = l.item_id
+JOIN inventory.item_unit iu ON iu.id = l.item_unit_id
+JOIN inventory.unit un ON un.id = iu.unit_id
+LEFT JOIN inventory.purchase_order_line pol ON pol.id = l.purchase_order_line_id
+WHERE l.receipt_id = sqlc.arg('receipt_id')::uuid
+ORDER BY l.sort_order, l.id;
+
+-- SIPA AKTIF milik satu user (kontrak (b): receiver_license petugas penerima;
+-- validitas dicek pada tanggal server DB — KEPUTUSAN plan).
+-- name: GetActiveSipaByUser :one
+SELECT license_number, valid_until FROM core.staff_credential
+WHERE user_id = sqlc.arg(user_id)::uuid AND credential_kind = 'sipa'
+  AND deleted_at IS NULL AND (valid_until IS NULL OR valid_until >= CURRENT_DATE)
+LIMIT 1;
+
+-- Kontrak (e): hapus draf GR (baris + lot draf ter-cascade; hanya status
+-- draft yang terhapus → rows 0 berarti bukan draft).
+-- name: DeleteGoodsReceiptDraft :execrows
+DELETE FROM inventory.goods_receipt
+WHERE id = sqlc.arg('id')::uuid AND status = 'draft';
+
+-- Kontrak (d): lampiran dokumen penerimaan (media_link owner_table
+-- 'goods_receipt', purpose 'receipt_doc').
+-- name: ListGoodsReceiptAttachments :many
+SELECT ml.media_id, m.original_filename AS file_name, m.mime_type AS mime,
+       m.size_bytes AS size,
+       COALESCE(p.full_name, u.username, '')::text AS uploaded_by_name,
+       ml.created_at
+FROM core.media_link ml
+JOIN core.media m ON m.id = ml.media_id
+LEFT JOIN core.app_user u ON u.id = m.uploaded_by
+LEFT JOIN core.person p ON p.id = u.person_id
+WHERE ml.owner_table = 'goods_receipt'
+  AND ml.owner_id = sqlc.arg('owner_id')::uuid
+  AND ml.purpose = 'receipt_doc'
+  AND ml.deleted_at IS NULL AND m.deleted_at IS NULL
+ORDER BY ml.created_at, ml.media_id;
+
+-- Satu lampiran GR (izin hapus: dokumen draf ATAU pengunggah = pengguna).
+-- name: GetGoodsReceiptAttachment :one
+SELECT ml.id, ml.media_id, m.uploaded_by
+FROM core.media_link ml
+JOIN core.media m ON m.id = ml.media_id
+WHERE ml.owner_table = 'goods_receipt'
+  AND ml.owner_id = sqlc.arg('owner_id')::uuid
+  AND ml.purpose = 'receipt_doc'
+  AND ml.media_id = sqlc.arg('media_id')::uuid
+  AND ml.deleted_at IS NULL;
+
+-- Kontrak (d): hard delete media_link — UNIQUE(media_id, owner_table,
+-- owner_id, purpose) penuh memaksa hard delete agar unggah ulang file sama
+-- (dedup checksum) tidak bentrok; objek core.media dibiarkan (dedup bersama).
+-- name: DeleteGoodsReceiptAttachment :execrows
+DELETE FROM core.media_link
+WHERE owner_table = 'goods_receipt' AND owner_id = sqlc.arg('owner_id')::uuid
+  AND purpose = 'receipt_doc' AND media_id = sqlc.arg('media_id')::uuid;
