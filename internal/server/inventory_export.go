@@ -8,6 +8,8 @@ package server
 import (
 	"encoding/csv"
 	"fmt"
+	"math/big"
+	"net/http"
 	"strconv"
 	"strings"
 	"time"
@@ -50,6 +52,496 @@ func writeInventoryCSV(c *gin.Context, filename string, rows [][]string) {
 		_ = w.Write(row)
 	}
 	w.Flush()
+}
+
+// writeInventoryCSVWithHeader streams an explicit header + rows as text/csv
+// with an attachment filename, the X-Rows-Count response header (data rows
+// only, without the CSV header line — consumed by the FE export toast, spec
+// §6K) and flushes the writer. Shared by every gudang export endpoint.
+func writeInventoryCSVWithHeader(c *gin.Context, filename string, header []string, rows [][]string) {
+	c.Header("Content-Type", "text/csv; charset=utf-8")
+	c.Header("Content-Disposition", fmt.Sprintf("attachment; filename=%q", filename))
+	c.Header("X-Rows-Count", strconv.Itoa(len(rows)))
+	w := csv.NewWriter(c.Writer)
+	_ = w.Write(header)
+	for _, row := range rows {
+		_ = w.Write(row)
+	}
+	w.Flush()
+}
+
+// csvText renders a dateText()/textOrNil() value as a plain CSV string
+// (nil → string kosong).
+func csvText(v any) string {
+	if s, ok := v.(string); ok {
+		return s
+	}
+	return ""
+}
+
+// csvDate renders an optional date as YYYY-MM-DD ("" when NULL) — the export
+// contract column format.
+func csvDate(d pgtype.Date) string {
+	if !d.Valid {
+		return ""
+	}
+	return d.Time.Format("2006-01-02")
+}
+
+// §5.2 spec r4 — gudang export endpoints. Data = the paired Plan 1a list
+// query called ONCE with a NULL limit (sqlc narg → Postgres LIMIT NULL =
+// unbounded), streamed row by row (NFR-GM-01); permission = the paired list
+// endpoint's permission (saldo/kartu stok/penerimaan/retur/pemusnahan all
+// PermStockView) with AccessLog as the additional audit trail.
+
+// RegisterInventoryExportRoutes wires the gudang export endpoints; dipanggil
+// dari server.go (satu baris).
+func RegisterInventoryExportRoutes(rg *gin.RouterGroup) {
+	rg.GET("/merchants/:id/stock/export.csv",
+		AccessLog("inventory_stock", "export", "view"), ExportStockOnHandCSVHandler)
+	rg.GET("/merchants/:id/goods-receipts/export.csv",
+		AccessLog("inventory_goods_receipts", "export", "view"), ExportGoodsReceiptsCSVHandler)
+	rg.GET("/merchants/:id/stock-card/export.csv",
+		AccessLog("inventory_stock_card", "export", "view"), ExportStockCardCSVHandler)
+	rg.GET("/merchants/:id/supplier-returns/export.csv",
+		AccessLog("inventory_supplier_returns", "export", "view"), ExportSupplierReturnsCSVHandler)
+	rg.GET("/merchants/:id/destructions/export.csv",
+		AccessLog("inventory_destructions", "export", "view"), ExportDestructionsCSVHandler)
+}
+
+// stockExportCSVHeader is EXACTLY the opening-balance import template header.
+var stockExportCSVHeader = []string{
+	"item_code", "location_code", "batch_no", "exp_date", "qty",
+	"unit_code", "source", "unit_cost", "serials",
+}
+
+// ExportStockOnHandCSVHandler godoc
+// @Summary Export stock on hand as CSV (opening-balance template columns)
+// @Tags inventory
+// @Produce text/csv
+// @Security BearerAuth
+// @Param id path string true "Merchant UUID"
+// @Success 200 {string} string
+// @Failure 403 {object} apiErrorResponse
+// @Router /merchants/{id}/stock/export.csv [get]
+func ExportStockOnHandCSVHandler(c *gin.Context) {
+	merchantID, ok := parseUUID(c.Param("id"))
+	if !ok {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid id"})
+		return
+	}
+	if !RequirePermissionForMerchant(c, PermStockView, merchantID) {
+		return
+	}
+	q := sqlcgen.New(TxFromContext(c))
+	var f stockOnHandFilter
+	f.MerchantID = merchantID
+	if !parseStockOnHandPagedParams(c, &f) {
+		return
+	}
+	_, ed30, edM1, edM2, okDay := stockOnHandBucketDates(c, q, merchantID)
+	if !okDay {
+		return
+	}
+	// Serial numbers grouped per lot ONCE (in_stock only): the serials column
+	// is "|" joined when the item tracks serials, "" otherwise.
+	serials, errSer := q.ListSerials(c.Request.Context(), sqlcgen.ListSerialsParams{MerchantID: merchantID})
+	if errSer != nil {
+		respondInternalError(c, errSer)
+		return
+	}
+	serialsByLot := map[string][]string{}
+	for _, s := range serials {
+		if s.Status != "in_stock" || !s.LotID.Valid {
+			continue
+		}
+		serialsByLot[s.LotID.String()] = append(serialsByLot[s.LotID.String()], s.SerialNo)
+	}
+	rows, err := q.ListStockOnHandPaged(c.Request.Context(), sqlcgen.ListStockOnHandPagedParams{
+		MerchantID:    f.MerchantID,
+		Q:             f.Q,
+		ItemID:        f.ItemID,
+		LocationID:    f.LocationID,
+		Source:        f.Source,
+		Status:        f.Status,
+		DrugClass:     f.DrugClass,
+		FlagOot:       f.FlagOot,
+		FlagHighAlert: f.FlagHighAlert,
+		FlagLasa:      f.FlagLasa,
+		Chip:          f.Chip,
+		ChipDateEd30:  ed30,
+		ChipDateEdM1:  edM1,
+		ChipDateEdM2:  edM2,
+		Offset:        pgtype.Int4{},
+		Limit:         pgtype.Int4{}, // NULL → unbounded (LIMIT NULL)
+	})
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	data := make([][]string, 0, len(rows))
+	for _, r := range rows {
+		data = append(data, []string{
+			r.ItemCode, r.LocationCode, r.BatchNo, csvDate(r.ExpiryDate),
+			numericExact(r.QtyOnHand), textOrNilString(r.UnitCode), r.Source,
+			numericExact(r.UnitCost), strings.Join(serialsByLot[r.LotID.String()], "|"),
+		})
+	}
+	loc, errLoc := merchantLocation(c.Request.Context(), q, merchantID)
+	if errLoc != nil {
+		respondInternalError(c, errLoc)
+		return
+	}
+	writeInventoryCSVWithHeader(c, csvFilename("saldo-stok", time.Now().In(loc)), stockExportCSVHeader, data)
+}
+
+// goodsReceiptsExportCSVHeader lists one column per goods receipt (§5.2).
+var goodsReceiptsExportCSVHeader = []string{
+	"receipt_no", "received_on", "supplier_name", "source", "location_name",
+	"line_count", "total_value", "status", "note",
+}
+
+// ExportGoodsReceiptsCSVHandler godoc
+// @Summary Export goods receipts as CSV
+// @Tags inventory
+// @Produce text/csv
+// @Security BearerAuth
+// @Param id path string true "Merchant UUID"
+// @Success 200 {string} string
+// @Failure 403 {object} apiErrorResponse
+// @Router /merchants/{id}/goods-receipts/export.csv [get]
+func ExportGoodsReceiptsCSVHandler(c *gin.Context) {
+	merchantID, ok := parseUUID(c.Param("id"))
+	if !ok {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid id"})
+		return
+	}
+	if !RequirePermissionForMerchant(c, PermStockView, merchantID) {
+		return
+	}
+	// Filters identical to goodsReceiptsPaged (§5.1 list).
+	filters := sqlcgen.CountGoodsReceiptsParams{MerchantID: merchantID}
+	if v := c.Query("status"); v != "" {
+		filters.Status = pgtype.Text{String: v, Valid: true}
+	}
+	if v := c.Query("supplier_id"); v != "" {
+		id, okS := parseUUID(v)
+		if !okS {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "INVALID_PARAM"})
+			return
+		}
+		filters.SupplierID = id
+	}
+	filters.Source = nargQueryText(c, "source")
+	filters.Q = nargQueryText(c, "q")
+	from, okF := optionalQueryDate(c, "date_from")
+	if !okF {
+		return
+	}
+	filters.FromDate = from
+	to, okT := optionalQueryDate(c, "date_to")
+	if !okT {
+		return
+	}
+	filters.ToDate = to
+	q := sqlcgen.New(TxFromContext(c))
+	rows, err := q.ListGoodsReceiptsPaged(c.Request.Context(), sqlcgen.ListGoodsReceiptsPagedParams{
+		MerchantID: filters.MerchantID,
+		Status:     filters.Status,
+		SupplierID: filters.SupplierID,
+		Source:     filters.Source,
+		Q:          filters.Q,
+		FromDate:   filters.FromDate,
+		ToDate:     filters.ToDate,
+		Offset:     pgtype.Int4{},
+		Limit:      pgtype.Int4{},
+	})
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	data := make([][]string, 0, len(rows))
+	for _, r := range rows {
+		det, errD := q.GetGoodsReceiptCompliance(c.Request.Context(), r.ID)
+		if errD != nil {
+			respondInternalError(c, errD)
+			return
+		}
+		lines, errL := q.ListGoodsReceiptLines(c.Request.Context(), r.ID)
+		if errL != nil {
+			respondInternalError(c, errL)
+			return
+		}
+		total := new(big.Rat)
+		for _, l := range lines {
+			total.Add(total, new(big.Rat).Mul(
+				ratFromString(numericExact(l.BaseQty)),
+				ratFromString(numericExact(l.UnitCost))))
+		}
+		data = append(data, []string{
+			r.ReceiptNo, csvDate(r.ReceivedOn), det.SupplierName, r.Source,
+			det.LocationName, strconv.Itoa(len(lines)), total.FloatString(2),
+			r.Status, textOrNilString(r.Note),
+		})
+	}
+	loc, errLoc := merchantLocation(c.Request.Context(), q, merchantID)
+	if errLoc != nil {
+		respondInternalError(c, errLoc)
+		return
+	}
+	writeInventoryCSVWithHeader(c, csvFilename("penerimaan-barang", time.Now().In(loc)), goodsReceiptsExportCSVHeader, data)
+}
+
+// stockCardExportCSVHeader lists one column per stock card move (§5.2).
+var stockCardExportCSVHeader = []string{
+	"move_date", "move_type", "doc_no", "counterpart_location_name",
+	"quantity_in", "quantity_out", "balance", "batch_no", "exp_date",
+	"created_by_name", "reason",
+}
+
+// ExportStockCardCSVHandler godoc
+// @Summary Export stock card moves as CSV (item_id required)
+// @Tags inventory
+// @Produce text/csv
+// @Security BearerAuth
+// @Param id path string true "Merchant UUID"
+// @Param item_id query string true "Item UUID"
+// @Success 200 {string} string
+// @Failure 403 {object} apiErrorResponse
+// @Router /merchants/{id}/stock-card/export.csv [get]
+func ExportStockCardCSVHandler(c *gin.Context) {
+	merchantID, ok := parseUUID(c.Param("id"))
+	if !ok {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid id"})
+		return
+	}
+	if !RequirePermissionForMerchant(c, PermStockView, merchantID) {
+		return
+	}
+	rawItem := c.Query("item_id")
+	if rawItem == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "INVALID_PARAM"})
+		return
+	}
+	itemID, okI := parseUUID(rawItem)
+	if !okI {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "INVALID_PARAM"})
+		return
+	}
+	locID, okL := optionalQueryUUID(c, "location_id")
+	if !okL {
+		return
+	}
+	fromDate, okF := optionalQueryDate(c, "date_from")
+	if !okF {
+		return
+	}
+	toDate, okT := optionalQueryDate(c, "date_to")
+	if !okT {
+		return
+	}
+	source := nargQueryText(c, "source")
+	q := sqlcgen.New(TxFromContext(c))
+	opening, err := q.SumStockCardOpening(c.Request.Context(), sqlcgen.SumStockCardOpeningParams{
+		MerchantID: merchantID,
+		ItemID:     itemID,
+		LocationID: locID,
+		FromDate:   fromDate,
+		ToDate:     toDate,
+	})
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	moves, errM := q.ListStockCardMovesPaged(c.Request.Context(), sqlcgen.ListStockCardMovesPagedParams{
+		MerchantID: merchantID,
+		ItemID:     itemID,
+		LocationID: locID,
+		FromDate:   fromDate,
+		ToDate:     toDate,
+		Source:     source,
+		Offset:     pgtype.Int4{},
+		Limit:      pgtype.Int4{},
+	})
+	if errM != nil {
+		respondInternalError(c, errM)
+		return
+	}
+	balance := ratFromString(numericExact(opening))
+	data := make([][]string, 0, len(moves))
+	for _, m := range moves {
+		qty := ratFromString(numericExact(m.Quantity))
+		in, out := "", ""
+		switch qty.Sign() {
+		case 1:
+			in = qty.FloatString(3)
+		case -1:
+			out = new(big.Rat).Neg(qty).FloatString(3)
+		}
+		balance.Add(balance, qty)
+		// doc_no = the referenced document id when the move carries a ref
+		// (desain baru — tidak ada konvensi doc_no di repo).
+		docNo := ""
+		if m.RefType.Valid && m.RefID.Valid {
+			docNo = m.RefID.String()
+		}
+		data = append(data, []string{
+			csvText(dateText(m.MoveDate)), m.MoveType, docNo,
+			m.CounterpartLocationName, in, out, balance.FloatString(3),
+			m.BatchNo, csvDate(m.ExpiryDate), m.CreatedByName,
+			textOrNilString(m.Reason),
+		})
+	}
+	loc, errLoc := merchantLocation(c.Request.Context(), q, merchantID)
+	if errLoc != nil {
+		respondInternalError(c, errLoc)
+		return
+	}
+	writeInventoryCSVWithHeader(c, csvFilename("kartu-stok", time.Now().In(loc)), stockCardExportCSVHeader, data)
+}
+
+// supplierReturnsExportCSVHeader lists one column per supplier return (§5.2).
+var supplierReturnsExportCSVHeader = []string{
+	"return_no", "created_on", "supplier_name", "status", "line_count",
+	"total_value", "note",
+}
+
+// ExportSupplierReturnsCSVHandler godoc
+// @Summary Export supplier returns as CSV
+// @Tags inventory
+// @Produce text/csv
+// @Security BearerAuth
+// @Param id path string true "Merchant UUID"
+// @Success 200 {string} string
+// @Failure 403 {object} apiErrorResponse
+// @Router /merchants/{id}/supplier-returns/export.csv [get]
+func ExportSupplierReturnsCSVHandler(c *gin.Context) {
+	merchantID, ok := parseUUID(c.Param("id"))
+	if !ok {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid id"})
+		return
+	}
+	if !RequirePermissionForMerchant(c, PermStockView, merchantID) {
+		return
+	}
+	// Filters identical to the paged supplier-return list (§5.1).
+	status := nargQueryText(c, "status")
+	qs := nargQueryText(c, "q")
+	src := nargQueryText(c, "source")
+	q := sqlcgen.New(TxFromContext(c))
+	loc, errLoc := merchantLocation(c.Request.Context(), q, merchantID)
+	if errLoc != nil {
+		respondInternalError(c, errLoc)
+		return
+	}
+	rows, err := q.ListSupplierReturnsPaged(c.Request.Context(), sqlcgen.ListSupplierReturnsPagedParams{
+		MerchantID: merchantID,
+		Status:     status,
+		Q:          qs,
+		Source:     src,
+		Offset:     pgtype.Int4{},
+		Limit:      pgtype.Int4{},
+	})
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	data := make([][]string, 0, len(rows))
+	for _, r := range rows {
+		supplierName := ""
+		if r.SupplierID.Valid {
+			sup, errS := q.GetSupplierByID(c.Request.Context(), r.SupplierID)
+			if errS != nil {
+				respondInternalError(c, errS)
+				return
+			}
+			supplierName = sup.Name
+		}
+		lines, errL := q.ListSupplierReturnLines(c.Request.Context(), r.ID)
+		if errL != nil {
+			respondInternalError(c, errL)
+			return
+		}
+		total := new(big.Rat)
+		for _, l := range lines {
+			total.Add(total, new(big.Rat).Mul(
+				ratFromString(numericExact(l.BaseQty)),
+				ratFromString(numericExact(l.UnitCost))))
+		}
+		createdOn := ""
+		if r.CreatedAt.Valid {
+			createdOn = r.CreatedAt.Time.In(loc).Format("2006-01-02")
+		}
+		data = append(data, []string{
+			r.ReturnNo, createdOn, supplierName, r.Status,
+			strconv.Itoa(len(lines)), total.FloatString(2), textOrNilString(r.Note),
+		})
+	}
+	writeInventoryCSVWithHeader(c, csvFilename("retur-supplier", time.Now().In(loc)), supplierReturnsExportCSVHeader, data)
+}
+
+// destructionsExportCSVHeader lists one column per destruction (§5.2).
+var destructionsExportCSVHeader = []string{
+	"destruction_no", "occurred_on", "location_name", "method", "status", "note",
+}
+
+// ExportDestructionsCSVHandler godoc
+// @Summary Export destructions as CSV
+// @Tags inventory
+// @Produce text/csv
+// @Security BearerAuth
+// @Param id path string true "Merchant UUID"
+// @Success 200 {string} string
+// @Failure 403 {object} apiErrorResponse
+// @Router /merchants/{id}/destructions/export.csv [get]
+func ExportDestructionsCSVHandler(c *gin.Context) {
+	merchantID, ok := parseUUID(c.Param("id"))
+	if !ok {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid id"})
+		return
+	}
+	if !RequirePermissionForMerchant(c, PermStockView, merchantID) {
+		return
+	}
+	// Filters identical to the paged destruction list (§5.1).
+	status := nargQueryText(c, "status")
+	qs := nargQueryText(c, "q")
+	src := nargQueryText(c, "source")
+	q := sqlcgen.New(TxFromContext(c))
+	loc, errLoc := merchantLocation(c.Request.Context(), q, merchantID)
+	if errLoc != nil {
+		respondInternalError(c, errLoc)
+		return
+	}
+	rows, err := q.ListDestructionsPaged(c.Request.Context(), sqlcgen.ListDestructionsPagedParams{
+		MerchantID: merchantID,
+		Status:     status,
+		Q:          qs,
+		Source:     src,
+		Offset:     pgtype.Int4{},
+		Limit:      pgtype.Int4{},
+	})
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	data := make([][]string, 0, len(rows))
+	for _, d := range rows {
+		locationName := ""
+		if d.LocationID.Valid {
+			l, errL := q.GetLocationByID(c.Request.Context(), d.LocationID)
+			if errL != nil {
+				respondInternalError(c, errL)
+				return
+			}
+			locationName = l.Name
+		}
+		data = append(data, []string{
+			d.DestructionNo, csvDate(d.OccurredOn), locationName, d.Method,
+			d.Status, textOrNilString(d.Note),
+		})
+	}
+	writeInventoryCSVWithHeader(c, csvFilename("pemusnahan", time.Now().In(loc)), destructionsExportCSVHeader, data)
 }
 
 // textOrNilString renders an optional text as a plain CSV string
