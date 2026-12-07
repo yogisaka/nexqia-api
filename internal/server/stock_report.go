@@ -437,6 +437,60 @@ func stockOnHandPaged(c *gin.Context, merchantID pgtype.UUID) {
 
 // §4.6 stock card.
 
+// stockCardRootJSON renders the shared card root (both shapes): the r4
+// master-data keys on top of item_id / opening_balance / moves.
+func stockCardRootJSON(itemID pgtype.UUID, item sqlcgen.InventoryItem, unitCode, locationName any, opening pgtype.Numeric, moves []gin.H) gin.H {
+	return gin.H{
+		"item_id":         itemID.String(),
+		"item_code":       item.Code,
+		"item_name":       item.Name,
+		"unit_code":       unitCode,
+		"location_name":   locationName,
+		"drug_class":      textOrNil(item.DrugClass),
+		"is_high_alert":   item.IsHighAlert,
+		"is_lasa":         item.IsLasa,
+		"opening_balance": numericExact(opening),
+		"moves":           moves,
+	}
+}
+
+// stockCardMoveJSON renders one card move with the r4 columns; balance is
+// the running total (accumulated by the caller in move order).
+func stockCardMoveJSON(m sqlcgen.ListStockCardMovesPagedRow, balance *big.Rat) gin.H {
+	balance.Add(balance, ratFromString(numericExact(m.Quantity)))
+	// COALESCE(p.full_name, u.username) arrives as "" when the move has no
+	// author; counterpart_location_name is "" outside transfer pairs.
+	var createdByName, counterpartName any
+	if m.CreatedByName != "" {
+		createdByName = m.CreatedByName
+	}
+	if m.CounterpartLocationName != "" {
+		counterpartName = m.CounterpartLocationName
+	}
+	return gin.H{
+		"id":                        m.ID.String(),
+		"move_date":                 dateText(m.MoveDate),
+		"created_at":                tsOrNil(m.CreatedAt),
+		"move_type":                 m.MoveType,
+		"location_id":               m.LocationID.String(),
+		"location_name":             m.LocationName,
+		"lot_id":                    m.LotID.String(),
+		"batch_no":                  m.BatchNo,
+		"expiry_date":               dateOrNil(m.ExpiryDate),
+		"source":                    m.Source,
+		"status":                    m.Status,
+		"quantity":                  numericExact(m.Quantity),
+		"unit_code":                 textOrNil(m.UnitCode),
+		"unit_cost":                 numericExact(m.UnitCost),
+		"ref_type":                  textOrNil(m.RefType),
+		"ref_id":                    uuidOrNil(m.RefID),
+		"reason":                    textOrNil(m.Reason),
+		"created_by_name":           createdByName,
+		"counterpart_location_name": counterpartName,
+		"balance":                   balance.FloatString(3),
+	}
+}
+
 // StockCardHandler godoc
 // @Summary Stock card: opening balance plus moves with a running balance
 // @Tags inventory
@@ -445,8 +499,13 @@ func stockOnHandPaged(c *gin.Context, merchantID pgtype.UUID) {
 // @Param id path string true "Merchant UUID"
 // @Param item_id query string true "Item UUID"
 // @Param location_id query string false "Filter by location UUID"
-// @Param from query string false "YYYY-MM-DD inclusive"
-// @Param to query string false "YYYY-MM-DD inclusive"
+// @Param source query string false "Balance source filter (envelope mode)"
+// @Param date_from query string false "YYYY-MM-DD inclusive (envelope mode)"
+// @Param date_to query string false "YYYY-MM-DD inclusive (envelope mode)"
+// @Param from query string false "YYYY-MM-DD inclusive (legacy shape)"
+// @Param to query string false "YYYY-MM-DD inclusive (legacy shape)"
+// @Param limit query int false "Page size (envelope mode; fallback default 20)"
+// @Param offset query int false "Page offset (envelope mode)"
 // @Success 200 {object} apiResponse
 // @Failure 400 {object} apiErrorResponse
 // @Router /merchants/{id}/stock-card [get]
@@ -459,12 +518,56 @@ func StockCardHandler(c *gin.Context) {
 	if !RequirePermissionForMerchant(c, PermStockView, merchantID) {
 		return
 	}
+	// item_id is required in both shapes; a missing or malformed value is
+	// 400 INVALID_PARAM (plan 2026-12-05-gudang-p1a-api-list-stok Task 2 a).
 	rawItem := c.Query("item_id")
-	itemID, okI := parseUUID(rawItem)
-	if !okI {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid item_id"})
+	if rawItem == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "INVALID_PARAM"})
 		return
 	}
+	itemID, okI := parseUUID(rawItem)
+	if !okI {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "INVALID_PARAM"})
+		return
+	}
+	q := sqlcgen.New(TxFromContext(c))
+	item, err := q.GetInventoryItemByID(c.Request.Context(), itemID)
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	unitCode, errUnit := q.GetItemUnitCode(c.Request.Context(), itemID)
+	if errUnit != nil {
+		respondInternalError(c, errUnit)
+		return
+	}
+	// Root location_name follows the location filter (null when unfiltered).
+	var locationName any
+	if c.Query("location_id") != "" {
+		locID, okL := parseUUID(c.Query("location_id"))
+		if !okL {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "INVALID_PARAM"})
+			return
+		}
+		loc, errLoc := q.GetLocationByID(c.Request.Context(), locID)
+		if errLoc != nil {
+			respondInternalError(c, errLoc)
+			return
+		}
+		locationName = loc.Name
+	}
+	// Dual-shape: no limit/offset → the legacy response, byte-compatible
+	// (additive-only rollout; the new r4 keys are additive).
+	if c.Query("limit") == "" && c.Query("offset") == "" {
+		legacyCard(c, q, merchantID, itemID, item, textOrNil(unitCode), locationName)
+		return
+	}
+	pagedCard(c, q, merchantID, itemID, item, textOrNil(unitCode), locationName)
+}
+
+// legacyCard serves the pre-r4 card shape (data object, empty meta) with the
+// legacy from/to date params; stock_report_test.go asserts the old keys.
+func legacyCard(c *gin.Context, q *sqlcgen.Queries, merchantID, itemID pgtype.UUID, item sqlcgen.InventoryItem, unitCode, locationName any) {
 	locID, okL := optionalQueryUUID(c, "location_id")
 	if !okL {
 		return
@@ -477,7 +580,6 @@ func StockCardHandler(c *gin.Context) {
 	if !okT {
 		return
 	}
-	q := sqlcgen.New(TxFromContext(c))
 	opening, err := q.SumStockCardOpening(c.Request.Context(), sqlcgen.SumStockCardOpeningParams{
 		MerchantID: merchantID,
 		ItemID:     itemID,
@@ -503,31 +605,78 @@ func StockCardHandler(c *gin.Context) {
 	balance := ratFromString(numericExact(opening))
 	out := make([]gin.H, 0, len(moves))
 	for _, m := range moves {
-		balance.Add(balance, ratFromString(numericExact(m.Quantity)))
-		out = append(out, gin.H{
-			"id":          m.ID.String(),
-			"move_date":   dateText(m.MoveDate),
-			"created_at":  tsOrNil(m.CreatedAt),
-			"move_type":   m.MoveType,
-			"location_id": m.LocationID.String(),
-			"lot_id":      m.LotID.String(),
-			"batch_no":    m.BatchNo,
-			"expiry_date": dateOrNil(m.ExpiryDate),
-			"source":      m.Source,
-			"status":      m.Status,
-			"quantity":    numericExact(m.Quantity),
-			"unit_cost":   numericExact(m.UnitCost),
-			"ref_type":    textOrNil(m.RefType),
-			"ref_id":      uuidOrNil(m.RefID),
-			"reason":      textOrNil(m.Reason),
-			"balance":     balance.FloatString(3),
-		})
+		out = append(out, stockCardMoveJSON(sqlcgen.ListStockCardMovesPagedRow(m), balance))
 	}
-	c.JSON(http.StatusOK, gin.H{"data": gin.H{
-		"item_id":         itemID.String(),
-		"opening_balance": numericExact(opening),
-		"moves":           out,
-	}, "meta": gin.H{}})
+	c.JSON(http.StatusOK, gin.H{"data": stockCardRootJSON(itemID, item, unitCode, locationName, opening, out), "meta": gin.H{}})
+}
+
+// pagedCard serves the envelope mode: the same data object plus
+// meta:{limit,offset,total} (total = jumlah gerakan terfilter); pagination
+// applies to moves only and the opening balance stays un-paged.
+func pagedCard(c *gin.Context, q *sqlcgen.Queries, merchantID, itemID pgtype.UUID, item sqlcgen.InventoryItem, unitCode, locationName any) {
+	limit, offset := paginationParamsDefault(c, 20)
+	locID, okL := optionalQueryUUID(c, "location_id")
+	if !okL {
+		return
+	}
+	fromDate, okF := optionalQueryDate(c, "date_from")
+	if !okF {
+		return
+	}
+	toDate, okT := optionalQueryDate(c, "date_to")
+	if !okT {
+		return
+	}
+	source := nargQueryText(c, "source")
+	filters := sqlcgen.CountStockCardMovesParams{
+		MerchantID: merchantID,
+		ItemID:     itemID,
+		LocationID: locID,
+		FromDate:   fromDate,
+		ToDate:     toDate,
+		Source:     source,
+	}
+	opening, err := q.SumStockCardOpening(c.Request.Context(), sqlcgen.SumStockCardOpeningParams{
+		MerchantID: merchantID,
+		ItemID:     itemID,
+		LocationID: locID,
+		FromDate:   fromDate,
+		ToDate:     toDate,
+	})
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	moves, err := q.ListStockCardMovesPaged(c.Request.Context(), sqlcgen.ListStockCardMovesPagedParams{
+		MerchantID: filters.MerchantID,
+		ItemID:     filters.ItemID,
+		LocationID: filters.LocationID,
+		FromDate:   filters.FromDate,
+		ToDate:     filters.ToDate,
+		Source:     filters.Source,
+		Limit:      pgtype.Int4{Int32: limit, Valid: true},
+		Offset:     pgtype.Int4{Int32: offset, Valid: true},
+	})
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	total, err := q.CountStockCardMoves(c.Request.Context(), filters)
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	// Running balance restarts from the opening balance on each page (contract
+	// silent; page-order accumulation like the legacy shape).
+	balance := ratFromString(numericExact(opening))
+	out := make([]gin.H, 0, len(moves))
+	for _, m := range moves {
+		out = append(out, stockCardMoveJSON(m, balance))
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"data": stockCardRootJSON(itemID, item, unitCode, locationName, opening, out),
+		"meta": gin.H{"limit": limit, "offset": offset, "total": total},
+	})
 }
 
 // §4.6 near-expiry buckets.

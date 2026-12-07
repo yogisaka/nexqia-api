@@ -494,17 +494,258 @@ WHERE m.merchant_id = $1 AND m.item_id = $2
   AND m.move_date < sqlc.narg('from_date')
   AND (sqlc.narg('to_date')::date IS NULL OR m.move_date <= sqlc.narg('to_date'));
 
+-- Stock card moves (plan 2026-12-05-gudang-p1a-api-list-stok Task 2 (a)):
+-- the legacy query extended ADDITIVELY with the r4 columns
+-- created_by_name / location_name / unit_code / counterpart_location_name;
+-- filters and ordering are unchanged. counterpart_location_name is filled
+-- only for transfer_out/transfer_in moves (the paired move shares
+-- ref_type='transfer' and ref_id).
 -- name: ListStockCardMoves :many
 SELECT m.id, m.move_date, m.created_at, m.move_type, m.location_id, m.lot_id,
        m.source, m.status, m.quantity, m.unit_cost, m.ref_type, m.ref_id, m.reason,
-       l.batch_no, l.expiry_date
+       l.batch_no, l.expiry_date,
+       loc.name AS location_name,
+       COALESCE(p.full_name, u.username, '')::text AS created_by_name,
+       un.code AS unit_code,
+       COALESCE(cp.counterpart_location_name, '')::text AS counterpart_location_name
 FROM inventory.stock_move m
 JOIN inventory.lot l ON l.id = m.lot_id
+JOIN inventory.item i ON i.id = m.item_id
+JOIN core.location loc ON loc.id = m.location_id
+LEFT JOIN core.app_user u ON u.id = m.created_by
+LEFT JOIN core.person p ON p.id = u.person_id
+LEFT JOIN inventory.unit un ON un.id = i.base_unit_id
+LEFT JOIN LATERAL (
+    SELECT loc2.name AS counterpart_location_name
+    FROM inventory.stock_move m2
+    JOIN core.location loc2 ON loc2.id = m2.location_id
+    WHERE m2.ref_type = 'transfer' AND m2.ref_id = m.ref_id AND m2.id <> m.id
+    LIMIT 1
+) cp ON m.move_type IN ('transfer_out', 'transfer_in')
 WHERE m.merchant_id = $1 AND m.item_id = $2
   AND (sqlc.narg('location_id')::uuid IS NULL OR m.location_id = sqlc.narg('location_id'))
   AND (sqlc.narg('from_date')::date IS NULL OR m.move_date >= sqlc.narg('from_date'))
   AND (sqlc.narg('to_date')::date IS NULL OR m.move_date <= sqlc.narg('to_date'))
 ORDER BY m.move_date, m.created_at, m.id;
+
+-- Paged card moves for the envelope mode (same filters as above plus the
+-- source filter; pagination on moves only — the opening balance stays the
+-- un-paged SumStockCardOpening).
+-- name: ListStockCardMovesPaged :many
+SELECT m.id, m.move_date, m.created_at, m.move_type, m.location_id, m.lot_id,
+       m.source, m.status, m.quantity, m.unit_cost, m.ref_type, m.ref_id, m.reason,
+       l.batch_no, l.expiry_date,
+       loc.name AS location_name,
+       COALESCE(p.full_name, u.username, '')::text AS created_by_name,
+       un.code AS unit_code,
+       COALESCE(cp.counterpart_location_name, '')::text AS counterpart_location_name
+FROM inventory.stock_move m
+JOIN inventory.lot l ON l.id = m.lot_id
+JOIN inventory.item i ON i.id = m.item_id
+JOIN core.location loc ON loc.id = m.location_id
+LEFT JOIN core.app_user u ON u.id = m.created_by
+LEFT JOIN core.person p ON p.id = u.person_id
+LEFT JOIN inventory.unit un ON un.id = i.base_unit_id
+LEFT JOIN LATERAL (
+    SELECT loc2.name AS counterpart_location_name
+    FROM inventory.stock_move m2
+    JOIN core.location loc2 ON loc2.id = m2.location_id
+    WHERE m2.ref_type = 'transfer' AND m2.ref_id = m.ref_id AND m2.id <> m.id
+    LIMIT 1
+) cp ON m.move_type IN ('transfer_out', 'transfer_in')
+WHERE m.merchant_id = $1 AND m.item_id = $2
+  AND (sqlc.narg('location_id')::uuid IS NULL OR m.location_id = sqlc.narg('location_id'))
+  AND (sqlc.narg('from_date')::date IS NULL OR m.move_date >= sqlc.narg('from_date'))
+  AND (sqlc.narg('to_date')::date IS NULL OR m.move_date <= sqlc.narg('to_date'))
+  AND (sqlc.narg('source')::text IS NULL OR m.source = sqlc.narg('source'))
+ORDER BY m.move_date, m.created_at, m.id
+LIMIT sqlc.narg('limit')::int OFFSET sqlc.narg('offset')::int;
+
+-- Filtered move count for the card envelope (identical filters to the paged
+-- list — total = jumlah gerakan terfilter).
+-- name: CountStockCardMoves :one
+SELECT COUNT(*)::bigint
+FROM inventory.stock_move m
+WHERE m.merchant_id = $1 AND m.item_id = $2
+  AND (sqlc.narg('location_id')::uuid IS NULL OR m.location_id = sqlc.narg('location_id'))
+  AND (sqlc.narg('from_date')::date IS NULL OR m.move_date >= sqlc.narg('from_date'))
+  AND (sqlc.narg('to_date')::date IS NULL OR m.move_date <= sqlc.narg('to_date'))
+  AND (sqlc.narg('source')::text IS NULL OR m.source = sqlc.narg('source'));
+
+-- Base-unit code of one item (stock card root field unit_code).
+-- name: GetItemUnitCode :one
+SELECT u.code AS unit_code
+FROM inventory.item i
+LEFT JOIN inventory.unit u ON u.id = i.base_unit_id
+WHERE i.id = $1;
+
+-- Paged min/max stock levels (plan 2026-12-05-gudang-p1a-api-list-stok
+-- Task 2 (b), spec r4 §4.2): one row per stock_level (location,item) slot
+-- plus balance-only slots without a level. qty_on_hand = total available
+-- quantity (0 included). Default shows only rows with saldo; chip=out shows
+-- min>0 slots at zero; below_min / chip=below_min filter below-min rows.
+-- name: ListStockLevelsPaged :many
+WITH slots AS (
+    SELECT sl.id, sl.location_id, sl.item_id, sl.min_qty, sl.max_qty
+    FROM inventory.stock_level sl
+    WHERE sl.merchant_id = sqlc.arg('merchant_id')::uuid
+    UNION
+    SELECT NULL::uuid, b.location_id, b.item_id, NULL::numeric, NULL::numeric
+    FROM inventory.stock_balance b
+    WHERE b.merchant_id = sqlc.arg('merchant_id')::uuid
+      AND NOT EXISTS (
+          SELECT 1 FROM inventory.stock_level sl2
+          WHERE sl2.merchant_id = b.merchant_id AND sl2.location_id = b.location_id
+            AND sl2.item_id = b.item_id)
+),
+avail AS (
+    SELECT b.location_id, b.item_id, SUM(b.quantity)::numeric AS qty
+    FROM inventory.stock_balance b
+    WHERE b.merchant_id = sqlc.arg('merchant_id')::uuid AND b.status = 'available'
+    GROUP BY b.location_id, b.item_id
+)
+SELECT x.id, x.location_id, loc.name AS location_name, x.item_id,
+       i.code AS item_code, i.name AS item_name, un.code AS unit_code,
+       x.min_qty, x.max_qty, COALESCE(av.qty, 0)::numeric AS qty_on_hand
+FROM slots x
+JOIN core.location loc ON loc.id = x.location_id
+JOIN inventory.item i ON i.id = x.item_id
+LEFT JOIN inventory.unit un ON un.id = i.base_unit_id
+LEFT JOIN avail av ON av.location_id = x.location_id AND av.item_id = x.item_id
+WHERE (sqlc.narg('q')::text IS NULL OR i.name ILIKE '%' || sqlc.narg('q') || '%')
+  AND (sqlc.narg('location_id')::uuid IS NULL OR x.location_id = sqlc.narg('location_id'))
+  AND (NOT sqlc.arg('below_min')::bool
+       OR (x.min_qty IS NOT NULL AND x.min_qty > 0 AND COALESCE(av.qty, 0) < x.min_qty))
+  AND (
+    sqlc.narg('chip')::text IS NULL
+    OR (sqlc.narg('chip') = 'below_min' AND x.min_qty IS NOT NULL AND x.min_qty > 0
+        AND COALESCE(av.qty, 0) < x.min_qty)
+    OR (sqlc.narg('chip') = 'out' AND x.min_qty IS NOT NULL AND x.min_qty > 0
+        AND COALESCE(av.qty, 0) = 0)
+  )
+  AND (
+    COALESCE(av.qty, 0) > 0
+    OR sqlc.narg('chip') = 'out'
+    OR sqlc.narg('chip') = 'below_min'
+    OR sqlc.arg('below_min')::bool
+  )
+ORDER BY i.name, x.location_id, x.item_id
+LIMIT sqlc.narg('limit')::int OFFSET sqlc.narg('offset')::int;
+
+-- Filtered slot count for the stock-levels envelope (identical filters to
+-- the paged list — total = baris terfilter penuh, Task 1 keputusan).
+-- name: CountStockLevels :one
+WITH slots AS (
+    SELECT sl.id, sl.location_id, sl.item_id, sl.min_qty, sl.max_qty
+    FROM inventory.stock_level sl
+    WHERE sl.merchant_id = sqlc.arg('merchant_id')::uuid
+    UNION
+    SELECT NULL::uuid, b.location_id, b.item_id, NULL::numeric, NULL::numeric
+    FROM inventory.stock_balance b
+    WHERE b.merchant_id = sqlc.arg('merchant_id')::uuid
+      AND NOT EXISTS (
+          SELECT 1 FROM inventory.stock_level sl2
+          WHERE sl2.merchant_id = b.merchant_id AND sl2.location_id = b.location_id
+            AND sl2.item_id = b.item_id)
+),
+avail AS (
+    SELECT b.location_id, b.item_id, SUM(b.quantity)::numeric AS qty
+    FROM inventory.stock_balance b
+    WHERE b.merchant_id = sqlc.arg('merchant_id')::uuid AND b.status = 'available'
+    GROUP BY b.location_id, b.item_id
+)
+SELECT COUNT(*)::bigint
+FROM slots x
+JOIN core.location loc ON loc.id = x.location_id
+JOIN inventory.item i ON i.id = x.item_id
+LEFT JOIN avail av ON av.location_id = x.location_id AND av.item_id = x.item_id
+WHERE (sqlc.narg('q')::text IS NULL OR i.name ILIKE '%' || sqlc.narg('q') || '%')
+  AND (sqlc.narg('location_id')::uuid IS NULL OR x.location_id = sqlc.narg('location_id'))
+  AND (NOT sqlc.arg('below_min')::bool
+       OR (x.min_qty IS NOT NULL AND x.min_qty > 0 AND COALESCE(av.qty, 0) < x.min_qty))
+  AND (
+    sqlc.narg('chip')::text IS NULL
+    OR (sqlc.narg('chip') = 'below_min' AND x.min_qty IS NOT NULL AND x.min_qty > 0
+        AND COALESCE(av.qty, 0) < x.min_qty)
+    OR (sqlc.narg('chip') = 'out' AND x.min_qty IS NOT NULL AND x.min_qty > 0
+        AND COALESCE(av.qty, 0) = 0)
+  )
+  AND (
+    COALESCE(av.qty, 0) > 0
+    OR sqlc.narg('chip') = 'out'
+    OR sqlc.narg('chip') = 'below_min'
+    OR sqlc.arg('below_min')::bool
+  );
+
+-- Bucket counts for the stock-levels meta (follow q/location filters, never
+-- the chip / below_min flag — Task 1 pattern).
+-- name: CountStockLevelBuckets :one
+WITH slots AS (
+    SELECT sl.location_id, sl.item_id, sl.min_qty
+    FROM inventory.stock_level sl
+    WHERE sl.merchant_id = sqlc.arg('merchant_id')::uuid
+    UNION
+    SELECT b.location_id, b.item_id, NULL::numeric
+    FROM inventory.stock_balance b
+    WHERE b.merchant_id = sqlc.arg('merchant_id')::uuid
+      AND NOT EXISTS (
+          SELECT 1 FROM inventory.stock_level sl2
+          WHERE sl2.merchant_id = b.merchant_id AND sl2.location_id = b.location_id
+            AND sl2.item_id = b.item_id)
+),
+avail AS (
+    SELECT b.location_id, b.item_id, SUM(b.quantity)::numeric AS qty
+    FROM inventory.stock_balance b
+    WHERE b.merchant_id = sqlc.arg('merchant_id')::uuid AND b.status = 'available'
+    GROUP BY b.location_id, b.item_id
+)
+SELECT
+    COUNT(*) FILTER (WHERE x.min_qty IS NOT NULL AND x.min_qty > 0
+                     AND COALESCE(av.qty, 0) < x.min_qty)::bigint AS below_min,
+    COUNT(*) FILTER (WHERE x.min_qty IS NOT NULL AND x.min_qty > 0
+                     AND COALESCE(av.qty, 0) = 0)::bigint AS out_count
+FROM slots x
+JOIN inventory.item i ON i.id = x.item_id
+LEFT JOIN avail av ON av.location_id = x.location_id AND av.item_id = x.item_id
+WHERE (sqlc.narg('q')::text IS NULL OR i.name ILIKE '%' || sqlc.narg('q') || '%')
+  AND (sqlc.narg('location_id')::uuid IS NULL OR x.location_id = sqlc.narg('location_id'));
+
+-- Paged operations history (plan ... Task 2 (c), spec r4 §4.3): raw stock
+-- moves of the operational kinds, newest first. kinds = NULL (all) or a
+-- text[] of move_type values.
+-- name: ListStockOpsHistoryPaged :many
+SELECT m.id, m.move_type AS kind, m.item_id, i.code AS item_code,
+       i.name AS item_name, m.location_id, loc.name AS location_name,
+       m.lot_id, l.batch_no, m.quantity AS qty_delta, m.source, m.reason,
+       m.ref_id, m.created_at,
+       COALESCE(p.full_name, u.username, '')::text AS created_by_name
+FROM inventory.stock_move m
+JOIN inventory.item i ON i.id = m.item_id
+JOIN core.location loc ON loc.id = m.location_id
+JOIN inventory.lot l ON l.id = m.lot_id
+LEFT JOIN core.app_user u ON u.id = m.created_by
+LEFT JOIN core.person p ON p.id = u.person_id
+WHERE m.merchant_id = $1
+  AND (sqlc.narg('kinds')::text[] IS NULL OR m.move_type = ANY (sqlc.narg('kinds')))
+  AND (sqlc.narg('item_id')::uuid IS NULL OR m.item_id = sqlc.narg('item_id'))
+  AND (sqlc.narg('location_id')::uuid IS NULL OR m.location_id = sqlc.narg('location_id'))
+  AND (sqlc.narg('source')::text IS NULL OR m.source = sqlc.narg('source'))
+  AND (sqlc.narg('from_date')::date IS NULL OR m.move_date >= sqlc.narg('from_date'))
+  AND (sqlc.narg('to_date')::date IS NULL OR m.move_date <= sqlc.narg('to_date'))
+ORDER BY m.created_at, m.id
+LIMIT sqlc.narg('limit')::int OFFSET sqlc.narg('offset')::int;
+
+-- Filtered move count for the ops-history envelope.
+-- name: CountStockOpsHistory :one
+SELECT COUNT(*)::bigint
+FROM inventory.stock_move m
+WHERE m.merchant_id = $1
+  AND (sqlc.narg('kinds')::text[] IS NULL OR m.move_type = ANY (sqlc.narg('kinds')))
+  AND (sqlc.narg('item_id')::uuid IS NULL OR m.item_id = sqlc.narg('item_id'))
+  AND (sqlc.narg('location_id')::uuid IS NULL OR m.location_id = sqlc.narg('location_id'))
+  AND (sqlc.narg('source')::text IS NULL OR m.source = sqlc.narg('source'))
+  AND (sqlc.narg('from_date')::date IS NULL OR m.move_date >= sqlc.narg('from_date'))
+  AND (sqlc.narg('to_date')::date IS NULL OR m.move_date <= sqlc.narg('to_date'));
 
 -- name: GetMerchantNearExpiryMonths :one
 SELECT near_expiry_months_1, near_expiry_months_2

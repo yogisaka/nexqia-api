@@ -1420,3 +1420,257 @@ func nargInt2(p *int16) pgtype.Int2 {
 	}
 	return pgtype.Int2{Int16: *p, Valid: true}
 }
+
+// §r4.2 min/max stock levels list (plan 2026-12-05-gudang-p1a-api-list-stok
+// Task 2 (b), spec gudang-menu-review r4).
+
+// stockLevelStatus computes the row status: below_min bila min_qty > 0 dan
+// saldo available < min, selain itu ok (kontrak Task 2 (b)).
+func stockLevelStatus(minQty pgtype.Numeric, qtyOnHand pgtype.Numeric) string {
+	minMilli, errMin := numericToMilli(minQty)
+	if errMin != nil {
+		return "ok"
+	}
+	qtyMilli, errQty := numericToMilli(qtyOnHand)
+	if errQty != nil {
+		return "ok"
+	}
+	if minQty.Valid && minMilli > 0 && qtyMilli < minMilli {
+		return "below_min"
+	}
+	return "ok"
+}
+
+// GetStockLevelsHandler godoc
+// @Summary Paged min/max stock levels with available saldo per slot
+// @Tags inventory
+// @Produce json
+// @Security BearerAuth
+// @Param id path string true "Merchant UUID"
+// @Param q query string false "Search item name"
+// @Param location_id query string false "Filter by location UUID"
+// @Param below_min query bool false "Only below-min slots"
+// @Param chip query string false "below_min|out"
+// @Param limit query int false "Page size (fallback default 20)"
+// @Param offset query int false "Page offset"
+// @Success 200 {object} apiResponse
+// @Failure 400 {object} apiErrorResponse
+// @Router /merchants/{id}/stock-levels [get]
+func GetStockLevelsHandler(c *gin.Context) {
+	merchantID, ok := parseUUID(c.Param("id"))
+	if !ok {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid id"})
+		return
+	}
+	if !RequirePermissionForMerchant(c, PermStockView, merchantID) {
+		return
+	}
+	belowMin := false
+	switch v := c.Query("below_min"); v {
+	case "", "false", "0":
+	case "true", "1":
+		belowMin = true
+	default:
+		c.JSON(http.StatusBadRequest, gin.H{"error": "INVALID_PARAM"})
+		return
+	}
+	var chip pgtype.Text
+	switch v := c.Query("chip"); v {
+	case "":
+	case "below_min", "out":
+		chip = pgtype.Text{String: v, Valid: true}
+	default:
+		c.JSON(http.StatusBadRequest, gin.H{"error": "INVALID_PARAM"})
+		return
+	}
+	locationID, okL := optionalQueryUUID(c, "location_id")
+	if !okL {
+		return
+	}
+	limit, offset := paginationParamsDefault(c, 20)
+	q := sqlcgen.New(TxFromContext(c))
+	filters := sqlcgen.CountStockLevelsParams{
+		MerchantID: merchantID,
+		Q:          nargQueryText(c, "q"),
+		LocationID: locationID,
+		BelowMin:   belowMin,
+		Chip:       chip,
+	}
+	rows, err := q.ListStockLevelsPaged(c.Request.Context(), sqlcgen.ListStockLevelsPagedParams{
+		MerchantID: filters.MerchantID,
+		Q:          filters.Q,
+		LocationID: filters.LocationID,
+		BelowMin:   filters.BelowMin,
+		Chip:       filters.Chip,
+		Limit:      pgtype.Int4{Int32: limit, Valid: true},
+		Offset:     pgtype.Int4{Int32: offset, Valid: true},
+	})
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	total, err := q.CountStockLevels(c.Request.Context(), filters)
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	buckets, err := q.CountStockLevelBuckets(c.Request.Context(), sqlcgen.CountStockLevelBucketsParams{
+		MerchantID: filters.MerchantID,
+		Q:          filters.Q,
+		LocationID: filters.LocationID,
+	})
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	out := make([]gin.H, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, gin.H{
+			"item_id":       r.ItemID.String(),
+			"item_code":     r.ItemCode,
+			"item_name":     r.ItemName,
+			"location_id":   r.LocationID.String(),
+			"location_name": r.LocationName,
+			"min_qty":       numericExactOrNil(r.MinQty),
+			"max_qty":       numericExactOrNil(r.MaxQty),
+			"qty_on_hand":   numericExact(r.QtyOnHand),
+			"unit_code":     textOrNil(r.UnitCode),
+			"status":        stockLevelStatus(r.MinQty, r.QtyOnHand),
+		})
+	}
+	c.JSON(http.StatusOK, gin.H{"data": out, "meta": gin.H{
+		"limit": limit, "offset": offset, "total": total,
+		"counts": gin.H{"below_min": buckets.BelowMin, "out": buckets.OutCount},
+	}})
+}
+
+// §r4.3 operations history (plan 2026-12-05-gudang-p1a-api-list-stok
+// Task 2 (c), spec gudang-menu-review r4).
+
+// validOpsHistoryKind reports whether k is an operational move_type of
+// migration 000082 accepted by the ops-history kind filter.
+func validOpsHistoryKind(k string) bool {
+	switch k {
+	case "adjustment", "status_change", "repack_out", "repack_in",
+		"issue", "transfer_out", "transfer_in":
+		return true
+	}
+	return false
+}
+
+// StockOpsHistoryHandler godoc
+// @Summary Paged operational move history (kind single value or comma list)
+// @Tags inventory
+// @Produce json
+// @Security BearerAuth
+// @Param id path string true "Merchant UUID"
+// @Param kind query string false "adjustment|status_change|repack_out|repack_in|issue|transfer_out|transfer_in (comma list allowed)"
+// @Param item_id query string false "Filter by item UUID"
+// @Param location_id query string false "Filter by location UUID"
+// @Param source query string false "Balance source filter"
+// @Param date_from query string false "YYYY-MM-DD inclusive"
+// @Param date_to query string false "YYYY-MM-DD inclusive"
+// @Param limit query int false "Page size (fallback default 20)"
+// @Param offset query int false "Page offset"
+// @Success 200 {object} apiResponse
+// @Failure 400 {object} apiErrorResponse
+// @Router /merchants/{id}/stock/ops-history [get]
+func StockOpsHistoryHandler(c *gin.Context) {
+	merchantID, ok := parseUUID(c.Param("id"))
+	if !ok {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid id"})
+		return
+	}
+	if !RequirePermissionForMerchant(c, PermStockView, merchantID) {
+		return
+	}
+	var kinds []string
+	if raw := c.Query("kind"); raw != "" {
+		for _, k := range strings.Split(raw, ",") {
+			k = strings.TrimSpace(k)
+			if !validOpsHistoryKind(k) {
+				c.JSON(http.StatusBadRequest, gin.H{"error": "INVALID_PARAM"})
+				return
+			}
+			kinds = append(kinds, k)
+		}
+	}
+	itemID, okI := optionalQueryUUID(c, "item_id")
+	if !okI {
+		return
+	}
+	locationID, okL := optionalQueryUUID(c, "location_id")
+	if !okL {
+		return
+	}
+	fromDate, okF := optionalQueryDate(c, "date_from")
+	if !okF {
+		return
+	}
+	toDate, okT := optionalQueryDate(c, "date_to")
+	if !okT {
+		return
+	}
+	limit, offset := paginationParamsDefault(c, 20)
+	q := sqlcgen.New(TxFromContext(c))
+	filters := sqlcgen.CountStockOpsHistoryParams{
+		MerchantID: merchantID,
+		Kinds:      kinds,
+		ItemID:     itemID,
+		LocationID: locationID,
+		Source:     nargQueryText(c, "source"),
+		FromDate:   fromDate,
+		ToDate:     toDate,
+	}
+	rows, err := q.ListStockOpsHistoryPaged(c.Request.Context(), sqlcgen.ListStockOpsHistoryPagedParams{
+		MerchantID: filters.MerchantID,
+		Kinds:      filters.Kinds,
+		ItemID:     filters.ItemID,
+		LocationID: filters.LocationID,
+		Source:     filters.Source,
+		FromDate:   filters.FromDate,
+		ToDate:     filters.ToDate,
+		Limit:      pgtype.Int4{Int32: limit, Valid: true},
+		Offset:     pgtype.Int4{Int32: offset, Valid: true},
+	})
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	total, err := q.CountStockOpsHistory(c.Request.Context(), filters)
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	out := make([]gin.H, 0, len(rows))
+	for _, r := range rows {
+		var createdByName any
+		if r.CreatedByName != "" {
+			createdByName = r.CreatedByName
+		}
+		out = append(out, gin.H{
+			"id":              r.ID.String(),
+			"kind":            r.Kind,
+			"item_id":         r.ItemID.String(),
+			"item_code":       r.ItemCode,
+			"item_name":       r.ItemName,
+			"location_id":     r.LocationID.String(),
+			"location_name":   r.LocationName,
+			"lot_id":          r.LotID.String(),
+			"batch_no":        r.BatchNo,
+			"qty_delta":       numericExact(r.QtyDelta),
+			"source":          r.Source,
+			"reason":          textOrNil(r.Reason),
+			"ref_id":          uuidOrNil(r.RefID),
+			"created_at":      tsOrNil(r.CreatedAt),
+			"created_by_name": createdByName,
+		})
+	}
+	c.JSON(http.StatusOK, gin.H{"data": out, "meta": gin.H{
+		"limit": limit, "offset": offset, "total": total,
+	}})
+	// The AccessLog middleware is registered at route level in Task 6; until
+	// then the handler invokes it inline after the response is written so the
+	// audit row still lands (contract Task 2 (c)).
+	AccessLog("inventory_ops_history", "view", "")(c)
+}

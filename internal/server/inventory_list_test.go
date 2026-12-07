@@ -32,6 +32,7 @@ type ilstEnv struct {
 	router     *gin.Engine
 	companyID  string
 	merchantID string
+	userID     string
 	token      string
 	warehouse  string // location id of "Gudang Uji" (item 1 balances)
 	otherLoc   string // location id of "Gudang Cabang Uji" (item 2 balance)
@@ -46,7 +47,13 @@ func ilstPath(e *ilstEnv) string {
 // the given query string; returns status + decoded body.
 func ilstGet(t *testing.T, e *ilstEnv, query string) (int, map[string]any) {
 	t.Helper()
-	rec := accountRequest(e.router, http.MethodGet, ilstPath(e)+query, e.token, e.companyID, e.merchantID, nil)
+	return ilstGetPath(t, e, ilstPath(e), query)
+}
+
+// ilstGetPath is ilstGet for an explicit endpoint path.
+func ilstGetPath(t *testing.T, e *ilstEnv, path, query string) (int, map[string]any) {
+	t.Helper()
+	rec := accountRequest(e.router, http.MethodGet, path+query, e.token, e.companyID, e.merchantID, nil)
 	out := map[string]any{}
 	_ = json.Unmarshal(rec.Body.Bytes(), &out)
 	return rec.Code, out
@@ -116,8 +123,8 @@ func ilstSetup(t *testing.T, label, phone string) *ilstEnv {
 	ctx := context.Background()
 	pool := newTestPostgresPool(t, ctx)
 	router := server.NewRouter(pool, newTestRedisClient(t, ctx), testConfig())
-	companyID, merchantID, _, token, _ := seedAccountOwner(t, ctx, pool, router, "il."+label, phone)
-	e := &ilstEnv{pool: pool, router: router, companyID: companyID, merchantID: merchantID, token: token}
+	companyID, merchantID, userID, token, _ := seedAccountOwner(t, ctx, pool, router, "il."+label, phone)
+	e := &ilstEnv{pool: pool, router: router, companyID: companyID, merchantID: merchantID, userID: userID, token: token}
 
 	if err := pool.QueryRow(ctx, `
 		INSERT INTO core.location (company_id, merchant_id, kind, code, name, functions)
@@ -161,6 +168,134 @@ func ilstSetup(t *testing.T, label, phone string) *ilstEnv {
 		}
 	}
 	return e
+}
+
+// ilstCardPath is the stock card endpoint for the env merchant.
+func ilstCardPath(e *ilstEnv) string {
+	return "/api/v1/merchants/" + e.merchantID + "/stock-card"
+}
+
+// ilstSeedMove plants one stock_move row (quantity in numeric text,
+// move_date = CURRENT_DATE, created_by = the seeded owner) and returns its id.
+func ilstSeedMove(t *testing.T, ctx context.Context, e *ilstEnv, moveType, locationID, itemID, lotID, qty, refType, refID string) string {
+	t.Helper()
+	var id string
+	if err := e.pool.QueryRow(ctx, `
+		INSERT INTO inventory.stock_move
+			(company_id, merchant_id, move_date, move_type, location_id, item_id, lot_id,
+			 source, status, quantity, ref_type, ref_id, created_by)
+		VALUES ($1,$2,CURRENT_DATE,$3,$4,$5,$6,'purchase','available',$7,
+		        NULLIF($8,''), NULLIF($9,'')::uuid, $10)
+		RETURNING id::text`,
+		e.companyID, e.merchantID, moveType, locationID, itemID, lotID, qty,
+		refType, refID, e.userID).Scan(&id); err != nil {
+		t.Fatalf("insert stock_move %s: %v", moveType, err)
+	}
+	return id
+}
+
+// ilstItemID looks up a seeded item id by code.
+func ilstItemID(t *testing.T, ctx context.Context, e *ilstEnv, code string) string {
+	t.Helper()
+	var id string
+	if err := e.pool.QueryRow(ctx,
+		"SELECT id::text FROM inventory.item WHERE code = $1", code).Scan(&id); err != nil {
+		t.Fatalf("lookup item %s: %v", code, err)
+	}
+	return id
+}
+
+// ilstCardSeedWorld plants one adjustment move and one transfer pair (out at
+// the main warehouse, in at the second) on a fresh lot of the flagged item;
+// returns the item id.
+func ilstCardSeedWorld(t *testing.T, ctx context.Context, e *ilstEnv) string {
+	t.Helper()
+	itemID := ilstItemID(t, ctx, e, "ITM-IL-FLAG")
+	lot := ilstSeedLot(t, ctx, e, itemID, "IL-CARD", time.Now().UTC().AddDate(0, 0, 100).Format("2006-01-02"))
+	ilstSeedMove(t, ctx, e, "adjustment", e.warehouse, itemID, lot, "2.500", "adjustment", "")
+	var refID string
+	if err := e.pool.QueryRow(ctx, "SELECT uuid_generate_v7()::text").Scan(&refID); err != nil {
+		t.Fatalf("new transfer ref id: %v", err)
+	}
+	ilstSeedMove(t, ctx, e, "transfer_out", e.warehouse, itemID, lot, "-1.000", "transfer", refID)
+	ilstSeedMove(t, ctx, e, "transfer_in", e.otherLoc, itemID, lot, "1.000", "transfer", refID)
+	return itemID
+}
+
+// TestInventoryListStockCard — envelope mode (plan Task 2 a): data stays an
+// object (opening_balance + moves page) with meta{limit,offset,total}; every
+// move carries the r4 columns (created_by_name, location_name, unit_code,
+// counterpart_location_name — filled only for the transfer pair), the root
+// carries the master-data keys, total follows the date filter and a missing
+// item_id is 400 INVALID_PARAM.
+func TestInventoryListStockCard(t *testing.T) {
+	e := ilstSetup(t, "card", "+62811100305")
+	ctx := context.Background()
+	itemID := ilstCardSeedWorld(t, ctx, e)
+
+	status, out := ilstGetPath(t, e, ilstCardPath(e), "?item_id="+itemID+"&limit=10&offset=0")
+	if status != http.StatusOK {
+		t.Fatalf("GET card paged: %d %v", status, out)
+	}
+	data, _ := out["data"].(map[string]any)
+	if data == nil {
+		t.Fatalf("envelope card: data bukan objek: %v", out["data"])
+	}
+	meta, _ := out["meta"].(map[string]any)
+	if meta["limit"] != float64(10) || meta["offset"] != float64(0) || meta["total"] != float64(3) {
+		t.Fatalf("meta: %v", meta)
+	}
+	// Root master-data keys of the flagged item.
+	if data["item_code"] != "ITM-IL-FLAG" || data["drug_class"] != "keras" ||
+		data["is_high_alert"] != true || data["is_lasa"] != true || data["unit_code"] != "tablet" {
+		t.Fatalf("root kolom: %v", data)
+	}
+	rawMoves, _ := data["moves"].([]any)
+	if len(rawMoves) != 3 {
+		t.Fatalf("moves: %d (%v)", len(rawMoves), out)
+	}
+	byType := map[string]map[string]any{}
+	for _, rm := range rawMoves {
+		m, _ := rm.(map[string]any)
+		ilstAssertKeys(t, "card move", m, []string{
+			"id", "move_date", "move_type", "location_id", "location_name", "lot_id",
+			"batch_no", "source", "status", "quantity", "unit_code", "balance",
+			"created_by_name", "counterpart_location_name",
+		})
+		byType[m["move_type"].(string)] = m
+		if m["location_name"] == "" || m["unit_code"] != "tablet" {
+			t.Fatalf("kolom lokasi/unit: %v", m)
+		}
+		if v, ok := m["created_by_name"].(string); !ok || v == "" {
+			t.Fatalf("created_by_name kosong: %v", m["created_by_name"])
+		}
+	}
+	// Counterpart name is filled for the transfer pair, null otherwise.
+	if got := byType["transfer_out"]["counterpart_location_name"]; got != "Gudang Cabang Uji" {
+		t.Fatalf("counterpart transfer_out: %v", got)
+	}
+	if got := byType["transfer_in"]["counterpart_location_name"]; got != "Gudang Uji" {
+		t.Fatalf("counterpart transfer_in: %v", got)
+	}
+	if got, ok := byType["adjustment"]["counterpart_location_name"]; ok && got != nil {
+		t.Fatalf("counterpart adjustment: %v", got)
+	}
+
+	// total follows the filters: a date_from of tomorrow leaves no moves.
+	tomorrow := time.Now().UTC().AddDate(0, 0, 1).Format("2006-01-02")
+	status, out = ilstGetPath(t, e, ilstCardPath(e), "?item_id="+itemID+"&date_from="+tomorrow+"&limit=10&offset=0")
+	if status != http.StatusOK {
+		t.Fatalf("GET date_from: %d %v", status, out)
+	}
+	if meta, _ = out["meta"].(map[string]any); meta["total"] != float64(0) {
+		t.Fatalf("total date_from: %v", meta["total"])
+	}
+
+	// Missing item_id → 400 INVALID_PARAM.
+	status, out = ilstGetPath(t, e, ilstCardPath(e), "?limit=10&offset=0")
+	if status != http.StatusBadRequest || out["error"] != "INVALID_PARAM" {
+		t.Fatalf("tanpa item_id: %d %v", status, out)
+	}
 }
 
 // ilstCounts extracts meta.counts from an envelope body.
@@ -404,5 +539,43 @@ func TestInventoryListLegacyShape(t *testing.T) {
 		}
 		first, _ := rawRows[0].(map[string]any)
 		ilstAssertKeys(t, "legacy row", first, ilstLegacyRowKeys) // subset
+	})
+
+	// Kartu stok bentuk lama (Task 2 a): tanpa limit/offset → data objek
+	// ber-opening_balance + moves, meta kosong; kolom r4 bersifat aditif.
+	t.Run("stock-card", func(t *testing.T) {
+		e := ilstSetup(t, "legacycard", "+62811100306")
+		ctx := context.Background()
+		itemID := ilstCardSeedWorld(t, ctx, e)
+		status, out := ilstGetPath(t, e, ilstCardPath(e), "?item_id="+itemID)
+		if status != http.StatusOK {
+			t.Fatalf("GET card legacy: %d %v", status, out)
+		}
+		data, _ := out["data"].(map[string]any)
+		if data == nil {
+			t.Fatalf("bentuk lama: data bukan objek: %v", out["data"])
+		}
+		if _, ok := data["opening_balance"].(string); !ok {
+			t.Fatalf("opening_balance: %v", data["opening_balance"])
+		}
+		ilstAssertKeys(t, "card root", data, []string{
+			"item_id", "item_code", "item_name", "unit_code", "location_name",
+			"drug_class", "is_high_alert", "is_lasa", "opening_balance", "moves",
+		})
+		rawMoves, _ := data["moves"].([]any)
+		if len(rawMoves) != 3 {
+			t.Fatalf("legacy moves: %d (%v)", len(rawMoves), out)
+		}
+		meta, _ := out["meta"].(map[string]any)
+		if len(meta) != 0 {
+			t.Fatalf("legacy meta tidak kosong: %v", meta)
+		}
+		first, _ := rawMoves[0].(map[string]any)
+		ilstAssertKeys(t, "legacy card move", first, []string{
+			"id", "move_date", "created_at", "move_type", "location_id", "lot_id",
+			"batch_no", "expiry_date", "source", "status", "quantity", "unit_cost",
+			"ref_type", "ref_id", "reason", "balance",
+			"created_by_name", "location_name", "unit_code", "counterpart_location_name",
+		})
 	})
 }
