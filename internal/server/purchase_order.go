@@ -324,21 +324,71 @@ func ListPurchaseOrdersHandler(c *gin.Context) {
 		return
 	}
 	q := sqlcgen.New(TxFromContext(c))
-	rows, err := q.ListPurchaseOrders(c.Request.Context(), merchantID)
+	ctx := c.Request.Context()
+	// Dual-shape (plan 2026-12-05-gudang-p1b Task 1): without limit/offset the
+	// legacy unfiltered list is returned unchanged ({"data":[…],"meta":{}}).
+	if c.Query("limit") == "" && c.Query("offset") == "" {
+		rows, err := q.ListPurchaseOrders(ctx, merchantID)
+		if err != nil {
+			respondInternalError(c, err)
+			return
+		}
+		data := make([]gin.H, 0, len(rows))
+		for _, r := range rows {
+			lines, errL := q.ListPurchaseOrderLines(ctx, r.ID)
+			if errL != nil {
+				respondInternalError(c, errL)
+				return
+			}
+			data = append(data, purchaseOrderJSON(r, lines))
+		}
+		c.JSON(http.StatusOK, gin.H{"data": data, "meta": gin.H{}})
+		return
+	}
+	// Paged form: status/q/supplier_id apply here only; limit falls back to 20.
+	limit, offset := paginationParamsDefault(c, 20)
+	optText := func(s string) pgtype.Text { return pgtype.Text{String: s, Valid: s != ""} }
+	var supplierID pgtype.UUID
+	if c.Query("supplier_id") != "" {
+		id, okS := parseUUID(c.Query("supplier_id"))
+		if !okS {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid supplier_id"})
+			return
+		}
+		supplierID = id
+	}
+	rows, err := q.ListPurchaseOrdersPaged(ctx, sqlcgen.ListPurchaseOrdersPagedParams{
+		MerchantID: merchantID,
+		Status:     optText(c.Query("status")),
+		SupplierID: supplierID,
+		Q:          optText(c.Query("q")),
+		RowLimit:   pgtype.Int4{Int32: limit, Valid: true},
+		RowOffset:  pgtype.Int4{Int32: offset, Valid: true},
+	})
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	total, err := q.CountPurchaseOrders(ctx, sqlcgen.CountPurchaseOrdersParams{
+		MerchantID: merchantID,
+		Status:     optText(c.Query("status")),
+		SupplierID: supplierID,
+		Q:          optText(c.Query("q")),
+	})
 	if err != nil {
 		respondInternalError(c, err)
 		return
 	}
 	data := make([]gin.H, 0, len(rows))
 	for _, r := range rows {
-		lines, errL := q.ListPurchaseOrderLines(c.Request.Context(), r.ID)
+		lines, errL := q.ListPurchaseOrderLines(ctx, r.ID)
 		if errL != nil {
 			respondInternalError(c, errL)
 			return
 		}
 		data = append(data, purchaseOrderJSON(r, lines))
 	}
-	c.JSON(http.StatusOK, gin.H{"data": data, "meta": gin.H{}})
+	c.JSON(http.StatusOK, gin.H{"data": data, "meta": gin.H{"limit": limit, "offset": offset, "total": total}})
 }
 
 // GetPurchaseOrderHandler godoc

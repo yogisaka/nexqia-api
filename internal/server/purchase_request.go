@@ -361,7 +361,41 @@ func ListPurchaseRequestsHandler(c *gin.Context) {
 		return
 	}
 	q := sqlcgen.New(TxFromContext(c))
-	rows, err := q.ListPurchaseRequests(c.Request.Context(), merchantID)
+	ctx := c.Request.Context()
+	// Dual-shape (plan 2026-12-05-gudang-p1b Task 1): without limit/offset the
+	// legacy unfiltered list is returned unchanged ({"data":[…],"meta":{}}).
+	if c.Query("limit") == "" && c.Query("offset") == "" {
+		rows, err := q.ListPurchaseRequests(ctx, merchantID)
+		if err != nil {
+			respondInternalError(c, err)
+			return
+		}
+		data := make([]gin.H, 0, len(rows))
+		for _, r := range rows {
+			data = append(data, purchaseRequestJSON(r, nil))
+		}
+		c.JSON(http.StatusOK, gin.H{"data": data, "meta": gin.H{}})
+		return
+	}
+	// Paged form: status/q apply here only; limit falls back to 20 (not clamped).
+	limit, offset := paginationParamsDefault(c, 20)
+	optText := func(s string) pgtype.Text { return pgtype.Text{String: s, Valid: s != ""} }
+	rows, err := q.ListPurchaseRequestsPaged(ctx, sqlcgen.ListPurchaseRequestsPagedParams{
+		MerchantID: merchantID,
+		Status:     optText(c.Query("status")),
+		Q:          optText(c.Query("q")),
+		RowLimit:   pgtype.Int4{Int32: limit, Valid: true},
+		RowOffset:  pgtype.Int4{Int32: offset, Valid: true},
+	})
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	total, err := q.CountPurchaseRequests(ctx, sqlcgen.CountPurchaseRequestsParams{
+		MerchantID: merchantID,
+		Status:     optText(c.Query("status")),
+		Q:          optText(c.Query("q")),
+	})
 	if err != nil {
 		respondInternalError(c, err)
 		return
@@ -370,7 +404,7 @@ func ListPurchaseRequestsHandler(c *gin.Context) {
 	for _, r := range rows {
 		data = append(data, purchaseRequestJSON(r, nil))
 	}
-	c.JSON(http.StatusOK, gin.H{"data": data, "meta": gin.H{}})
+	c.JSON(http.StatusOK, gin.H{"data": data, "meta": gin.H{"limit": limit, "offset": offset, "total": total}})
 }
 
 // PatchPurchaseRequestHandler godoc

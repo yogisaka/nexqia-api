@@ -214,3 +214,37 @@ RETURNING *;
 -- name: CountPurchaseOrdersSince :one
 SELECT COUNT(*) FROM inventory.purchase_order
 WHERE merchant_id = $1 AND created_at >= $2;
+
+-- §4.2 dual-shape paged lists (plan 2026-12-05-gudang-p1b Task 1): the
+-- filters below apply ONLY to the ?limit/offset form — the legacy
+-- ListPurchaseRequests/ListPurchaseOrders stay untouched. NULL limit means
+-- unlimited; NULL offset means 0. `q` matches the document number.
+-- name: ListPurchaseRequestsPaged :many
+SELECT * FROM inventory.purchase_request
+WHERE merchant_id = sqlc.arg(merchant_id)
+  AND (sqlc.narg(status)::text IS NULL OR status = sqlc.narg(status))
+  AND (sqlc.narg(q)::text IS NULL OR pr_no ILIKE '%' || sqlc.narg(q)::text || '%')
+ORDER BY created_at DESC, id
+LIMIT sqlc.narg(row_limit)::integer OFFSET sqlc.narg(row_offset)::integer;
+
+-- name: CountPurchaseRequests :one
+SELECT COUNT(*) FROM inventory.purchase_request
+WHERE merchant_id = sqlc.arg(merchant_id)
+  AND (sqlc.narg(status)::text IS NULL OR status = sqlc.narg(status))
+  AND (sqlc.narg(q)::text IS NULL OR pr_no ILIKE '%' || sqlc.narg(q)::text || '%');
+
+-- name: ListPurchaseOrdersPaged :many
+SELECT * FROM inventory.purchase_order
+WHERE merchant_id = sqlc.arg(merchant_id)
+  AND (sqlc.narg(status)::text IS NULL OR status = sqlc.narg(status))
+  AND (sqlc.narg(supplier_id)::uuid IS NULL OR supplier_id = sqlc.narg(supplier_id))
+  AND (sqlc.narg(q)::text IS NULL OR po_no ILIKE '%' || sqlc.narg(q)::text || '%')
+ORDER BY created_at DESC, id
+LIMIT sqlc.narg(row_limit)::integer OFFSET sqlc.narg(row_offset)::integer;
+
+-- name: CountPurchaseOrders :one
+SELECT COUNT(*) FROM inventory.purchase_order
+WHERE merchant_id = sqlc.arg(merchant_id)
+  AND (sqlc.narg(status)::text IS NULL OR status = sqlc.narg(status))
+  AND (sqlc.narg(supplier_id)::uuid IS NULL OR supplier_id = sqlc.narg(supplier_id))
+  AND (sqlc.narg(q)::text IS NULL OR po_no ILIKE '%' || sqlc.narg(q)::text || '%');
