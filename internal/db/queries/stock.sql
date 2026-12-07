@@ -28,9 +28,19 @@ WHERE id = $2;
 INSERT INTO inventory.stock_move
     (company_id, merchant_id, move_date, move_type, location_id, item_id, lot_id,
      source, status, quantity, unit_cost, ref_type, ref_id, reason, override_reason,
-     reversal_of, created_by)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
+     reversal_of, created_by, effective_date)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
 RETURNING id;
+
+-- Active (quantity > 0) balance slots of one lot — basis of the inline ops
+-- panel defaults (plan 2026-12-07-gudang-p2b-api-mockup-align): a panel that
+-- omits location/source/status falls back to the lot's stock_balance slot.
+-- name: ListLotActiveBalances :many
+SELECT b.location_id, b.source, b.status, SUM(b.quantity)::numeric AS quantity
+FROM inventory.stock_balance b
+WHERE b.merchant_id = $1 AND b.lot_id = $2 AND b.quantity > 0
+GROUP BY b.location_id, b.source, b.status
+ORDER BY b.location_id, b.source, b.status;
 
 -- name: FindStockMoveReceipt :one
 SELECT id FROM inventory.stock_move
@@ -774,6 +784,7 @@ SELECT m.id, m.move_type AS kind, m.item_id, i.code AS item_code,
        i.name AS item_name, m.location_id, loc.name AS location_name,
        m.lot_id, l.batch_no, m.quantity AS qty_delta, m.source, m.reason,
        m.ref_id, m.created_at,
+       COALESCE(m.effective_date::timestamptz, m.created_at) AS effective_at,
        COALESCE(p.full_name, u.username, '')::text AS created_by_name
 FROM inventory.stock_move m
 JOIN inventory.item i ON i.id = m.item_id
@@ -788,6 +799,9 @@ WHERE m.merchant_id = $1
   AND (sqlc.narg('source')::text IS NULL OR m.source = sqlc.narg('source'))
   AND (sqlc.narg('from_date')::date IS NULL OR m.move_date >= sqlc.narg('from_date'))
   AND (sqlc.narg('to_date')::date IS NULL OR m.move_date <= sqlc.narg('to_date'))
+  AND (sqlc.narg('q')::text IS NULL OR i.name ILIKE '%' || sqlc.narg('q') || '%'
+       OR l.batch_no ILIKE '%' || sqlc.narg('q') || '%'
+       OR COALESCE(m.reason, '') ILIKE '%' || sqlc.narg('q') || '%')
 ORDER BY m.created_at DESC, m.id DESC
 LIMIT sqlc.narg('limit')::int OFFSET sqlc.narg('offset')::int;
 
@@ -795,13 +809,18 @@ LIMIT sqlc.narg('limit')::int OFFSET sqlc.narg('offset')::int;
 -- name: CountStockOpsHistory :one
 SELECT COUNT(*)::bigint
 FROM inventory.stock_move m
+JOIN inventory.item i ON i.id = m.item_id
+JOIN inventory.lot l ON l.id = m.lot_id
 WHERE m.merchant_id = $1
   AND (sqlc.narg('kinds')::text[] IS NULL OR m.move_type = ANY (sqlc.narg('kinds')))
   AND (sqlc.narg('item_id')::uuid IS NULL OR m.item_id = sqlc.narg('item_id'))
   AND (sqlc.narg('location_id')::uuid IS NULL OR m.location_id = sqlc.narg('location_id'))
   AND (sqlc.narg('source')::text IS NULL OR m.source = sqlc.narg('source'))
   AND (sqlc.narg('from_date')::date IS NULL OR m.move_date >= sqlc.narg('from_date'))
-  AND (sqlc.narg('to_date')::date IS NULL OR m.move_date <= sqlc.narg('to_date'));
+  AND (sqlc.narg('to_date')::date IS NULL OR m.move_date <= sqlc.narg('to_date'))
+  AND (sqlc.narg('q')::text IS NULL OR i.name ILIKE '%' || sqlc.narg('q') || '%'
+       OR l.batch_no ILIKE '%' || sqlc.narg('q') || '%'
+       OR COALESCE(m.reason, '') ILIKE '%' || sqlc.narg('q') || '%');
 
 -- name: GetMerchantNearExpiryMonths :one
 SELECT near_expiry_months_1, near_expiry_months_2

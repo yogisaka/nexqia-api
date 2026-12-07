@@ -523,7 +523,7 @@ func StockTransferHandler(c *gin.Context) {
 // §4.5 adjustments.
 
 type stockAdjustmentRequest struct {
-	LocationID string `json:"location_id" binding:"required"`
+	LocationID string `json:"location_id"`
 	ItemID     string `json:"item_id" binding:"required"`
 	LotID      string `json:"lot_id" binding:"required"`
 	Source     string `json:"source" binding:"required"`
@@ -579,7 +579,10 @@ func StockAdjustmentHandler(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "quantity must not be zero"})
 		return
 	}
-	locID, okL := parseUUID(req.LocationID)
+	locID, okL := pgtype.UUID{}, true
+	if req.LocationID != "" {
+		locID, okL = parseUUID(req.LocationID)
+	}
 	itemID, okI := parseUUID(req.ItemID)
 	lotID, okR := parseUUID(req.LotID)
 	if !okL || !okI || !okR {
@@ -587,6 +590,15 @@ func StockAdjustmentHandler(c *gin.Context) {
 		return
 	}
 	q := sqlcgen.New(TxFromContext(c))
+	// Inline panel default (plan 2026-12-07-gudang-p2b-api-mockup-align):
+	// location_id hilang → lokasi lot pada inventory.stock_balance.
+	if req.LocationID == "" {
+		slot, okS := narrowOpsSlot(c, q, merchantID, lotID, "", pgtype.UUID{}, req.Source, req.Status)
+		if !okS {
+			return
+		}
+		locID = slot.LocationID
+	}
 	if _, ok := loadMerchantRoom(c, q, locID, merchantID); !ok {
 		return
 	}
@@ -650,14 +662,56 @@ func StockAdjustmentHandler(c *gin.Context) {
 
 // §4.3 status change.
 
+// narrowOpsSlot lists the lot's active (quantity > 0) stock_balance slots and
+// narrows them with the optional inline-panel inputs (plan 2026-12-07-gudang-
+// p2b-api-mockup-align). ok=false with the 400 response already written when
+// no slot matches or the slot stays ambiguous.
+func narrowOpsSlot(c *gin.Context, q *sqlcgen.Queries, merchantID, lotID pgtype.UUID, locationID string, locFilter pgtype.UUID, source, status string) (sqlcgen.ListLotActiveBalancesRow, bool) {
+	slots, err := q.ListLotActiveBalances(c.Request.Context(), sqlcgen.ListLotActiveBalancesParams{
+		MerchantID: merchantID, LotID: lotID,
+	})
+	if err != nil {
+		respondInternalError(c, err)
+		return sqlcgen.ListLotActiveBalancesRow{}, false
+	}
+	if locationID != "" {
+		if parsed, ok := parseUUID(locationID); ok {
+			locFilter = parsed
+		}
+	}
+	var out []sqlcgen.ListLotActiveBalancesRow
+	for _, s := range slots {
+		if locFilter.Valid && s.LocationID != locFilter {
+			continue
+		}
+		if source != "" && s.Source != source {
+			continue
+		}
+		if status != "" && s.Status != status {
+			continue
+		}
+		out = append(out, s)
+	}
+	if len(out) == 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "lot has no matching stock balance"})
+		return sqlcgen.ListLotActiveBalancesRow{}, false
+	}
+	if len(out) > 1 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "lot balance is ambiguous; specify location, source and status"})
+		return sqlcgen.ListLotActiveBalancesRow{}, false
+	}
+	return out[0], true
+}
+
 type stockStatusChangeRequest struct {
-	LocationID string `json:"location_id" binding:"required"`
-	LotID      string `json:"lot_id" binding:"required"`
-	Source     string `json:"source" binding:"required"`
-	FromStatus string `json:"from_status" binding:"required"`
-	ToStatus   string `json:"to_status" binding:"required"`
-	Quantity   string `json:"quantity" binding:"required"`
-	Reason     string `json:"reason"`
+	LocationID    string `json:"location_id"`
+	LotID         string `json:"lot_id" binding:"required"`
+	Source        string `json:"source"`
+	FromStatus    string `json:"from_status"`
+	ToStatus      string `json:"to_status" binding:"required"`
+	Quantity      string `json:"quantity"`
+	Reason        string `json:"reason"`
+	EffectiveDate string `json:"effective_date"`
 }
 
 // StockStatusChangeHandler godoc
@@ -686,37 +740,12 @@ func StockStatusChangeHandler(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	if !validStockStatus(req.FromStatus) || !validStockStatus(req.ToStatus) {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid status"})
-		return
-	}
-	if req.FromStatus == req.ToStatus {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "statuses must differ"})
-		return
-	}
-	if !validReceiptSource(req.Source) {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid source"})
-		return
-	}
-	qty, err := parseNumeric(req.Quantity)
-	if err != nil || !qty.Valid {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid quantity"})
-		return
-	}
-	if m, errM := numericToMilli(qty); errM != nil || m <= 0 {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "quantity must be positive"})
-		return
-	}
-	locID, okL := parseUUID(req.LocationID)
 	lotID, okR := parseUUID(req.LotID)
-	if !okL || !okR {
+	if !okR {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid reference"})
 		return
 	}
 	q := sqlcgen.New(TxFromContext(c))
-	if _, ok := loadMerchantRoom(c, q, locID, merchantID); !ok {
-		return
-	}
 	// The item id comes from the lot (the request carries only the lot).
 	lot, errL := q.GetLotByID(c.Request.Context(), lotID)
 	if errors.Is(errL, pgx.ErrNoRows) {
@@ -725,6 +754,75 @@ func StockStatusChangeHandler(c *gin.Context) {
 	}
 	if errL != nil {
 		respondInternalError(c, errL)
+		return
+	}
+	// Inline panel defaults (plan 2026-12-07-gudang-p2b-api-mockup-align):
+	// location_id/source/from_status/quantity yang hilang diambil dari slot
+	// saldo aktif lot pada inventory.stock_balance (quantity = sisa saldo
+	// status kini). Source mengikuti enum saldo existing — CHECK
+	// stock_balance_source membatasi purchase|program|grant|consignment.
+	locID := pgtype.UUID{}
+	var source, fromStatus, quantity string
+	if req.LocationID != "" {
+		parsed, okL := parseUUID(req.LocationID)
+		if !okL {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid reference"})
+			return
+		}
+		locID = parsed
+	}
+	source, fromStatus, quantity = req.Source, req.FromStatus, req.Quantity
+	if req.LocationID == "" || req.Source == "" || req.FromStatus == "" || req.Quantity == "" {
+		slot, okS := narrowOpsSlot(c, q, merchantID, lotID, req.LocationID, locID, req.Source, req.FromStatus)
+		if !okS {
+			return
+		}
+		if !locID.Valid {
+			locID = slot.LocationID
+		}
+		if source == "" {
+			source = slot.Source
+		}
+		if fromStatus == "" {
+			fromStatus = slot.Status
+		}
+		if quantity == "" {
+			quantity = numericExact(slot.Quantity)
+		}
+	}
+	if !validStockStatus(fromStatus) || !validStockStatus(req.ToStatus) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid status"})
+		return
+	}
+	if fromStatus == req.ToStatus {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "statuses must differ"})
+		return
+	}
+	if !validReceiptSource(source) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid source"})
+		return
+	}
+	qty, err := parseNumeric(quantity)
+	if err != nil || !qty.Valid {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid quantity"})
+		return
+	}
+	if m, errM := numericToMilli(qty); errM != nil || m <= 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "quantity must be positive"})
+		return
+	}
+	// Tanggal efektif opsional; hilang → catatan memakai waktu transaksi
+	// (kolom effective_date NULL, riwayat menampilkan COALESCE ke created_at).
+	var effectiveDate pgtype.Date
+	if req.EffectiveDate != "" {
+		d, okD := parseDateStr(req.EffectiveDate)
+		if !okD || !d.Valid {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid effective_date"})
+			return
+		}
+		effectiveDate = d
+	}
+	if _, ok := loadMerchantRoom(c, q, locID, merchantID); !ok {
 		return
 	}
 	avg, errC := q.GetItemAvgCost(c.Request.Context(), sqlcgen.GetItemAvgCostParams{
@@ -737,9 +835,9 @@ func StockStatusChangeHandler(c *gin.Context) {
 	// A consignment status change keys both moves with the source balance's
 	// supplier (amendment 2026-10-21).
 	var supplierID pgtype.UUID
-	if req.Source == "consignment" {
+	if source == "consignment" {
 		sup, errS := balanceSupplierAtSlot(c.Request.Context(), TxFromContext(c),
-			merchantID, locID, lotID, req.Source, req.FromStatus)
+			merchantID, locID, lotID, source, fromStatus)
 		if errors.Is(errS, errConsignmentSupplierAmbiguous) {
 			c.JSON(http.StatusConflict, gin.H{"error": "consignment supplier ambiguous"})
 			return
@@ -753,14 +851,15 @@ func StockStatusChangeHandler(c *gin.Context) {
 	base := stockMoveInput{
 		ItemID: lot.ItemID, Qty: qty, UnitCost: avg, MoveType: "status_change",
 		RefType: "status_change", Reason: req.Reason, MoveDate: time.Now().UTC(),
+		EffectiveDate: effectiveDate,
 	}
 	moves := make([]gin.H, 0, 2)
 	out := base
-	out.Key = stockKey{LocationID: locID, LotID: lotID, Source: req.Source, Status: req.FromStatus, SupplierID: supplierID}
+	out.Key = stockKey{LocationID: locID, LotID: lotID, Source: source, Status: fromStatus, SupplierID: supplierID}
 	out.Qty = negateNumeric(qty)
 	for _, in := range []stockMoveInput{out, func() stockMoveInput {
 		v := base
-		v.Key = stockKey{LocationID: locID, LotID: lotID, Source: req.Source, Status: req.ToStatus, SupplierID: supplierID}
+		v.Key = stockKey{LocationID: locID, LotID: lotID, Source: source, Status: req.ToStatus, SupplierID: supplierID}
 		return v
 	}()} {
 		moveID, errM := applyStockMove(c.Request.Context(), q, merchantID, AuthCompanyID(c), AuthUserID(c), in)
@@ -1629,6 +1728,7 @@ func validOpsHistoryKind(k string) bool {
 // @Param source query string false "Balance source filter"
 // @Param date_from query string false "YYYY-MM-DD inclusive"
 // @Param date_to query string false "YYYY-MM-DD inclusive"
+// @Param q query string false "Search item name, lot batch no, or reason (ILIKE)"
 // @Param limit query int false "Page size (fallback default 20)"
 // @Param offset query int false "Page offset"
 // @Success 200 {object} apiResponse
@@ -1680,6 +1780,7 @@ func StockOpsHistoryHandler(c *gin.Context) {
 		Source:     nargQueryText(c, "source"),
 		FromDate:   fromDate,
 		ToDate:     toDate,
+		Q:          nargQueryText(c, "q"),
 	}
 	rows, err := q.ListStockOpsHistoryPaged(c.Request.Context(), sqlcgen.ListStockOpsHistoryPagedParams{
 		MerchantID: filters.MerchantID,
@@ -1689,6 +1790,7 @@ func StockOpsHistoryHandler(c *gin.Context) {
 		Source:     filters.Source,
 		FromDate:   filters.FromDate,
 		ToDate:     filters.ToDate,
+		Q:          filters.Q,
 		Limit:      pgtype.Int4{Int32: limit, Valid: true},
 		Offset:     pgtype.Int4{Int32: offset, Valid: true},
 	})
@@ -1721,6 +1823,7 @@ func StockOpsHistoryHandler(c *gin.Context) {
 			"source":          r.Source,
 			"reason":          textOrNil(r.Reason),
 			"ref_id":          uuidOrNil(r.RefID),
+			"effective_date":  tsOrNil(r.EffectiveAt),
 			"created_at":      tsOrNil(r.CreatedAt),
 			"created_by_name": createdByName,
 		})

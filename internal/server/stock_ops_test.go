@@ -361,6 +361,36 @@ func TestStockOps_Adjustment(t *testing.T) {
 	if status != http.StatusBadRequest || opsErr(out) != "lot does not belong to item" {
 		t.Fatalf("foreign lot expected 400, got %d: %v", status, out)
 	}
+
+	// Subtest (plan 2026-12-07-gudang-p2b-api-mockup-align): location_id
+	// opsional — hilang → default lokasi lot pada inventory.stock_balance.
+	t.Run("location default", func(t *testing.T) {
+		e2 := opsSetup(t, "adjustdef", "081234573013")
+		lotD := opsSeedLot(t, ctx, e2, "A-DEF", opsED(150))
+		opsSeedBalanceAt(t, ctx, e2, e2.w.location, lotD, "purchase", 4_000)
+		pathD := "/api/v1/merchants/" + e2.w.merchantStr + "/stock/adjustments"
+		status, out := opsRequest(t, e2, http.MethodPost, pathD, map[string]any{
+			"item_id": e2.w.item.String(), "lot_id": lotD.String(),
+			"source": "purchase", "status": "available",
+			"quantity": "1", "reason": "panel tanpa lokasi",
+		})
+		if status != http.StatusCreated {
+			t.Fatalf("adjust without location expected 201, got %d: %v", status, out)
+		}
+		if got := opsBalanceQty(t, e2, e2.w.location, lotD, "purchase", "available"); got != "5.000" {
+			t.Fatalf("balance after default-location adjust = %s, want 5.000", got)
+		}
+		// Lot tanpa saldo aktif → 400.
+		lotE := opsSeedLot(t, ctx, e2, "A-EMPTY", opsED(150))
+		status, out = opsRequest(t, e2, http.MethodPost, pathD, map[string]any{
+			"item_id": e2.w.item.String(), "lot_id": lotE.String(),
+			"source": "purchase", "status": "available",
+			"quantity": "1", "reason": "lot kosong",
+		})
+		if status != http.StatusBadRequest || opsErr(out) != "lot has no matching stock balance" {
+			t.Fatalf("empty-lot adjust expected 400, got %d: %v", status, out)
+		}
+	})
 }
 
 // TestStockOps_StatusChangeAndRecall — quarantine move pair and lot recall.
@@ -409,6 +439,74 @@ func TestStockOps_StatusChangeAndRecall(t *testing.T) {
 		"SELECT is_recalled FROM inventory.lot WHERE id = $1", lot).Scan(&recalled); err != nil || !recalled {
 		t.Fatalf("lot recalled = %v (err %v), want true", recalled, err)
 	}
+
+	// Subtest (plan 2026-12-07-gudang-p2b-api-mockup-align): panel inline —
+	// location/source/from_status/quantity opsional (default dari saldo lot
+	// pada stock_balance) + tanggal efektif opsional tersimpan di
+	// stock_move.effective_date (migrasi 000128).
+	t.Run("panel defaults and effective date", func(t *testing.T) {
+		e2 := opsSetup(t, "statusdef", "081234573014")
+		lotD := opsSeedLot(t, ctx, e2, "S-DEF", opsED(200))
+		opsSeedBalanceAt(t, ctx, e2, e2.w.location, lotD, "purchase", 6_000)
+		path := "/api/v1/merchants/" + e2.w.merchantStr + "/stock/status-change"
+		// Hanya lot + status tujuan + tanggal efektif: quantity default =
+		// sisa saldo lot (6.000), from_status default available (status kini).
+		status, out := opsRequest(t, e2, http.MethodPost, path, map[string]any{
+			"lot_id": lotD.String(), "to_status": "quarantine",
+			"reason": "karantina panel", "effective_date": "2026-12-01",
+		})
+		if status != http.StatusCreated {
+			t.Fatalf("panel status change expected 201, got %d: %v", status, out)
+		}
+		if got := opsBalanceQty(t, e2, e2.w.location, lotD, "purchase", "available"); got != "0.000" {
+			t.Fatalf("available after panel status change = %s, want 0.000", got)
+		}
+		if got := opsBalanceQty(t, e2, e2.w.location, lotD, "purchase", "quarantine"); got != "6.000" {
+			t.Fatalf("quarantine after panel status change = %s, want 6.000", got)
+		}
+		// Tanggal efektif tersimpan di kedua move status_change.
+		var n int
+		if err := e2.w.pool.QueryRow(ctx, `
+			SELECT count(*) FROM inventory.stock_move
+			WHERE lot_id = $1 AND move_type = 'status_change'
+			  AND effective_date = DATE '2026-12-01'`, lotD).Scan(&n); err != nil || n != 2 {
+			t.Fatalf("moves with effective_date = %d (err %v), want 2", n, err)
+		}
+		// Riwayat: move ber-tanggal efektif menampilkannya; move tanpa
+		// tanggal efektif (receipt seed) menampilkan COALESCE → created_at.
+		// Tidak ada filter kind=receipt (bukan kind operasional ops-history)
+		// → ambil semua dan cari baris receipt-nya.
+		histPath := "/api/v1/merchants/" + e2.w.merchantStr + "/stock/ops-history"
+		status, out = opsRequest(t, e2, http.MethodGet, histPath+"?limit=10&offset=0", nil)
+		if status != http.StatusOK {
+			t.Fatalf("GET ops-history: %d %v", status, out)
+		}
+		histRows := out["data"].([]any)
+		if len(histRows) != 3 {
+			t.Fatalf("ops-history rows: %d (%v)", len(histRows), out)
+		}
+		var scRow, rcRow map[string]any
+		for _, raw := range histRows {
+			row := raw.(map[string]any)
+			switch row["kind"] {
+			case "status_change":
+				if scRow == nil {
+					scRow = row
+				}
+			case "receipt":
+				rcRow = row
+			}
+		}
+		if scRow == nil || rcRow == nil {
+			t.Fatalf("riwayat kurang baris: %v", histRows)
+		}
+		if scRow["effective_date"] == nil || scRow["effective_date"] == "" {
+			t.Fatalf("effective_date hilang dari riwayat status_change: %v", scRow)
+		}
+		if rcRow["effective_date"] == nil || rcRow["effective_date"] != rcRow["created_at"] {
+			t.Fatalf("COALESCE(effective_date, created_at) gagal: %v", rcRow)
+		}
+	})
 }
 
 // TestStockOps_CountPost — snapshot, counted lines with reasons, posting

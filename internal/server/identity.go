@@ -410,12 +410,78 @@ type repackInLineRequest struct {
 }
 
 type saveRepackRequest struct {
-	OutLocationID string                 `json:"out_location_id" binding:"required"`
-	InLocationID  string                 `json:"in_location_id" binding:"required"`
+	OutLocationID string                 `json:"out_location_id"`
+	InLocationID  string                 `json:"in_location_id"`
 	Note          string                 `json:"note"`
 	OutLines      []repackOutLineRequest `json:"out_lines" binding:"required,min=1,dive"`
 	InLines       []repackInLineRequest  `json:"in_lines" binding:"required,min=1,dive"`
 	RowVersion    int64                  `json:"row_version"`
+}
+
+// resolveRepackLocations applies the inline-panel defaults (plan 2026-12-07-
+// gudang-p2b-api-mockup-align): a missing out/in location falls back to the
+// source lot's stock_balance location (first out line, at the line's source).
+// ok=false with the 4xx response already written on failure.
+func resolveRepackLocations(c *gin.Context, q *sqlcgen.Queries, merchantID pgtype.UUID, req saveRepackRequest) (pgtype.UUID, pgtype.UUID, bool) {
+	var outID, inID pgtype.UUID
+	if req.OutLocationID != "" {
+		id, ok := parseUUID(req.OutLocationID)
+		if !ok {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid location"})
+			return outID, inID, false
+		}
+		outID = id
+	}
+	if req.InLocationID != "" {
+		id, ok := parseUUID(req.InLocationID)
+		if !ok {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid location"})
+			return outID, inID, false
+		}
+		inID = id
+	}
+	if outID.Valid && inID.Valid {
+		return outID, inID, true
+	}
+	if len(req.OutLines) == 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid location"})
+		return outID, inID, false
+	}
+	lotID, ok := parseUUID(req.OutLines[0].LotID)
+	if !ok {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid line reference"})
+		return outID, inID, false
+	}
+	slots, err := q.ListLotActiveBalances(c.Request.Context(), sqlcgen.ListLotActiveBalancesParams{
+		MerchantID: merchantID, LotID: lotID,
+	})
+	if err != nil {
+		respondInternalError(c, err)
+		return outID, inID, false
+	}
+	// Distinct locations of the source lot at the line's source.
+	locs := make([]pgtype.UUID, 0, 1)
+	seen := map[pgtype.UUID]bool{}
+	for _, s := range slots {
+		if s.Source != req.OutLines[0].Source {
+			continue
+		}
+		if !seen[s.LocationID] {
+			seen[s.LocationID] = true
+			locs = append(locs, s.LocationID)
+		}
+	}
+	if len(locs) != 1 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "lot location is ambiguous; specify out/in location"})
+		return outID, inID, false
+	}
+	if !outID.Valid {
+		outID = locs[0]
+	}
+	if !inID.Valid {
+		inID = locs[0]
+	}
+	return outID, inID, true
 }
 
 func repackOutLineJSON(l sqlcgen.InventoryRepackOutLine) gin.H {
@@ -599,17 +665,17 @@ func CreateRepackHandler(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	outID, okO := parseUUID(req.OutLocationID)
-	inID, okI := parseUUID(req.InLocationID)
-	if !okO || !okI {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid location"})
+	q := sqlcgen.New(TxFromContext(c))
+	outID, inID, ok := resolveRepackLocations(c, q, merchantID, req)
+	if !ok {
 		return
 	}
-	if outID == inID {
+	// "locations must differ" only for requests that explicitly send both
+	// locations; the inline panel defaults both to the source lot location.
+	if req.OutLocationID != "" && req.InLocationID != "" && outID == inID {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "locations must differ"})
 		return
 	}
-	q := sqlcgen.New(TxFromContext(c))
 	if _, ok := loadMerchantRoom(c, q, outID, merchantID); !ok {
 		return
 	}
@@ -756,13 +822,13 @@ func PatchRepackHandler(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	outID, okO := parseUUID(req.OutLocationID)
-	inID, okI := parseUUID(req.InLocationID)
-	if !okO || !okI {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid location"})
+	outID, inID, okLoc := resolveRepackLocations(c, q, r.MerchantID, req)
+	if !okLoc {
 		return
 	}
-	if outID == inID {
+	// "locations must differ" only for requests that explicitly send both
+	// locations; the inline panel defaults both to the source lot location.
+	if req.OutLocationID != "" && req.InLocationID != "" && outID == inID {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "locations must differ"})
 		return
 	}

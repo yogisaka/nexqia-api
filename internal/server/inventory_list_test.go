@@ -371,7 +371,9 @@ func TestInventoryListStockOnHand(t *testing.T) {
 	if meta["total_value"] != "15000.00" {
 		t.Fatalf("total_value: %v", meta["total_value"])
 	}
-	if len(ilstCounts(t, out)) != 5 {
+	// The sixth bucket idle arrives with plan P3b Task 6 (b) — the count
+	// contract grows from 5 to 6 keys.
+	if len(ilstCounts(t, out)) != 6 {
 		t.Fatalf("counts keys: %v", ilstCounts(t, out))
 	}
 
@@ -384,9 +386,10 @@ func TestInventoryListStockOnHand(t *testing.T) {
 		t.Fatalf("limit=500 must fall back to 20, got %v", meta["limit"])
 	}
 
-	// chip=idle is not available yet (bucket arrives with plan P3b) → 400.
+	// chip=idle is valid since plan P3b Task 6 (b) → 200 (the P1a rejection
+	// branch was removed by that contract).
 	status, out = ilstGet(t, e, "?limit=10&offset=0&chip=idle")
-	if status != http.StatusBadRequest || out["error"] != "INVALID_PARAM" {
+	if status != http.StatusOK {
 		t.Fatalf("chip=idle: %d %v", status, out)
 	}
 	// Unknown flag value → 400.
@@ -1421,6 +1424,26 @@ func TestInventoryListOpsHistory(t *testing.T) {
 	if meta, _ := out["meta"].(map[string]any); meta["total"] != float64(2) {
 		t.Fatalf("source=purchase total: %v", meta["total"])
 	}
+
+	// Subtest (plan 2026-12-07-gudang-p2b-api-mockup-align): param q —
+	// ILIKE kode lot / nama item / alasan; tanpa q perilaku lama (dua baris
+	// di atas).
+	t.Run("q", func(t *testing.T) {
+		status, out := ilstGetPath(t, e, ilstOpsHistoryPath(e), "?limit=10&offset=0&q=IL-OPS")
+		if status != http.StatusOK {
+			t.Fatalf("GET q=IL-OPS: %d %v", status, out)
+		}
+		if meta, _ := out["meta"].(map[string]any); meta["total"] != float64(2) {
+			t.Fatalf("q=IL-OPS total: %v", meta["total"])
+		}
+		status, out = ilstGetPath(t, e, ilstOpsHistoryPath(e), "?limit=10&offset=0&q=zzz-tak-ada")
+		if status != http.StatusOK {
+			t.Fatalf("GET q tanpa hasil: %d %v", status, out)
+		}
+		if meta, _ := out["meta"].(map[string]any); meta["total"] != float64(0) {
+			t.Fatalf("q tanpa hasil total: %v", meta["total"])
+		}
+	})
 }
 
 // TestInventoryListStockCounts — envelope opname list (Task 3 b): kunci

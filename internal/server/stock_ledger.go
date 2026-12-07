@@ -82,6 +82,10 @@ type stockMoveInput struct {
 	ReversalOf     pgtype.UUID // set on reversal moves (spec §4.1.7)
 	MoveDate       time.Time
 	ReceivedAt     time.Time // only used when the balance row is created here
+	// Effective date of a status change record (plan 2026-12-07-gudang-p2b-
+	// api-mockup-align): nullable column inventory.stock_move.effective_date;
+	// zero value = NULL and the history shows the transaction time.
+	EffectiveDate pgtype.Date
 }
 
 // applyStockMove writes one move and its balance delta inside the caller's
@@ -155,6 +159,7 @@ func applyStockMove(ctx context.Context, q *sqlcgen.Queries, merchantID, company
 		Reason:         pgText(in.Reason),
 		OverrideReason: pgText(in.OverrideReason),
 		CreatedBy:      userID,
+		EffectiveDate:  in.EffectiveDate,
 	})
 	if err != nil {
 		return pgtype.UUID{}, fmt.Errorf("write stock move: %w", err)
