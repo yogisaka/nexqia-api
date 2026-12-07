@@ -12,6 +12,7 @@ import (
 	"errors"
 	"math/big"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -72,6 +73,153 @@ func optionalQueryDate(c *gin.Context, name string) (pgtype.Date, bool) {
 
 // §4.6 stock on hand + valuation.
 
+// stockOnHandFilter is the shared filter set built ONCE and reused by the
+// paged list, the total count and the bucket counts (plan 2026-12-05-gudang-
+// p1a-api-list-stok Task 1; pattern incident.go:385-411).
+type stockOnHandFilter struct {
+	MerchantID    pgtype.UUID
+	Q             pgtype.Text
+	ItemID        pgtype.UUID
+	LocationID    pgtype.UUID
+	Source        pgtype.Text
+	Status        pgtype.Text
+	DrugClass     pgtype.Text
+	FlagOot       pgtype.Bool
+	FlagHighAlert pgtype.Bool
+	FlagLasa      pgtype.Bool
+	Chip          pgtype.Text
+	ChipDateEd30  pgtype.Date
+	ChipDateEdM1  pgtype.Date
+	ChipDateEdM2  pgtype.Date
+}
+
+// stockOnHandBucketDates derives the chip/bucket cut dates from the
+// merchant-local day (merchant_day.go) and its near-expiry settings
+// (defaults 3 and 6 months when no setting row exists, like the
+// near-expiry report).
+func stockOnHandBucketDates(c *gin.Context, q *sqlcgen.Queries, merchantID pgtype.UUID) (today time.Time, ed30, edM1, edM2 pgtype.Date, ok bool) {
+	loc, errLoc := merchantLocation(c.Request.Context(), q, merchantID)
+	if errLoc != nil {
+		respondInternalError(c, errLoc)
+		return time.Time{}, pgtype.Date{}, pgtype.Date{}, pgtype.Date{}, false
+	}
+	t, errDay := txDayStart(c.Request.Context(), q, loc)
+	if errDay != nil {
+		respondInternalError(c, errDay)
+		return time.Time{}, pgtype.Date{}, pgtype.Date{}, pgtype.Date{}, false
+	}
+	m1, m2 := int16(3), int16(6)
+	setting, err := q.GetMerchantNearExpiryMonths(c.Request.Context(), merchantID)
+	if err == nil {
+		m1, m2 = setting.NearExpiryMonths1, setting.NearExpiryMonths2
+	} else if !errors.Is(err, pgx.ErrNoRows) {
+		respondInternalError(c, err)
+		return time.Time{}, pgtype.Date{}, pgtype.Date{}, pgtype.Date{}, false
+	}
+	date := func(t time.Time) pgtype.Date {
+		y, m, d := t.Date()
+		return pgtype.Date{Time: time.Date(y, m, d, 0, 0, 0, 0, time.UTC), Valid: true}
+	}
+	return t, date(t.AddDate(0, 0, 30)), date(t.AddDate(0, int(m1), 0)), date(t.AddDate(0, int(m2), 0)), true
+}
+
+// parseStockOnHandPagedParams validates the envelope-mode filters; any
+// invalid value writes 400 INVALID_PARAM and returns false.
+func parseStockOnHandPagedParams(c *gin.Context, f *stockOnHandFilter) bool {
+	f.Q = nargQueryText(c, "q")
+	f.Source = nargQueryText(c, "source")
+	f.DrugClass = nargQueryText(c, "drug_class")
+	if v := c.Query("item_id"); v != "" {
+		id, valid := parseUUID(v)
+		if !valid {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "INVALID_PARAM"})
+			return false
+		}
+		f.ItemID = id
+	}
+	if v := c.Query("location_id"); v != "" {
+		id, valid := parseUUID(v)
+		if !valid {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "INVALID_PARAM"})
+			return false
+		}
+		f.LocationID = id
+	}
+	if v := c.Query("status"); v != "" && !validStockStatus(v) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "INVALID_PARAM"})
+		return false
+	}
+	f.Status = nargQueryText(c, "status")
+	if v := c.Query("flags"); v != "" {
+		for _, flag := range strings.Split(v, ",") {
+			switch flag {
+			case "oot":
+				f.FlagOot = pgtype.Bool{Bool: true, Valid: true}
+			case "high_alert":
+				f.FlagHighAlert = pgtype.Bool{Bool: true, Valid: true}
+			case "lasa":
+				f.FlagLasa = pgtype.Bool{Bool: true, Valid: true}
+			default:
+				c.JSON(http.StatusBadRequest, gin.H{"error": "INVALID_PARAM"})
+				return false
+			}
+		}
+	}
+	switch v := c.Query("chip"); v {
+	case "":
+	case "ed_30", "ed_m1", "ed_m2", "below_min":
+		f.Chip = pgtype.Text{String: v, Valid: true}
+	default: // includes "idle" — bucket arrives with plan P3b
+		c.JSON(http.StatusBadRequest, gin.H{"error": "INVALID_PARAM"})
+		return false
+	}
+	return true
+}
+
+// stockOnHandRowJSON renders one flat on-hand row with the contract key set
+// (19a #9). exp_days = expiry_date − today in the merchant timezone.
+func stockOnHandRowJSON(r sqlcgen.ListStockOnHandPagedRow, today time.Time) gin.H {
+	var expDays any
+	if r.ExpiryDate.Valid {
+		ty, tm, td := today.Date()
+		dy, dm, dd := r.ExpiryDate.Time.In(today.Location()).Date()
+		t0 := time.Date(ty, tm, td, 0, 0, 0, 0, today.Location())
+		d0 := time.Date(dy, dm, dd, 0, 0, 0, 0, today.Location())
+		expDays = int(d0.Sub(t0).Hours() / 24)
+	}
+	return gin.H{
+		"id":            r.ID.String(),
+		"item_id":       r.ItemID.String(),
+		"item_code":     r.ItemCode,
+		"item_name":     r.ItemName,
+		"item_kind":     r.ItemKind,
+		"drug_class":    textOrNil(r.DrugClass),
+		"is_high_alert": r.IsHighAlert,
+		"is_lasa":       r.IsLasa,
+		"is_oot":        r.IsOot,
+		"nie":           textOrNil(r.Nie),
+		"location_id":   r.LocationID.String(),
+		"location_code": r.LocationCode,
+		"location_name": r.LocationName,
+		"lot_id":        r.LotID.String(),
+		"batch_no":      r.BatchNo,
+		"expiry_date":   dateOrNil(r.ExpiryDate),
+		"exp_days":      expDays,
+		"qty_on_hand":   numericExact(r.QtyOnHand),
+		"unit_code":     textOrNil(r.UnitCode),
+		"unit_cost":     numericExact(r.UnitCost),
+		"value":         numericExact(r.Value),
+		"source":        r.Source,
+		"status":        r.Status,
+		"is_recalled":   r.IsRecalled,
+		"min_qty":       numericExactOrNil(r.MinQty),
+		"max_qty":       numericExactOrNil(r.MaxQty),
+		"last_move_at":  tsOrNil(r.LastMoveAt),
+		"track_serial":  r.TrackSerial,
+		"track_expiry":  r.TrackExpiry,
+	}
+}
+
 // StockOnHandHandler godoc
 // @Summary Stock on hand per location/item/lot with valuation
 // @Tags inventory
@@ -82,6 +230,11 @@ func optionalQueryDate(c *gin.Context, name string) (pgtype.Date, bool) {
 // @Param item_id query string false "Filter by item UUID"
 // @Param q query string false "Search item code or name"
 // @Param status query string false "available|quarantine|damaged"
+// @Param chip query string false "ed_30|ed_m1|ed_m2|below_min (idle arrives with plan P3b)"
+// @Param flags query string false "Comma list of oot|high_alert|lasa (AND)"
+// @Param drug_class query string false "Drug class filter"
+// @Param limit query int false "Page size (envelope mode; fallback default 20)"
+// @Param offset query int false "Page offset (envelope mode)"
 // @Success 200 {object} apiResponse
 // @Router /merchants/{id}/stock [get]
 func StockOnHandHandler(c *gin.Context) {
@@ -93,6 +246,18 @@ func StockOnHandHandler(c *gin.Context) {
 	if !RequirePermissionForMerchant(c, PermStockView, merchantID) {
 		return
 	}
+	// Dual-shape: no limit/offset → the legacy response, byte-compatible
+	// (additive-only rollout, plan 2026-12-05-gudang-p1a-api-list-stok).
+	if c.Query("limit") == "" && c.Query("offset") == "" {
+		stockOnHandLegacy(c, merchantID)
+		return
+	}
+	stockOnHandPaged(c, merchantID)
+}
+
+// stockOnHandLegacy is the pre-r4 on-hand response (legacy shape kept for
+// the live menu; stock_report_test.go asserts it unchanged).
+func stockOnHandLegacy(c *gin.Context, merchantID pgtype.UUID) {
 	locID, okL := optionalQueryUUID(c, "location_id")
 	if !okL {
 		return
@@ -166,6 +331,108 @@ func StockOnHandHandler(c *gin.Context) {
 		"rows":        out,
 		"total_value": total.FloatString(2),
 	}, "meta": gin.H{}})
+}
+
+// stockOnHandPaged serves the envelope mode: {data:[rows],meta:{limit,
+// offset,total,total_value,counts}} with chip/drug-class/flag filters.
+func stockOnHandPaged(c *gin.Context, merchantID pgtype.UUID) {
+	q := sqlcgen.New(TxFromContext(c))
+	limit, offset := paginationParamsDefault(c, 20)
+	var f stockOnHandFilter
+	f.MerchantID = merchantID
+	if !parseStockOnHandPagedParams(c, &f) {
+		return
+	}
+	today, ed30, edM1, edM2, okDay := stockOnHandBucketDates(c, q, merchantID)
+	if !okDay {
+		return
+	}
+	f.ChipDateEd30, f.ChipDateEdM1, f.ChipDateEdM2 = ed30, edM1, edM2
+	rows, err := q.ListStockOnHandPaged(c.Request.Context(), sqlcgen.ListStockOnHandPagedParams{
+		MerchantID:    f.MerchantID,
+		Q:             f.Q,
+		ItemID:        f.ItemID,
+		LocationID:    f.LocationID,
+		Source:        f.Source,
+		Status:        f.Status,
+		DrugClass:     f.DrugClass,
+		FlagOot:       f.FlagOot,
+		FlagHighAlert: f.FlagHighAlert,
+		FlagLasa:      f.FlagLasa,
+		Chip:          f.Chip,
+		ChipDateEd30:  f.ChipDateEd30,
+		ChipDateEdM1:  f.ChipDateEdM1,
+		ChipDateEdM2:  f.ChipDateEdM2,
+		Limit:         pgtype.Int4{Int32: limit, Valid: true},
+		Offset:        pgtype.Int4{Int32: offset, Valid: true},
+	})
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	total, err := q.CountStockOnHand(c.Request.Context(), sqlcgen.CountStockOnHandParams{
+		MerchantID:    f.MerchantID,
+		Q:             f.Q,
+		ItemID:        f.ItemID,
+		LocationID:    f.LocationID,
+		Source:        f.Source,
+		Status:        f.Status,
+		DrugClass:     f.DrugClass,
+		FlagOot:       f.FlagOot,
+		FlagHighAlert: f.FlagHighAlert,
+		FlagLasa:      f.FlagLasa,
+		Chip:          f.Chip,
+		ChipDateEd30:  f.ChipDateEd30,
+		ChipDateEdM1:  f.ChipDateEdM1,
+		ChipDateEdM2:  f.ChipDateEdM2,
+	})
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	// Counts follow every non-chip filter but never the chip (review focus #3).
+	buckets, err := q.CountStockOnHandBuckets(c.Request.Context(), sqlcgen.CountStockOnHandBucketsParams{
+		MerchantID:    f.MerchantID,
+		Q:             f.Q,
+		ItemID:        f.ItemID,
+		LocationID:    f.LocationID,
+		Source:        f.Source,
+		Status:        f.Status,
+		DrugClass:     f.DrugClass,
+		FlagOot:       f.FlagOot,
+		FlagHighAlert: f.FlagHighAlert,
+		FlagLasa:      f.FlagLasa,
+		Ed30Date:      f.ChipDateEd30,
+		EdM1Date:      f.ChipDateEdM1,
+		EdM2Date:      f.ChipDateEdM2,
+	})
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	out, outTotal := make([]gin.H, 0, len(rows)), new(big.Rat)
+	for _, r := range rows {
+		outTotal.Add(outTotal, ratFromString(numericExact(r.Value)))
+		out = append(out, stockOnHandRowJSON(r, today))
+	}
+	outCount, errCount := q.CountStockLevelsOutOfStock(c.Request.Context(), merchantID)
+	if errCount != nil {
+		respondInternalError(c, errCount)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"data": out, "meta": gin.H{
+		"limit":       limit,
+		"offset":      offset,
+		"total":       total,
+		"total_value": outTotal.FloatString(2),
+		"counts": gin.H{
+			"ed_30":     buckets.Ed30,
+			"ed_m1":     buckets.EdM1,
+			"ed_m2":     buckets.EdM2,
+			"below_min": buckets.BelowMin,
+			"out":       outCount,
+		},
+	}})
 }
 
 // §4.6 stock card.

@@ -357,6 +357,134 @@ WHERE b.merchant_id = $1 AND b.quantity > 0
   AND (sqlc.narg('q')::text IS NULL OR i.code ILIKE '%' || sqlc.narg('q') || '%' OR i.name ILIKE '%' || sqlc.narg('q') || '%')
 ORDER BY b.location_id, i.code, l.batch_no, b.id;
 
+-- Paged on-hand rows (plan 2026-12-05-gudang-p1a-api-list-stok Task 1,
+-- spec r4 §4.1/§5.1): flat rows for the `{data:[...],meta:{...}}` envelope
+-- with chip/drug-class/flag filters. The legacy ListStockOnHand above stays
+-- untouched for the old response shape (dual-shape rollout). NULL limit /
+-- offset mean unbounded (export path); the list handler always sends ints.
+-- name: ListStockOnHandPaged :many
+SELECT sb.id, sb.location_id, sb.source, sb.status, sb.quantity AS qty_on_hand,
+       l.id AS lot_id, l.batch_no, l.expiry_date, l.is_recalled,
+       i.id AS item_id, i.code AS item_code, i.name AS item_name,
+       i.item_kind, i.drug_class, i.nie,
+       i.is_oot, i.is_high_alert, i.is_lasa,
+       i.track_serial, i.track_expiry,
+       loc.code AS location_code, loc.name AS location_name,
+       u.code AS unit_code,
+       COALESCE(ic.avg_cost, 0)::numeric AS unit_cost,
+       ROUND(sb.quantity * COALESCE(ic.avg_cost, 0), 2)::numeric AS value,
+       sl.min_qty, sl.max_qty,
+       lm.last_move_at::timestamptz AS last_move_at
+FROM inventory.stock_balance sb
+JOIN inventory.lot l ON l.id = sb.lot_id
+JOIN inventory.item i ON i.id = sb.item_id
+JOIN core.location loc ON loc.id = sb.location_id
+LEFT JOIN inventory.unit u ON u.id = i.base_unit_id
+LEFT JOIN inventory.item_cost ic ON ic.merchant_id = sb.merchant_id AND ic.item_id = sb.item_id
+LEFT JOIN inventory.stock_level sl ON sl.merchant_id = sb.merchant_id
+     AND sl.item_id = sb.item_id AND sl.location_id = sb.location_id
+LEFT JOIN LATERAL (
+    SELECT MAX(m.created_at) AS last_move_at FROM inventory.stock_move m
+    WHERE m.merchant_id = sb.merchant_id AND m.location_id = sb.location_id
+      AND m.item_id = sb.item_id
+) lm ON TRUE
+LEFT JOIN LATERAL (
+    SELECT SUM(b2.quantity) AS qty FROM inventory.stock_balance b2
+    WHERE b2.merchant_id = sb.merchant_id AND b2.location_id = sb.location_id
+      AND b2.item_id = sb.item_id AND b2.status = 'available'
+) av ON TRUE
+WHERE sb.merchant_id = sqlc.arg('merchant_id')::uuid AND sb.quantity > 0
+  AND (sqlc.narg('q')::text IS NULL OR i.name ILIKE '%' || sqlc.narg('q') || '%')
+  AND (sqlc.narg('item_id')::uuid IS NULL OR sb.item_id = sqlc.narg('item_id'))
+  AND (sqlc.narg('location_id')::uuid IS NULL OR sb.location_id = sqlc.narg('location_id'))
+  AND (sqlc.narg('source')::text IS NULL OR sb.source = sqlc.narg('source'))
+  AND (sqlc.narg('status')::text IS NULL OR sb.status = sqlc.narg('status'))
+  AND (sqlc.narg('drug_class')::text IS NULL OR i.drug_class = sqlc.narg('drug_class'))
+  AND (sqlc.narg('flag_oot')::bool IS NULL OR i.is_oot)
+  AND (sqlc.narg('flag_high_alert')::bool IS NULL OR i.is_high_alert)
+  AND (sqlc.narg('flag_lasa')::bool IS NULL OR i.is_lasa)
+  AND (
+    sqlc.narg('chip')::text IS NULL
+    OR (sqlc.narg('chip') = 'ed_30' AND l.expiry_date IS NOT NULL AND l.expiry_date <= sqlc.arg('chip_date_ed_30')::date)
+    OR (sqlc.narg('chip') = 'ed_m1' AND l.expiry_date IS NOT NULL AND l.expiry_date <= sqlc.arg('chip_date_ed_m1')::date)
+    OR (sqlc.narg('chip') = 'ed_m2' AND l.expiry_date IS NOT NULL AND l.expiry_date <= sqlc.arg('chip_date_ed_m2')::date)
+    OR (sqlc.narg('chip') = 'below_min' AND sl.min_qty IS NOT NULL AND sl.min_qty > 0
+        AND COALESCE(av.qty, 0) < sl.min_qty)
+  )
+ORDER BY i.name, l.expiry_date NULLS LAST, sb.id
+LIMIT sqlc.narg('limit')::int OFFSET sqlc.narg('offset')::int;
+
+-- Filtered row count for the on-hand envelope (identical non-chip filters
+-- plus the active chip — total follows every filter incl. chip).
+-- name: CountStockOnHand :one
+SELECT COUNT(*)::bigint
+FROM inventory.stock_balance sb
+JOIN inventory.lot l ON l.id = sb.lot_id
+JOIN inventory.item i ON i.id = sb.item_id
+LEFT JOIN inventory.stock_level sl ON sl.merchant_id = sb.merchant_id
+     AND sl.item_id = sb.item_id AND sl.location_id = sb.location_id
+LEFT JOIN LATERAL (
+    SELECT SUM(b2.quantity) AS qty FROM inventory.stock_balance b2
+    WHERE b2.merchant_id = sb.merchant_id AND b2.location_id = sb.location_id
+      AND b2.item_id = sb.item_id AND b2.status = 'available'
+) av ON TRUE
+WHERE sb.merchant_id = sqlc.arg('merchant_id')::uuid AND sb.quantity > 0
+  AND (sqlc.narg('q')::text IS NULL OR i.name ILIKE '%' || sqlc.narg('q') || '%')
+  AND (sqlc.narg('item_id')::uuid IS NULL OR sb.item_id = sqlc.narg('item_id'))
+  AND (sqlc.narg('location_id')::uuid IS NULL OR sb.location_id = sqlc.narg('location_id'))
+  AND (sqlc.narg('source')::text IS NULL OR sb.source = sqlc.narg('source'))
+  AND (sqlc.narg('status')::text IS NULL OR sb.status = sqlc.narg('status'))
+  AND (sqlc.narg('drug_class')::text IS NULL OR i.drug_class = sqlc.narg('drug_class'))
+  AND (sqlc.narg('flag_oot')::bool IS NULL OR i.is_oot)
+  AND (sqlc.narg('flag_high_alert')::bool IS NULL OR i.is_high_alert)
+  AND (sqlc.narg('flag_lasa')::bool IS NULL OR i.is_lasa)
+  AND (
+    sqlc.narg('chip')::text IS NULL
+    OR (sqlc.narg('chip') = 'ed_30' AND l.expiry_date IS NOT NULL AND l.expiry_date <= sqlc.arg('chip_date_ed_30')::date)
+    OR (sqlc.narg('chip') = 'ed_m1' AND l.expiry_date IS NOT NULL AND l.expiry_date <= sqlc.arg('chip_date_ed_m1')::date)
+    OR (sqlc.narg('chip') = 'ed_m2' AND l.expiry_date IS NOT NULL AND l.expiry_date <= sqlc.arg('chip_date_ed_m2')::date)
+    OR (sqlc.narg('chip') = 'below_min' AND sl.min_qty IS NOT NULL AND sl.min_qty > 0
+        AND COALESCE(av.qty, 0) < sl.min_qty)
+  );
+
+-- meta.counts buckets: follow the non-chip filters only (never the chip).
+-- name: CountStockOnHandBuckets :one
+SELECT
+  COUNT(*) FILTER (WHERE l.expiry_date IS NOT NULL AND l.expiry_date <= sqlc.arg('ed_30_date')::date)::bigint AS ed_30,
+  COUNT(*) FILTER (WHERE l.expiry_date IS NOT NULL AND l.expiry_date <= sqlc.arg('ed_m1_date')::date)::bigint AS ed_m1,
+  COUNT(*) FILTER (WHERE l.expiry_date IS NOT NULL AND l.expiry_date <= sqlc.arg('ed_m2_date')::date)::bigint AS ed_m2,
+  COUNT(*) FILTER (WHERE sl.min_qty IS NOT NULL AND sl.min_qty > 0 AND COALESCE(q.qty, 0) < sl.min_qty)::bigint AS below_min
+FROM inventory.stock_balance sb
+JOIN inventory.lot l ON l.id = sb.lot_id
+JOIN inventory.item i ON i.id = l.item_id
+LEFT JOIN inventory.stock_level sl ON sl.merchant_id = sb.merchant_id
+     AND sl.item_id = i.id AND sl.location_id = sb.location_id
+LEFT JOIN LATERAL (
+  SELECT SUM(b2.quantity) AS qty FROM inventory.stock_balance b2
+  JOIN inventory.lot l2 ON l2.id = b2.lot_id
+  WHERE b2.merchant_id = sb.merchant_id AND l2.item_id = i.id
+    AND b2.location_id = sb.location_id AND b2.status = 'available') q ON TRUE
+WHERE sb.merchant_id = sqlc.arg('merchant_id')::uuid AND sb.quantity > 0
+  AND (sqlc.narg('q')::text IS NULL OR i.name ILIKE '%' || sqlc.narg('q') || '%')
+  AND (sqlc.narg('item_id')::uuid IS NULL OR sb.item_id = sqlc.narg('item_id'))
+  AND (sqlc.narg('location_id')::uuid IS NULL OR sb.location_id = sqlc.narg('location_id'))
+  AND (sqlc.narg('source')::text IS NULL OR sb.source = sqlc.narg('source'))
+  AND (sqlc.narg('status')::text IS NULL OR sb.status = sqlc.narg('status'))
+  AND (sqlc.narg('drug_class')::text IS NULL OR i.drug_class = sqlc.narg('drug_class'))
+  AND (sqlc.narg('flag_oot')::bool IS NULL OR i.is_oot)
+  AND (sqlc.narg('flag_high_alert')::bool IS NULL OR i.is_high_alert)
+  AND (sqlc.narg('flag_lasa')::bool IS NULL OR i.is_lasa);
+
+-- "out" bucket: item×location levels with min_qty > 0 whose available
+-- balance is fully exhausted.
+-- name: CountStockLevelsOutOfStock :one
+SELECT COUNT(*)::bigint
+FROM inventory.stock_level sl
+WHERE sl.merchant_id = sqlc.arg('merchant_id')::uuid AND sl.min_qty > 0
+  AND COALESCE((SELECT SUM(b.quantity) FROM inventory.stock_balance b
+                WHERE b.merchant_id = sl.merchant_id AND b.location_id = sl.location_id
+                  AND b.item_id = sl.item_id AND b.status = 'available'), 0) = 0;
+
 -- name: SumStockCardOpening :one
 SELECT COALESCE(SUM(m.quantity), 0)::numeric AS opening
 FROM inventory.stock_move m

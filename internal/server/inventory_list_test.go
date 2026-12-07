@@ -1,0 +1,408 @@
+//go:build integration
+
+package server_test
+
+// Inventory list endpoints, stock on hand group (plan
+// 2026-12-05-gudang-p1a-api-list-stok Task 1, spec r4 §4.1/§5.1): the
+// envelope mode (?limit=&offset=) with chip/drug-class/flag filters and
+// meta.counts, plus the legacy shape kept byte-compatible (additive-only
+// rollout). Container/tenant seeding mirrors inventory_gate_test.go
+// (newTestPostgresPool + seedAccountOwner + direct-SQL seeds; the pool role
+// owns the tables so raw inserts bypass RLS like setupPinLockTestUser).
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"testing"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/yogisaka/nexqia-api/internal/server"
+)
+
+// ilstEnv is one tenant + router with the gudang seeds the stock list tests
+// share: two warehouse locations, a flagged drug item (OOT + high-alert +
+// LASA + NIE + tracking, avg_cost 1000), a plain drug item, three lots /
+// balances and min/max levels (one below-min, one out-of-stock).
+type ilstEnv struct {
+	pool       *pgxpool.Pool
+	router     *gin.Engine
+	companyID  string
+	merchantID string
+	token      string
+	warehouse  string // location id of "Gudang Uji" (item 1 balances)
+	otherLoc   string // location id of "Gudang Cabang Uji" (item 2 balance)
+}
+
+// ilstPath is the stock on hand endpoint for the env merchant.
+func ilstPath(e *ilstEnv) string {
+	return "/api/v1/merchants/" + e.merchantID + "/stock"
+}
+
+// ilstGet performs an authenticated tenant GET on the stock endpoint with
+// the given query string; returns status + decoded body.
+func ilstGet(t *testing.T, e *ilstEnv, query string) (int, map[string]any) {
+	t.Helper()
+	rec := accountRequest(e.router, http.MethodGet, ilstPath(e)+query, e.token, e.companyID, e.merchantID, nil)
+	out := map[string]any{}
+	_ = json.Unmarshal(rec.Body.Bytes(), &out)
+	return rec.Code, out
+}
+
+// ilstSeedItem inserts one drug item; flagged adds is_oot/is_high_alert/
+// is_lasa (+ note, per chk_item_lasa), NIE and tracking flags.
+func ilstSeedItem(t *testing.T, ctx context.Context, e *ilstEnv, code, name string, flagged bool) string {
+	t.Helper()
+	var unitID string
+	if err := e.pool.QueryRow(ctx,
+		"SELECT id::text FROM inventory.unit WHERE code = 'tablet'").Scan(&unitID); err != nil {
+		t.Fatalf("lookup tablet unit: %v", err)
+	}
+	var id string
+	var err error
+	if flagged {
+		err = e.pool.QueryRow(ctx, `
+			INSERT INTO inventory.item
+				(company_id, code, name, item_kind, pricing_category, base_unit_id, kfa_code,
+				 drug_class, is_oot, is_high_alert, is_lasa, lasa_note, nie, track_serial, track_expiry)
+			VALUES ($1,$2,$3,'drug','generic',$4,'93100090','keras',true,true,true,'Uji LASA','NIE-IL1',true,true)
+			RETURNING id::text`,
+			e.companyID, code, name, unitID).Scan(&id)
+	} else {
+		err = e.pool.QueryRow(ctx, `
+			INSERT INTO inventory.item
+				(company_id, code, name, item_kind, pricing_category, base_unit_id, kfa_code, drug_class)
+			VALUES ($1,$2,$3,'drug','generic',$4,'93100091','bebas')
+			RETURNING id::text`,
+			e.companyID, code, name, unitID).Scan(&id)
+	}
+	if err != nil {
+		t.Fatalf("insert item %s: %v", code, err)
+	}
+	return id
+}
+
+// ilstSeedLot inserts a lot with the given expiry date and returns its id.
+func ilstSeedLot(t *testing.T, ctx context.Context, e *ilstEnv, itemID, batch, expiry string) string {
+	t.Helper()
+	var id string
+	if err := e.pool.QueryRow(ctx, `
+		INSERT INTO inventory.lot (company_id, item_id, batch_no, expiry_date)
+		VALUES ($1,$2,$3,$4) RETURNING id::text`,
+		e.companyID, itemID, batch, expiry).Scan(&id); err != nil {
+		t.Fatalf("insert lot %s: %v", batch, err)
+	}
+	return id
+}
+
+// ilstSeedBalance plants one balance row (quantity in milli, numeric text).
+func ilstSeedBalance(t *testing.T, ctx context.Context, e *ilstEnv, locationID, itemID, lotID, source, status, qty string) {
+	t.Helper()
+	if _, err := e.pool.Exec(ctx, `
+		INSERT INTO inventory.stock_balance
+			(company_id, merchant_id, location_id, item_id, lot_id, source, status, quantity)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+		e.companyID, e.merchantID, locationID, itemID, lotID, source, status, qty); err != nil {
+		t.Fatalf("insert stock_balance %s/%s: %v", lotID, status, err)
+	}
+}
+
+// ilstSetup builds the shared seed world (committed before assertions).
+func ilstSetup(t *testing.T, label, phone string) *ilstEnv {
+	t.Helper()
+	ctx := context.Background()
+	pool := newTestPostgresPool(t, ctx)
+	router := server.NewRouter(pool, newTestRedisClient(t, ctx), testConfig())
+	companyID, merchantID, _, token, _ := seedAccountOwner(t, ctx, pool, router, "il."+label, phone)
+	e := &ilstEnv{pool: pool, router: router, companyID: companyID, merchantID: merchantID, token: token}
+
+	if err := pool.QueryRow(ctx, `
+		INSERT INTO core.location (company_id, merchant_id, kind, code, name, functions)
+		VALUES ($1,$2,'room','GUD-IL','Gudang Uji', ARRAY['warehouse']::text[]) RETURNING id::text`,
+		companyID, merchantID).Scan(&e.warehouse); err != nil {
+		t.Fatalf("insert warehouse: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `
+		INSERT INTO core.location (company_id, merchant_id, kind, code, name, functions)
+		VALUES ($1,$2,'room','GUD-IL2','Gudang Cabang Uji', ARRAY['warehouse']::text[]) RETURNING id::text`,
+		companyID, merchantID).Scan(&e.otherLoc); err != nil {
+		t.Fatalf("insert second warehouse: %v", err)
+	}
+	item1 := ilstSeedItem(t, ctx, e, "ITM-IL-FLAG", "Obat Uji Berflag", true)
+	item2 := ilstSeedItem(t, ctx, e, "ITM-IL-PLAIN", "Obat Uji Polos", false)
+	// avg_cost = 1000/unit → value 10.000 × 1000 = 10000.00 (item 1 only).
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO inventory.item_cost (company_id, merchant_id, item_id, avg_cost)
+		VALUES ($1,$2,$3,1000)`, companyID, merchantID, item1); err != nil {
+		t.Fatalf("insert item_cost: %v", err)
+	}
+	// Balances: item 1 (flagged) two lots at the main warehouse (10 + 5);
+	// item 2 one lot at the second warehouse, below its min (5 < 100).
+	lotA := ilstSeedLot(t, ctx, e, item1, "IL-A", time.Now().UTC().AddDate(0, 0, 10).Format("2006-01-02"))
+	lotB := ilstSeedLot(t, ctx, e, item1, "IL-B", time.Now().UTC().AddDate(0, 0, 400).Format("2006-01-02"))
+	lotC := ilstSeedLot(t, ctx, e, item2, "IL-C", time.Now().UTC().AddDate(0, 0, 10).Format("2006-01-02"))
+	ilstSeedBalance(t, ctx, e, e.warehouse, item1, lotA, "purchase", "available", "10.000")
+	ilstSeedBalance(t, ctx, e, e.warehouse, item1, lotB, "purchase", "available", "5.000")
+	ilstSeedBalance(t, ctx, e, e.otherLoc, item2, lotC, "grant", "available", "5.000")
+	// Levels: item 2 @ other warehouse min 100 → below_min; item 1 @ other
+	// warehouse (no balances there) → out-of-stock bucket.
+	for _, lv := range []struct{ item, loc, min, max string }{
+		{item2, e.otherLoc, "100", "200"},
+		{item1, e.otherLoc, "10", "20"},
+	} {
+		if _, err := pool.Exec(ctx, `
+			INSERT INTO inventory.stock_level (company_id, merchant_id, location_id, item_id, min_qty, max_qty)
+			VALUES ($1,$2,$3,$4,$5,$6)`,
+			companyID, merchantID, lv.loc, lv.item, lv.min, lv.max); err != nil {
+			t.Fatalf("insert stock_level: %v", err)
+		}
+	}
+	return e
+}
+
+// ilstCounts extracts meta.counts from an envelope body.
+func ilstCounts(t *testing.T, out map[string]any) map[string]any {
+	t.Helper()
+	meta, _ := out["meta"].(map[string]any)
+	counts, _ := meta["counts"].(map[string]any)
+	if counts == nil {
+		t.Fatalf("meta.counts missing: %v", out["meta"])
+	}
+	return counts
+}
+
+// ilstRows extracts data rows from an envelope body.
+func ilstRows(t *testing.T, out map[string]any) []map[string]any {
+	t.Helper()
+	raw, _ := out["data"].([]any)
+	rows := make([]map[string]any, 0, len(raw))
+	for _, r := range raw {
+		m, _ := r.(map[string]any)
+		rows = append(rows, m)
+	}
+	return rows
+}
+
+// ilstAssertKeys fails when any of the want keys is missing from row.
+func ilstAssertKeys(t *testing.T, label string, row map[string]any, want []string) {
+	t.Helper()
+	for _, k := range want {
+		if _, ok := row[k]; !ok {
+			t.Fatalf("%s: kunci %s hilang dari baris: %v", label, k, row)
+		}
+	}
+}
+
+// ilstContractKeys = the row key contract of Task 1 (c).
+var ilstContractKeys = []string{
+	"id", "item_id", "item_code", "item_name", "item_kind", "drug_class",
+	"is_high_alert", "is_lasa", "is_oot", "nie",
+	"location_id", "location_code", "location_name",
+	"lot_id", "batch_no", "expiry_date", "exp_days",
+	"qty_on_hand", "unit_code", "unit_cost", "value",
+	"source", "status", "is_recalled", "min_qty", "max_qty",
+	"last_move_at", "track_serial", "track_expiry",
+}
+
+// ilstLegacyRowKeys = the legacy row subset (subset assertion: new keys may
+// be present but the old ones must all be there).
+var ilstLegacyRowKeys = []string{"location", "item", "lot", "source", "status", "quantity", "avg_cost", "value"}
+
+// TestInventoryListStockOnHand — envelope mode: data array + meta{limit,
+// offset,total,total_value,counts}; limit=500 falls back to the default 20
+// (repo semantics, not a clamp); chip=idle and an unknown flag are 400.
+func TestInventoryListStockOnHand(t *testing.T) {
+	e := ilstSetup(t, "onhand", "+62811100301")
+
+	// limit=2&offset=0 → first 2 rows, total counts every filtered row.
+	status, out := ilstGet(t, e, "?limit=2&offset=0")
+	if status != http.StatusOK {
+		t.Fatalf("GET stock paged: %d %v", status, out)
+	}
+	rows := ilstRows(t, out)
+	if len(rows) != 2 {
+		t.Fatalf("want 2 rows, got %d: %v", len(rows), out)
+	}
+	meta, _ := out["meta"].(map[string]any)
+	if meta["limit"] != float64(2) || meta["offset"] != float64(0) || meta["total"] != float64(3) {
+		t.Fatalf("meta: %v", meta)
+	}
+	// total_value = 10 × 1000 + 5 × 1000 + 0 = 15000.00 (all rows, not just
+	// the page).
+	if meta["total_value"] != "15000.00" {
+		t.Fatalf("total_value: %v", meta["total_value"])
+	}
+	if len(ilstCounts(t, out)) != 5 {
+		t.Fatalf("counts keys: %v", ilstCounts(t, out))
+	}
+
+	// limit=500 → out of the accepted 1..200 range → fallback default 20.
+	status, out = ilstGet(t, e, "?limit=500&offset=0")
+	if status != http.StatusOK {
+		t.Fatalf("GET limit=500: %d %v", status, out)
+	}
+	if meta, _ = out["meta"].(map[string]any); meta["limit"] != float64(20) {
+		t.Fatalf("limit=500 must fall back to 20, got %v", meta["limit"])
+	}
+
+	// chip=idle is not available yet (bucket arrives with plan P3b) → 400.
+	status, out = ilstGet(t, e, "?limit=10&offset=0&chip=idle")
+	if status != http.StatusBadRequest || out["error"] != "INVALID_PARAM" {
+		t.Fatalf("chip=idle: %d %v", status, out)
+	}
+	// Unknown flag value → 400.
+	status, out = ilstGet(t, e, "?limit=10&offset=0&flags=bogus")
+	if status != http.StatusBadRequest || out["error"] != "INVALID_PARAM" {
+		t.Fatalf("flags=bogus: %d %v", status, out)
+	}
+}
+
+// TestInventoryListStockCountsMeta — meta.counts follows the non-chip
+// filters (location, source, drug_class, flags) but never the chip itself.
+func TestInventoryListStockCountsMeta(t *testing.T) {
+	e := ilstSetup(t, "counts", "+62811100302")
+
+	// Baseline counts at the main warehouse: ed_30 = 1 (IL-A), and the five
+	// contract keys are present.
+	base, out := ilstGet(t, e, "?limit=10&offset=0&location_id="+e.warehouse)
+	if base != http.StatusOK {
+		t.Fatalf("GET baseline: %d %v", base, out)
+	}
+	counts := ilstCounts(t, out)
+	for _, k := range []string{"ed_30", "ed_m1", "ed_m2", "below_min", "out"} {
+		if _, ok := counts[k]; !ok {
+			t.Fatalf("counts.%s hilang: %v", k, counts)
+		}
+	}
+	if counts["ed_30"] != float64(1) {
+		t.Fatalf("counts.ed_30 (warehouse): %v", counts["ed_30"])
+	}
+
+	// The chip filters the rows but the counts stay identical.
+	status, chipped := ilstGet(t, e, "?limit=10&offset=0&location_id="+e.warehouse+"&chip=ed_30")
+	if status != http.StatusOK {
+		t.Fatalf("GET chip=ed_30: %d %v", status, chipped)
+	}
+	if rows := ilstRows(t, chipped); len(rows) != 1 {
+		t.Fatalf("chip=ed_30 rows: %d (%v)", len(rows), chipped)
+	}
+	chipCounts := ilstCounts(t, chipped)
+	for _, k := range []string{"ed_30", "ed_m1", "ed_m2", "below_min", "out"} {
+		if chipCounts[k] != counts[k] {
+			t.Fatalf("counts.%s berubah saat chip aktif: %v vs %v", k, chipCounts[k], counts[k])
+		}
+	}
+
+	// Counts follow the location filter (other warehouse: ed_30 = 1 via IL-C,
+	// below_min = 1 via its level).
+	status, other := ilstGet(t, e, "?limit=10&offset=0&location_id="+e.otherLoc)
+	if status != http.StatusOK {
+		t.Fatalf("GET other loc: %d %v", status, other)
+	}
+	otherCounts := ilstCounts(t, other)
+	if otherCounts["ed_30"] != float64(1) || otherCounts["below_min"] != float64(1) {
+		t.Fatalf("counts (other loc): %v", otherCounts)
+	}
+	if meta, _ := other["meta"].(map[string]any); meta["total"] != float64(1) {
+		t.Fatalf("total (other loc): %v", meta["total"])
+	}
+
+	// chip=below_min returns exactly the below-min balance row.
+	status, bm := ilstGet(t, e, "?limit=10&offset=0&chip=below_min")
+	if status != http.StatusOK {
+		t.Fatalf("GET chip=below_min: %d %v", status, bm)
+	}
+	rows := ilstRows(t, bm)
+	if len(rows) != 1 || rows[0]["item_code"] != "ITM-IL-PLAIN" {
+		t.Fatalf("chip=below_min rows: %v", bm)
+	}
+
+	// Non-chip filters: flags=oot → only the flagged item's rows.
+	status, oot := ilstGet(t, e, "?limit=10&offset=0&flags=oot")
+	if status != http.StatusOK {
+		t.Fatalf("GET flags=oot: %d %v", status, oot)
+	}
+	for _, r := range ilstRows(t, oot) {
+		if r["item_code"] != "ITM-IL-FLAG" {
+			t.Fatalf("flags=oot leaked item: %v", r["item_code"])
+		}
+	}
+	if meta, _ := oot["meta"].(map[string]any); meta["total"] != float64(2) {
+		t.Fatalf("flags=oot total: %v", meta["total"])
+	}
+	// drug_class=bebas → only the plain item.
+	status, bebas := ilstGet(t, e, "?limit=10&offset=0&drug_class=bebas")
+	if status != http.StatusOK {
+		t.Fatalf("GET drug_class=bebas: %d %v", status, bebas)
+	}
+	if rows := ilstRows(t, bebas); len(rows) != 1 || rows[0]["item_code"] != "ITM-IL-PLAIN" {
+		t.Fatalf("drug_class=bebas rows: %v", bebas)
+	}
+	// source=grant → only the grant balance.
+	status, grant := ilstGet(t, e, "?limit=10&offset=0&source=grant")
+	if status != http.StatusOK {
+		t.Fatalf("GET source=grant: %d %v", status, grant)
+	}
+	if rows := ilstRows(t, grant); len(rows) != 1 || rows[0]["source"] != "grant" {
+		t.Fatalf("source=grant rows: %v", grant)
+	}
+}
+
+// TestInventoryListStockKeys — every envelope row carries the full contract
+// key set (19a #9).
+func TestInventoryListStockKeys(t *testing.T) {
+	e := ilstSetup(t, "keys", "+62811100303")
+	status, out := ilstGet(t, e, "?limit=1&offset=0")
+	if status != http.StatusOK {
+		t.Fatalf("GET stock paged: %d %v", status, out)
+	}
+	rows := ilstRows(t, out)
+	if len(rows) != 1 {
+		t.Fatalf("want 1 row, got %d: %v", len(rows), out)
+	}
+	ilstAssertKeys(t, "stock row", rows[0], ilstContractKeys)
+	// exp_days is a number for a lot with an expiry (10 days out).
+	if _, ok := rows[0]["exp_days"].(float64); !ok {
+		t.Fatalf("exp_days bukan angka: %v", rows[0]["exp_days"])
+	}
+	// unit_cost keeps the numeric(19,6) scale; value the 2-digit rupiah scale.
+	if rows[0]["unit_cost"] != "1000.000000" || rows[0]["value"] != "10000.00" {
+		t.Fatalf("cost/value: %v / %v", rows[0]["unit_cost"], rows[0]["value"])
+	}
+	// Flagged item surfaces its master-data columns.
+	if rows[0]["is_oot"] != true || rows[0]["is_high_alert"] != true || rows[0]["is_lasa"] != true {
+		t.Fatalf("flag kolom: %v", rows[0])
+	}
+}
+
+// TestInventoryListLegacyShape — SATU fungsi dengan subtest per endpoint
+// (T1–T5 menambah subtest): tanpa limit/offset, /stock tetap menjawab bentuk
+// lama {data:{rows,total_value},meta:{}} dengan kunci lama utuh.
+func TestInventoryListLegacyShape(t *testing.T) {
+	t.Run("stock", func(t *testing.T) {
+		e := ilstSetup(t, "legacy", "+62811100304")
+		status, out := ilstGet(t, e, "")
+		if status != http.StatusOK {
+			t.Fatalf("GET stock legacy: %d %v", status, out)
+		}
+		data, _ := out["data"].(map[string]any)
+		if data == nil {
+			t.Fatalf("bentuk lama: data bukan objek: %v", out["data"])
+		}
+		rawRows, _ := data["rows"].([]any)
+		if len(rawRows) != 3 {
+			t.Fatalf("legacy rows: %d (%v)", len(rawRows), out)
+		}
+		if _, ok := data["total_value"].(string); !ok {
+			t.Fatalf("legacy total_value: %v", data["total_value"])
+		}
+		if _, ok := out["meta"].(map[string]any); !ok {
+			t.Fatalf("legacy meta: %v", out["meta"])
+		}
+		first, _ := rawRows[0].(map[string]any)
+		ilstAssertKeys(t, "legacy row", first, ilstLegacyRowKeys) // subset
+	})
+}
