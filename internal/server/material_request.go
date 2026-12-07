@@ -126,6 +126,37 @@ func materialRequestListJSON(r sqlcgen.ListMaterialRequestsByMerchantRow, lines 
 	}
 }
 
+// materialRequestPagedListJSON renders one paged list row: the SAME keys as
+// materialRequestListJSON (legacy row keys must stay a subset of the paged
+// keys — plan P1b Task 3).
+func materialRequestPagedListJSON(r sqlcgen.ListMaterialRequestsByMerchantPagedRow, lines []gin.H) gin.H {
+	var rm any
+	if r.PatientRm.Valid {
+		rm = r.PatientRm.String
+	}
+	return gin.H{
+		"id":                 r.ID.String(),
+		"status":             r.Status,
+		"procedure_taken_id": r.ProcedureTakenID.String(),
+		"admission_id":       r.AdmissionID.String(),
+		"patient":            gin.H{"name": r.PatientName, "rm_number": rm},
+		"procedure":          gin.H{"name": r.ProcedureName, "cito": r.Cito},
+		"origin_location":    gin.H{"id": r.OriginLocationID.String(), "name": r.OriginLocationName},
+		"target_location":    gin.H{"id": r.TargetLocationID.String(), "name": r.TargetLocationName},
+		"requested_by":       uuidOrNil(r.RequestedBy),
+		"requested_at":       tsOrNil(r.RequestedAt),
+		"prepared_by":        uuidOrNil(r.PreparedBy),
+		"prepared_at":        tsOrNil(r.PreparedAt),
+		"issued_by":          uuidOrNil(r.IssuedBy),
+		"issued_at":          tsOrNil(r.IssuedAt),
+		"cancelled_by":       uuidOrNil(r.CancelledBy),
+		"cancelled_at":       tsOrNil(r.CancelledAt),
+		"cancelled_reason":   textOrNil(r.CancelledReason),
+		"line_count":         len(lines),
+		"lines":              lines,
+	}
+}
+
 // ListMaterialRequestsHandler godoc
 // @Summary List material requests of a merchant (gudang worklist)
 // @Tags inventory
@@ -135,6 +166,10 @@ func materialRequestListJSON(r sqlcgen.ListMaterialRequestsByMerchantRow, lines 
 // @Param id path string true "Merchant UUID"
 // @Param status query string false "Comma-separated status filter"
 // @Param admission_id query string false "Admission UUID filter"
+// @Param unit_location_id query string false "Requesting unit location UUID filter (paged form only)"
+// @Param q query string false "Search patient name / medical record no / procedure name (paged form only)"
+// @Param limit query int false "Page size (paged form; default 20)"
+// @Param offset query int false "Page offset (paged form)"
 // @Success 200 {object} apiResponse
 // @Failure 403 {object} apiErrorResponse
 // @Router /merchants/{id}/material-requests [get]
@@ -149,35 +184,106 @@ func ListMaterialRequestsHandler(c *gin.Context) {
 	}
 	q := sqlcgen.New(TxFromContext(c))
 	ctx := c.Request.Context()
-	var statuses []string
-	if raw := strings.TrimSpace(c.Query("status")); raw != "" {
-		list := []string{}
-		for _, s := range strings.Split(raw, ",") {
-			if s = strings.TrimSpace(s); s != "" {
-				list = append(list, s)
+	// Dual-shape (plan 2026-12-05-gudang-p1b Task 3): without limit/offset the
+	// legacy list (status filter only) is returned unchanged ({"data":[…],
+	// "meta":{}}) — q/unit_location_id apply to the paged form only.
+	if c.Query("limit") == "" && c.Query("offset") == "" {
+		var statuses []string
+		if raw := strings.TrimSpace(c.Query("status")); raw != "" {
+			list := []string{}
+			for _, s := range strings.Split(raw, ",") {
+				if s = strings.TrimSpace(s); s != "" {
+					list = append(list, s)
+				}
+			}
+			if len(list) > 0 {
+				statuses = list
 			}
 		}
-		if len(list) > 0 {
-			statuses = list
+		var admissionID pgtype.UUID
+		if raw := c.Query("admission_id"); raw != "" {
+			var okA bool
+			admissionID, okA = parseUUID(raw)
+			if !okA {
+				c.JSON(http.StatusBadRequest, gin.H{"error": "invalid admission_id"})
+				return
+			}
 		}
+		rows, err := q.ListMaterialRequestsByMerchant(ctx, sqlcgen.ListMaterialRequestsByMerchantParams{
+			MerchantID:  merchantID,
+			Statuses:    statuses,
+			AdmissionID: admissionID,
+		})
+		if err != nil {
+			respondInternalError(c, err)
+			return
+		}
+		out := make([]gin.H, 0, len(rows))
+		for _, r := range rows {
+			lines, errLines := materialRequestLinesJSON(ctx, q, r.ID)
+			if errLines != nil {
+				respondInternalError(c, errLines)
+				return
+			}
+			out = append(out, materialRequestListJSON(r, lines))
+		}
+		c.JSON(http.StatusOK, gin.H{"data": out, "meta": gin.H{}})
+		return
 	}
-	var admissionID pgtype.UUID
-	if raw := c.Query("admission_id"); raw != "" {
-		var okA bool
-		admissionID, okA = parseUUID(raw)
-		if !okA {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid admission_id"})
+	// Paged form: status/q/unit_location_id apply here only; limit falls back
+	// to 20 (not clamped).
+	limit, offset := paginationParamsDefault(c, 20)
+	optText := func(s string) pgtype.Text { return pgtype.Text{String: s, Valid: s != ""} }
+	var unitLocationID pgtype.UUID
+	if raw := c.Query("unit_location_id"); raw != "" {
+		var okU bool
+		unitLocationID, okU = parseUUID(raw)
+		if !okU {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid unit_location_id"})
 			return
 		}
 	}
-	rows, err := q.ListMaterialRequestsByMerchant(ctx, sqlcgen.ListMaterialRequestsByMerchantParams{
-		MerchantID:  merchantID,
-		Statuses:    statuses,
-		AdmissionID: admissionID,
+	rows, err := q.ListMaterialRequestsByMerchantPaged(ctx, sqlcgen.ListMaterialRequestsByMerchantPagedParams{
+		MerchantID:     merchantID,
+		Status:         optText(c.Query("status")),
+		UnitLocationID: unitLocationID,
+		Q:              optText(c.Query("q")),
+		RowLimit:       pgtype.Int4{Int32: limit, Valid: true},
+		RowOffset:      pgtype.Int4{Int32: offset, Valid: true},
 	})
 	if err != nil {
 		respondInternalError(c, err)
 		return
+	}
+	total, err := q.CountMaterialRequestsByMerchant(ctx, sqlcgen.CountMaterialRequestsByMerchantParams{
+		MerchantID:     merchantID,
+		Status:         optText(c.Query("status")),
+		UnitLocationID: unitLocationID,
+		Q:              optText(c.Query("q")),
+	})
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	// meta.counts: per-status counts of EVERY status CHECK value (000117:65-66)
+	// in ONE query; it follows q/unit_location_id but NOT the active status.
+	countsRow, err := q.CountMaterialRequestsByStatus(ctx, sqlcgen.CountMaterialRequestsByStatusParams{
+		MerchantID:     merchantID,
+		UnitLocationID: unitLocationID,
+		Q:              optText(c.Query("q")),
+	})
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	counts := gin.H{
+		"requested": countsRow.Requested,
+		"preparing": countsRow.Preparing,
+		"ready":     countsRow.Ready,
+		"issued":    countsRow.Issued,
+		"received":  countsRow.Received,
+		"cancelled": countsRow.Cancelled,
+		"returned":  countsRow.Returned,
 	}
 	out := make([]gin.H, 0, len(rows))
 	for _, r := range rows {
@@ -186,9 +292,9 @@ func ListMaterialRequestsHandler(c *gin.Context) {
 			respondInternalError(c, errLines)
 			return
 		}
-		out = append(out, materialRequestListJSON(r, lines))
+		out = append(out, materialRequestPagedListJSON(r, lines))
 	}
-	c.JSON(http.StatusOK, gin.H{"data": out, "meta": gin.H{}})
+	c.JSON(http.StatusOK, gin.H{"data": out, "meta": gin.H{"limit": limit, "offset": offset, "total": total, "counts": counts}})
 }
 
 // mreqLinePayload is one manual create line.

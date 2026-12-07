@@ -113,6 +113,75 @@ WHERE procedure_taken_id = $1
   AND status IN ('requested', 'preparing', 'ready')
 ORDER BY requested_at;
 
+-- §4.1 dual-shape paged list (plan 2026-12-05-gudang-p1b Task 3): the
+-- filters below apply ONLY to the ?limit/offset form — the legacy
+-- ListMaterialRequestsByMerchant stays untouched (it already honours the
+-- comma status list). NULL limit means unlimited; NULL offset means 0.
+-- `unit_location_id` = requesting unit (target_location_id); `q` matches the
+-- patient name / medical record no / procedure name.
+-- name: ListMaterialRequestsByMerchantPaged :many
+SELECT r.*,
+       p.full_name       AS patient_name,
+       p.medical_record_no AS patient_rm,
+       si.name           AS procedure_name,
+       pt.cito           AS cito,
+       lo.name           AS origin_location_name,
+       lt.name           AS target_location_name
+FROM inventory.material_request r
+JOIN operations.admission a ON a.id = r.admission_id
+JOIN core.person p ON p.id = a.person_id
+JOIN clinical.procedure_taken pt ON pt.id = r.procedure_taken_id
+JOIN core.service_item si ON si.id = pt.service_item_id
+JOIN core.location lo ON lo.id = r.origin_location_id
+JOIN core.location lt ON lt.id = r.target_location_id
+WHERE r.merchant_id = sqlc.arg(merchant_id)
+  AND (sqlc.narg(status)::text IS NULL OR r.status = sqlc.narg(status))
+  AND (sqlc.narg(unit_location_id)::uuid IS NULL OR r.target_location_id = sqlc.narg(unit_location_id)::uuid)
+  AND (sqlc.narg(q)::text IS NULL OR p.full_name ILIKE '%' || sqlc.narg(q)::text || '%'
+       OR p.medical_record_no ILIKE '%' || sqlc.narg(q)::text || '%'
+       OR si.name ILIKE '%' || sqlc.narg(q)::text || '%')
+ORDER BY r.requested_at, r.id
+LIMIT sqlc.narg(row_limit)::integer OFFSET sqlc.narg(row_offset)::integer;
+
+-- CountMaterialRequestsByMerchant — total = filtered row count (paged form).
+-- name: CountMaterialRequestsByMerchant :one
+SELECT COUNT(*) FROM inventory.material_request r
+JOIN operations.admission a ON a.id = r.admission_id
+JOIN core.person p ON p.id = a.person_id
+JOIN clinical.procedure_taken pt ON pt.id = r.procedure_taken_id
+JOIN core.service_item si ON si.id = pt.service_item_id
+WHERE r.merchant_id = sqlc.arg(merchant_id)
+  AND (sqlc.narg(status)::text IS NULL OR r.status = sqlc.narg(status))
+  AND (sqlc.narg(unit_location_id)::uuid IS NULL OR r.target_location_id = sqlc.narg(unit_location_id)::uuid)
+  AND (sqlc.narg(q)::text IS NULL OR p.full_name ILIKE '%' || sqlc.narg(q)::text || '%'
+       OR p.medical_record_no ILIKE '%' || sqlc.narg(q)::text || '%'
+       OR si.name ILIKE '%' || sqlc.narg(q)::text || '%');
+
+-- CountMaterialRequestsByStatus — meta.counts: ONE query returning the count
+-- of EVERY status value of the table CHECK (migration 000117:65-66: requested,
+-- preparing, ready, issued, received, cancelled, returned). Follows the q and
+-- unit_location_id filters but NOT the active status filter (counter stays
+-- stable while a chip filters the rows).
+-- name: CountMaterialRequestsByStatus :one
+SELECT
+  COUNT(*) FILTER (WHERE r.status = 'requested')  AS requested,
+  COUNT(*) FILTER (WHERE r.status = 'preparing')  AS preparing,
+  COUNT(*) FILTER (WHERE r.status = 'ready')      AS ready,
+  COUNT(*) FILTER (WHERE r.status = 'issued')     AS issued,
+  COUNT(*) FILTER (WHERE r.status = 'received')   AS received,
+  COUNT(*) FILTER (WHERE r.status = 'cancelled')  AS cancelled,
+  COUNT(*) FILTER (WHERE r.status = 'returned')   AS returned
+FROM inventory.material_request r
+JOIN operations.admission a ON a.id = r.admission_id
+JOIN core.person p ON p.id = a.person_id
+JOIN clinical.procedure_taken pt ON pt.id = r.procedure_taken_id
+JOIN core.service_item si ON si.id = pt.service_item_id
+WHERE r.merchant_id = sqlc.arg(merchant_id)
+  AND (sqlc.narg(unit_location_id)::uuid IS NULL OR r.target_location_id = sqlc.narg(unit_location_id)::uuid)
+  AND (sqlc.narg(q)::text IS NULL OR p.full_name ILIKE '%' || sqlc.narg(q)::text || '%'
+       OR p.medical_record_no ILIKE '%' || sqlc.narg(q)::text || '%'
+       OR si.name ILIKE '%' || sqlc.narg(q)::text || '%');
+
 -- MarkNotificationReadByReference — mark the gudang notification(s) of one
 -- business reference as read.
 -- name: MarkNotificationReadByReference :execrows
