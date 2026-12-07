@@ -1,0 +1,19 @@
+-- migrations/000124_inventory_consignment_settlement.down.sql
+
+BEGIN;
+
+DROP TRIGGER trg_consignment_settlement_line_tenant_check ON inventory.consignment_settlement_line;
+DROP POLICY consignment_settlement_line_isolation ON inventory.consignment_settlement_line;
+ALTER TABLE inventory.consignment_settlement_line DISABLE ROW LEVEL SECURITY;
+DROP TABLE inventory.consignment_settlement_line;
+
+DROP TRIGGER trg_consignment_settlement_tenant ON inventory.consignment_settlement;
+DROP TRIGGER trg_consignment_settlement_touch ON inventory.consignment_settlement;
+DROP POLICY consignment_settlement_isolation ON inventory.consignment_settlement;
+ALTER TABLE inventory.consignment_settlement DISABLE ROW LEVEL SECURITY;
+DROP INDEX inventory.consignment_settlement_no_unique;
+DROP INDEX inventory.consignment_settlement_active_period;
+DROP INDEX inventory.idx_consignment_settlement_status;
+DROP TABLE inventory.consignment_settlement;
+
+COMMIT;
