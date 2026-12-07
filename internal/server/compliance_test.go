@@ -235,3 +235,140 @@ func TestDestructionPatchMergePatch(t *testing.T) {
 		t.Fatalf("note after null = %v, want nil", got)
 	}
 }
+
+// P3b Task 6 compliance tests (plan 2026-12-06-gudang-p3b-api-kepatuhan
+// Task 6, kontrak (a)–(f)): the new inventory-settings thresholds, the idle
+// bucket on /stock, doc_no on the stock card, and the recall-report lot
+// print keys.
+
+// TestInventorySettingsComplianceFields — GET carries the 3 new setting
+// keys; PATCH idle_days:0 → 400 fields.idle_days; PATCH stock_locked_until
+// set then null clears the lock (Merge Patch D15, kontrak (a)).
+func TestInventorySettingsComplianceFields(t *testing.T) {
+	e := grSetup(t, "invset", "081234640006")
+	settingsPath := "/api/v1/merchants/" + e.merchantID + "/inventory-settings"
+
+	status, out := grRequest(t, e, http.MethodGet, settingsPath, nil)
+	if status != http.StatusOK {
+		t.Fatalf("get settings expected 200, got %d: %v", status, out)
+	}
+	data, _ := out["data"].(map[string]any)
+	cmpAssertKeys(t, "settings", data,
+		"idle_days", "fridge_validation_months", "opname_interval_days")
+
+	// idle_days:0 → 400 fields.idle_days "Harus lebih dari 0".
+	status, out = grRequest(t, e, http.MethodPatch, settingsPath, map[string]any{"idle_days": 0})
+	if status != http.StatusBadRequest {
+		t.Fatalf("patch idle_days 0 expected 400, got %d: %v", status, out)
+	}
+	fields, _ := out["fields"].(map[string]any)
+	if got, _ := fields["idle_days"].(string); got != "Harus lebih dari 0" {
+		t.Fatalf("fields.idle_days = %v, want Harus lebih dari 0", fields["idle_days"])
+	}
+
+	// stock_locked_until set → stored; null → cleared (lock opened).
+	status, out = grRequest(t, e, http.MethodPatch, settingsPath,
+		map[string]any{"stock_locked_until": "2027-01-31"})
+	if status != http.StatusOK {
+		t.Fatalf("patch stock_locked_until expected 200, got %d: %v", status, out)
+	}
+	if got := out["data"].(map[string]any)["stock_locked_until"]; got != "2027-01-31" {
+		t.Fatalf("stock_locked_after_set = %v, want 2027-01-31", got)
+	}
+	status, out = grRequest(t, e, http.MethodPatch, settingsPath,
+		map[string]any{"stock_locked_until": nil})
+	if status != http.StatusOK {
+		t.Fatalf("patch stock_locked_until null expected 200, got %d: %v", status, out)
+	}
+	if got := out["data"].(map[string]any)["stock_locked_until"]; got != nil {
+		t.Fatalf("stock_locked_until after null = %v, want nil", got)
+	}
+}
+
+// TestInventoryListStockCountsIdle — the paged saldo envelope carries
+// meta.counts.idle and chip=idle is a valid filter (kontrak (b)).
+func TestInventoryListStockCountsIdle(t *testing.T) {
+	e := grSetup(t, "idlecnt", "081234640007")
+	supplierID := grCreateSupplier(t, e, "SUP-IDLE-1")
+	itemID, unitID := grItem(t, e, "IDLE-1", nil)
+	grPostAndAssert(t, e, grDraftBody(e, supplierID, itemID, unitID, nil))
+
+	stockPath := "/api/v1/merchants/" + e.merchantID + "/stock"
+	status, out := grRequest(t, e, http.MethodGet, stockPath+"?limit=5&offset=0", nil)
+	if status != http.StatusOK {
+		t.Fatalf("paged stock expected 200, got %d: %v", status, out)
+	}
+	counts, _ := out["meta"].(map[string]any)["counts"].(map[string]any)
+	if _, ok := counts["idle"]; !ok {
+		t.Fatalf("meta.counts.idle missing: %v", out["meta"])
+	}
+
+	status, out = grRequest(t, e, http.MethodGet, stockPath+"?chip=idle&limit=5&offset=0", nil)
+	if status != http.StatusOK {
+		t.Fatalf("chip=idle expected 200, got %d: %v", status, out)
+	}
+}
+
+// TestInventoryListStockCardDocNo — GR moves carry doc_no = receipt_no in
+// both card shapes (kontrak (c)).
+func TestInventoryListStockCardDocNo(t *testing.T) {
+	e := grSetup(t, "docno", "081234640008")
+	supplierID := grCreateSupplier(t, e, "SUP-DN-1")
+	itemID, unitID := grItem(t, e, "DN-1", nil)
+	receipt := grPostAndAssert(t, e, grDraftBody(e, supplierID, itemID, unitID, nil))
+	receiptNo := receipt["receipt_no"].(string)
+
+	cardPath := "/api/v1/merchants/" + e.merchantID + "/stock-card?item_id=" + itemID
+	status, out := grRequest(t, e, http.MethodGet, cardPath, nil)
+	if status != http.StatusOK {
+		t.Fatalf("legacy card expected 200, got %d: %v", status, out)
+	}
+	moves, _ := out["data"].(map[string]any)["moves"].([]any)
+	if len(moves) == 0 {
+		t.Fatalf("no legacy moves: %v", out)
+	}
+	if got := moves[0].(map[string]any)["doc_no"]; got != receiptNo {
+		t.Fatalf("legacy doc_no = %v, want %s", got, receiptNo)
+	}
+
+	status, out = grRequest(t, e, http.MethodGet, cardPath+"&limit=10&offset=0", nil)
+	if status != http.StatusOK {
+		t.Fatalf("paged card expected 200, got %d: %v", status, out)
+	}
+	pagedMoves, _ := out["data"].(map[string]any)["moves"].([]any)
+	if len(pagedMoves) == 0 {
+		t.Fatalf("no paged moves: %v", out)
+	}
+	if got := pagedMoves[0].(map[string]any)["doc_no"]; got != receiptNo {
+		t.Fatalf("paged doc_no = %v, want %s", got, receiptNo)
+	}
+}
+
+// TestRecallReportComplianceFields — after recalling a lot, the recall
+// report lot carries the print keys (kontrak (f)).
+func TestRecallReportComplianceFields(t *testing.T) {
+	e := grSetup(t, "recall", "081234640009")
+	supplierID := grCreateSupplier(t, e, "SUP-RC-1")
+	itemID, unitID := grItem(t, e, "RC-1", nil)
+	lotID := cmpReceiptLot(t, e, supplierID, itemID, unitID)
+
+	status, out := grRequest(t, e, http.MethodPatch, "/api/v1/lots/"+lotID+"/recall",
+		map[string]any{"is_recalled": true, "recall_note": "uji tarik"})
+	if status != http.StatusOK {
+		t.Fatalf("recall expected 200, got %d: %v", status, out)
+	}
+
+	status, out = grRequest(t, e, http.MethodGet, "/api/v1/lots/"+lotID+"/recall-report", nil)
+	if status != http.StatusOK {
+		t.Fatalf("recall report expected 200, got %d: %v", status, out)
+	}
+	lot, _ := out["data"].(map[string]any)["lot"].(map[string]any)
+	cmpAssertKeys(t, "recall lot", lot,
+		"item_code", "item_name", "unit_code", "recalled_at", "recall_note")
+	if lot["item_name"] == nil || lot["item_name"] == "" {
+		t.Fatalf("item_name empty: %v", lot)
+	}
+	if lot["recall_note"] != "uji tarik" {
+		t.Fatalf("recall_note = %v, want uji tarik", lot["recall_note"])
+	}
+}

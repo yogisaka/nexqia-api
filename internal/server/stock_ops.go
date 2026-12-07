@@ -9,6 +9,7 @@
 package server
 
 import (
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strings"
@@ -1300,6 +1301,9 @@ func inventorySettingJSON(s sqlcgen.InventoryMerchantSetting) gin.H {
 		"input_vat_creditable":          s.InputVatCreditable,
 		"default_vat_percent":           numericJSON(s.DefaultVatPercent),
 		"stock_locked_until":            dateOrNil(s.StockLockedUntil),
+		"idle_days":                     s.IdleDays,
+		"fridge_validation_months":      s.FridgeValidationMonths,
+		"opname_interval_days":          s.OpnameIntervalDays,
 		"updated_at":                    tsOrNil(s.UpdatedAt),
 	}
 }
@@ -1340,6 +1344,9 @@ type patchInventorySettingsRequest struct {
 	InputVatCreditable        *bool   `json:"input_vat_creditable"`
 	DefaultVatPercent         *string `json:"default_vat_percent"`
 	StockLockedUntil          *string `json:"stock_locked_until"`
+	IdleDays                  *int32  `json:"idle_days"`
+	FridgeValidationMonths    *int32  `json:"fridge_validation_months"`
+	OpnameIntervalDays        *int32  `json:"opname_interval_days"`
 }
 
 // PatchInventorySettingsHandler godoc
@@ -1363,8 +1370,48 @@ func PatchInventorySettingsHandler(c *gin.Context) {
 		return
 	}
 	var req patchInventorySettingsRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
+	raw, errR := c.GetRawData()
+	if errR != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": errR.Error()})
+		return
+	}
+	if err := json.Unmarshal(raw, &req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	// Merge Patch (D15, P3b Task 6 a): stock_locked_until is the only
+	// clearable field — sending null opens the lock; any other field sent
+	// as null is rejected; an omitted field keeps its stored value.
+	var rawFields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &rawFields); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	clearable := map[string]bool{"stock_locked_until": true}
+	badFields := map[string]string{}
+	for k, v := range rawFields {
+		if string(v) == "null" && !clearable[k] {
+			badFields[k] = "Tidak dapat dikosongkan"
+		}
+	}
+	if len(badFields) > 0 {
+		respondFieldErrors(c, "validation_failed", badFields)
+		return
+	}
+	// Threshold fields must be strictly positive (kontrak (a)).
+	positive := map[string]*int32{
+		"idle_days":                req.IdleDays,
+		"fridge_validation_months": req.FridgeValidationMonths,
+		"opname_interval_days":     req.OpnameIntervalDays,
+	}
+	badPositive := map[string]string{}
+	for name, p := range positive {
+		if p != nil && *p <= 0 {
+			badPositive[name] = "Harus lebih dari 0"
+		}
+	}
+	if len(badPositive) > 0 {
+		respondFieldErrors(c, "validation_failed", badPositive)
 		return
 	}
 	q := sqlcgen.New(TxFromContext(c))
@@ -1376,17 +1423,25 @@ func PatchInventorySettingsHandler(c *gin.Context) {
 		return
 	}
 	var lockedUntil pgtype.Date
-	if req.StockLockedUntil != nil {
-		d, okD := parseDateStr(*req.StockLockedUntil)
-		if !okD {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid stock_locked_until"})
-			return
+	lockedSet := false
+	if rawLocked, okL := rawFields["stock_locked_until"]; okL {
+		lockedSet = true
+		if string(rawLocked) != "null" {
+			if req.StockLockedUntil == nil {
+				c.JSON(http.StatusBadRequest, gin.H{"error": "invalid stock_locked_until"})
+				return
+			}
+			d, okD := parseDateStr(*req.StockLockedUntil)
+			if !okD {
+				c.JSON(http.StatusBadRequest, gin.H{"error": "invalid stock_locked_until"})
+				return
+			}
+			if existing.StockLockedUntil.Valid && d.Valid && d.Time.Before(existing.StockLockedUntil.Time) {
+				c.JSON(http.StatusBadRequest, gin.H{"error": "lock date cannot move backwards"})
+				return
+			}
+			lockedUntil = d
 		}
-		if existing.StockLockedUntil.Valid && d.Valid && d.Time.Before(existing.StockLockedUntil.Time) {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "lock date cannot move backwards"})
-			return
-		}
-		lockedUntil = d
 	}
 	var vatPercent pgtype.Numeric
 	if req.DefaultVatPercent != nil {
@@ -1403,6 +1458,10 @@ func PatchInventorySettingsHandler(c *gin.Context) {
 		InputVatCreditable:        nargBool(req.InputVatCreditable),
 		DefaultVatPercent:         vatPercent,
 		StockLockedUntil:          lockedUntil,
+		StockLockedUntilSet:       lockedSet,
+		IdleDays:                  nargInt4(req.IdleDays),
+		FridgeValidationMonths:    nargInt4(req.FridgeValidationMonths),
+		OpnameIntervalDays:        nargInt4(req.OpnameIntervalDays),
 		UpdatedBy:                 AuthUserID(c),
 		MerchantID:                merchantID,
 	})

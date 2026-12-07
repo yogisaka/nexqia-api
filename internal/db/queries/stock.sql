@@ -256,8 +256,23 @@ RETURNING *;
 -- name: GetLotByID :one
 SELECT * FROM inventory.lot WHERE id = $1;
 
+-- P3b Task 6 (f): lot plus its item master data and base unit for the
+-- recall-report print (recallLotJSON — do NOT reuse lotJSON, other
+-- endpoints keep the narrow shape).
+-- name: GetLotWithItemByID :one
+SELECT l.*, i.code AS item_code, i.name AS item_name, u.code AS unit_code
+FROM inventory.lot l
+JOIN inventory.item i ON i.id = l.item_id
+LEFT JOIN inventory.unit u ON u.id = i.base_unit_id
+WHERE l.id = $1;
+
+-- P3b Task 6 (f): recalled_at stamps when the lot was recalled (T1 column);
+-- unrecalling keeps the previous stamp (print shows blank for old lots).
 -- name: UpdateLotRecall :one
-UPDATE inventory.lot SET is_recalled = $2, recall_note = $3 WHERE id = $1 RETURNING *;
+UPDATE inventory.lot SET
+    is_recalled = $2, recall_note = $3,
+    recalled_at = CASE WHEN $2 THEN now() ELSE recalled_at END
+WHERE id = $1 RETURNING *;
 
 -- name: NewStockRefID :one
 SELECT uuid_generate_v7() AS ref_id;
@@ -330,6 +345,12 @@ VALUES ($1, $2)
 ON CONFLICT (merchant_id) DO UPDATE SET updated_at = now()
 RETURNING *;
 
+-- name: GetMerchantSetting :one
+SELECT * FROM inventory.merchant_setting WHERE merchant_id = $1;
+
+-- P3b Task 6 (a): the three new thresholds follow the COALESCE narg
+-- pattern; stock_locked_until is Merge Patch (D15) — sent = replace
+-- (null clears the lock), omitted = keep (stock_locked_until_set).
 -- name: UpdateMerchantSetting :one
 UPDATE inventory.merchant_setting s SET
     near_expiry_months_1 = COALESCE(sqlc.narg('near_expiry_months_1')::smallint, s.near_expiry_months_1),
@@ -338,7 +359,11 @@ UPDATE inventory.merchant_setting s SET
     min_shelf_life_vaccine_months = COALESCE(sqlc.narg('min_shelf_life_vaccine_months')::smallint, s.min_shelf_life_vaccine_months),
     input_vat_creditable = COALESCE(sqlc.narg('input_vat_creditable')::boolean, s.input_vat_creditable),
     default_vat_percent = COALESCE(sqlc.narg('default_vat_percent')::numeric, s.default_vat_percent),
-    stock_locked_until = COALESCE(sqlc.narg('stock_locked_until')::date, s.stock_locked_until),
+    stock_locked_until = CASE WHEN sqlc.arg('stock_locked_until_set')::bool
+        THEN sqlc.narg('stock_locked_until')::date ELSE s.stock_locked_until END,
+    idle_days = COALESCE(sqlc.narg('idle_days')::int, s.idle_days),
+    fridge_validation_months = COALESCE(sqlc.narg('fridge_validation_months')::int, s.fridge_validation_months),
+    opname_interval_days = COALESCE(sqlc.narg('opname_interval_days')::int, s.opname_interval_days),
     updated_by = sqlc.arg('updated_by')::uuid
 WHERE s.merchant_id = sqlc.arg('merchant_id')::uuid
 RETURNING s.*;
@@ -417,6 +442,8 @@ WHERE sb.merchant_id = sqlc.arg('merchant_id')::uuid AND sb.quantity > 0
     OR (sqlc.narg('chip') = 'ed_m2' AND l.expiry_date IS NOT NULL AND l.expiry_date <= sqlc.arg('chip_date_ed_m2')::date)
     OR (sqlc.narg('chip') = 'below_min' AND sl.min_qty IS NOT NULL AND sl.min_qty > 0
         AND COALESCE(av.qty, 0) < sl.min_qty)
+    OR (sqlc.narg('chip') = 'idle'
+        AND COALESCE(lm.last_move_at, sb.received_first_at) < now() - make_interval(days => sqlc.arg('idle_days')::int))
   )
 ORDER BY i.name, l.expiry_date NULLS LAST, sb.id
 LIMIT sqlc.narg('limit')::int OFFSET sqlc.narg('offset')::int;
@@ -435,6 +462,11 @@ LEFT JOIN LATERAL (
     WHERE b2.merchant_id = sb.merchant_id AND b2.location_id = sb.location_id
       AND b2.item_id = sb.item_id AND b2.status = 'available'
 ) av ON TRUE
+LEFT JOIN LATERAL (
+    SELECT MAX(m.created_at) AS last_move_at FROM inventory.stock_move m
+    WHERE m.merchant_id = sb.merchant_id AND m.location_id = sb.location_id
+      AND m.item_id = sb.item_id
+) lm ON TRUE
 WHERE sb.merchant_id = sqlc.arg('merchant_id')::uuid AND sb.quantity > 0
   AND (sqlc.narg('q')::text IS NULL OR i.name ILIKE '%' || sqlc.narg('q') || '%')
   AND (sqlc.narg('item_id')::uuid IS NULL OR sb.item_id = sqlc.narg('item_id'))
@@ -452,15 +484,21 @@ WHERE sb.merchant_id = sqlc.arg('merchant_id')::uuid AND sb.quantity > 0
     OR (sqlc.narg('chip') = 'ed_m2' AND l.expiry_date IS NOT NULL AND l.expiry_date <= sqlc.arg('chip_date_ed_m2')::date)
     OR (sqlc.narg('chip') = 'below_min' AND sl.min_qty IS NOT NULL AND sl.min_qty > 0
         AND COALESCE(av.qty, 0) < sl.min_qty)
+    OR (sqlc.narg('chip') = 'idle'
+        AND COALESCE(lm.last_move_at, sb.received_first_at) < now() - make_interval(days => sqlc.arg('idle_days')::int))
   );
 
 -- meta.counts buckets: follow the non-chip filters only (never the chip).
+-- P3b Task 6 (b): sixth bucket idle = lot/balance without a movement within
+-- idle_days (COALESCE(last_move_at, received_first_at) < now − idle_days).
 -- name: CountStockOnHandBuckets :one
 SELECT
   COUNT(*) FILTER (WHERE l.expiry_date IS NOT NULL AND l.expiry_date <= sqlc.arg('ed_30_date')::date)::bigint AS ed_30,
   COUNT(*) FILTER (WHERE l.expiry_date IS NOT NULL AND l.expiry_date <= sqlc.arg('ed_m1_date')::date)::bigint AS ed_m1,
   COUNT(*) FILTER (WHERE l.expiry_date IS NOT NULL AND l.expiry_date <= sqlc.arg('ed_m2_date')::date)::bigint AS ed_m2,
-  COUNT(*) FILTER (WHERE sl.min_qty IS NOT NULL AND sl.min_qty > 0 AND COALESCE(q.qty, 0) < sl.min_qty)::bigint AS below_min
+  COUNT(*) FILTER (WHERE sl.min_qty IS NOT NULL AND sl.min_qty > 0 AND COALESCE(q.qty, 0) < sl.min_qty)::bigint AS below_min,
+  COUNT(*) FILTER (WHERE COALESCE(lm.last_move_at, sb.received_first_at)
+                   < now() - make_interval(days => sqlc.arg('idle_days')::int))::bigint AS idle
 FROM inventory.stock_balance sb
 JOIN inventory.lot l ON l.id = sb.lot_id
 JOIN inventory.item i ON i.id = l.item_id
@@ -471,6 +509,11 @@ LEFT JOIN LATERAL (
   JOIN inventory.lot l2 ON l2.id = b2.lot_id
   WHERE b2.merchant_id = sb.merchant_id AND l2.item_id = i.id
     AND b2.location_id = sb.location_id AND b2.status = 'available') q ON TRUE
+LEFT JOIN LATERAL (
+  SELECT MAX(m.created_at) AS last_move_at FROM inventory.stock_move m
+  WHERE m.merchant_id = sb.merchant_id AND m.location_id = sb.location_id
+    AND m.item_id = sb.item_id
+) lm ON TRUE
 WHERE sb.merchant_id = sqlc.arg('merchant_id')::uuid AND sb.quantity > 0
   AND (sqlc.narg('q')::text IS NULL OR i.name ILIKE '%' || sqlc.narg('q') || '%')
   AND (sqlc.narg('item_id')::uuid IS NULL OR sb.item_id = sqlc.narg('item_id'))
@@ -514,7 +557,8 @@ SELECT m.id, m.move_date, m.created_at, m.move_type, m.location_id, m.lot_id,
        loc.name AS location_name,
        COALESCE(p.full_name, u.username, '')::text AS created_by_name,
        un.code AS unit_code,
-       COALESCE(cp.counterpart_location_name, '')::text AS counterpart_location_name
+       COALESCE(cp.counterpart_location_name, '')::text AS counterpart_location_name,
+       COALESCE(gr.receipt_no, d.destruction_no, '')::text AS doc_no
 FROM inventory.stock_move m
 JOIN inventory.lot l ON l.id = m.lot_id
 JOIN inventory.item i ON i.id = m.item_id
@@ -522,6 +566,8 @@ JOIN core.location loc ON loc.id = m.location_id
 LEFT JOIN core.app_user u ON u.id = m.created_by
 LEFT JOIN core.person p ON p.id = u.person_id
 LEFT JOIN inventory.unit un ON un.id = i.base_unit_id
+LEFT JOIN inventory.goods_receipt gr ON m.ref_type = 'goods_receipt' AND gr.id = m.ref_id
+LEFT JOIN inventory.destruction d ON m.ref_type = 'destruction' AND d.id = m.ref_id
 LEFT JOIN LATERAL (
     SELECT loc2.name AS counterpart_location_name
     FROM inventory.stock_move m2
@@ -545,7 +591,8 @@ SELECT m.id, m.move_date, m.created_at, m.move_type, m.location_id, m.lot_id,
        loc.name AS location_name,
        COALESCE(p.full_name, u.username, '')::text AS created_by_name,
        un.code AS unit_code,
-       COALESCE(cp.counterpart_location_name, '')::text AS counterpart_location_name
+       COALESCE(cp.counterpart_location_name, '')::text AS counterpart_location_name,
+       COALESCE(gr.receipt_no, d.destruction_no, '')::text AS doc_no
 FROM inventory.stock_move m
 JOIN inventory.lot l ON l.id = m.lot_id
 JOIN inventory.item i ON i.id = m.item_id
@@ -553,6 +600,8 @@ JOIN core.location loc ON loc.id = m.location_id
 LEFT JOIN core.app_user u ON u.id = m.created_by
 LEFT JOIN core.person p ON p.id = u.person_id
 LEFT JOIN inventory.unit un ON un.id = i.base_unit_id
+LEFT JOIN inventory.goods_receipt gr ON m.ref_type = 'goods_receipt' AND gr.id = m.ref_id
+LEFT JOIN inventory.destruction d ON m.ref_type = 'destruction' AND d.id = m.ref_id
 LEFT JOIN LATERAL (
     SELECT loc2.name AS counterpart_location_name
     FROM inventory.stock_move m2

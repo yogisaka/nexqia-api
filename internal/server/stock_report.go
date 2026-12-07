@@ -91,6 +91,7 @@ type stockOnHandFilter struct {
 	ChipDateEd30  pgtype.Date
 	ChipDateEdM1  pgtype.Date
 	ChipDateEdM2  pgtype.Date
+	IdleDays      int32
 }
 
 // stockOnHandBucketDates derives the chip/bucket cut dates from the
@@ -167,9 +168,9 @@ func parseStockOnHandPagedParams(c *gin.Context, f *stockOnHandFilter) bool {
 	}
 	switch v := c.Query("chip"); v {
 	case "":
-	case "ed_30", "ed_m1", "ed_m2", "below_min":
+	case "ed_30", "ed_m1", "ed_m2", "below_min", "idle":
 		f.Chip = pgtype.Text{String: v, Valid: true}
-	default: // includes "idle" — bucket arrives with plan P3b
+	default:
 		c.JSON(http.StatusBadRequest, gin.H{"error": "INVALID_PARAM"})
 		return false
 	}
@@ -348,6 +349,15 @@ func stockOnHandPaged(c *gin.Context, merchantID pgtype.UUID) {
 		return
 	}
 	f.ChipDateEd30, f.ChipDateEdM1, f.ChipDateEdM2 = ed30, edM1, edM2
+	// idle bucket threshold (P3b Task 6 b): the merchant setting idle_days,
+	// default 90 (migration 000127 default) when no setting row exists.
+	f.IdleDays = 90
+	if setting, errIdle := q.GetMerchantSetting(c.Request.Context(), merchantID); errIdle == nil {
+		f.IdleDays = setting.IdleDays
+	} else if !errors.Is(errIdle, pgx.ErrNoRows) {
+		respondInternalError(c, errIdle)
+		return
+	}
 	rows, err := q.ListStockOnHandPaged(c.Request.Context(), sqlcgen.ListStockOnHandPagedParams{
 		MerchantID:    f.MerchantID,
 		Q:             f.Q,
@@ -363,6 +373,7 @@ func stockOnHandPaged(c *gin.Context, merchantID pgtype.UUID) {
 		ChipDateEd30:  f.ChipDateEd30,
 		ChipDateEdM1:  f.ChipDateEdM1,
 		ChipDateEdM2:  f.ChipDateEdM2,
+		IdleDays:      f.IdleDays,
 		Limit:         pgtype.Int4{Int32: limit, Valid: true},
 		Offset:        pgtype.Int4{Int32: offset, Valid: true},
 	})
@@ -385,6 +396,7 @@ func stockOnHandPaged(c *gin.Context, merchantID pgtype.UUID) {
 		ChipDateEd30:  f.ChipDateEd30,
 		ChipDateEdM1:  f.ChipDateEdM1,
 		ChipDateEdM2:  f.ChipDateEdM2,
+		IdleDays:      f.IdleDays,
 	})
 	if err != nil {
 		respondInternalError(c, err)
@@ -405,6 +417,7 @@ func stockOnHandPaged(c *gin.Context, merchantID pgtype.UUID) {
 		Ed30Date:      f.ChipDateEd30,
 		EdM1Date:      f.ChipDateEdM1,
 		EdM2Date:      f.ChipDateEdM2,
+		IdleDays:      f.IdleDays,
 	})
 	if err != nil {
 		respondInternalError(c, err)
@@ -430,6 +443,7 @@ func stockOnHandPaged(c *gin.Context, merchantID pgtype.UUID) {
 			"ed_m1":     buckets.EdM1,
 			"ed_m2":     buckets.EdM2,
 			"below_min": buckets.BelowMin,
+			"idle":      buckets.Idle,
 			"out":       outCount,
 		},
 	}})
@@ -467,6 +481,12 @@ func stockCardMoveJSON(m sqlcgen.ListStockCardMovesPagedRow, balance *big.Rat) g
 	if m.CounterpartLocationName != "" {
 		counterpartName = m.CounterpartLocationName
 	}
+	// doc_no (P3b Task 6 c): GR receipt_no / destruction destruction_no when
+	// the move references one of them, null otherwise.
+	var docNo any
+	if m.DocNo != "" {
+		docNo = m.DocNo
+	}
 	return gin.H{
 		"id":                        m.ID.String(),
 		"move_date":                 dateText(m.MoveDate),
@@ -487,6 +507,7 @@ func stockCardMoveJSON(m sqlcgen.ListStockCardMovesPagedRow, balance *big.Rat) g
 		"reason":                    textOrNil(m.Reason),
 		"created_by_name":           createdByName,
 		"counterpart_location_name": counterpartName,
+		"doc_no":                    docNo,
 		"balance":                   balance.FloatString(3),
 	}
 }
@@ -858,6 +879,24 @@ func StockReorderHandler(c *gin.Context) {
 // special-cases): every remaining balance and the latest issue usages of one
 // lot, company-wide.
 
+// recallLotJSON renders the lot for the recall report (P3b Task 6 f): the
+// lotJSON shape extended with the print keys item_code / item_name /
+// unit_code / recalled_at. Do NOT widen lotJSON itself — other endpoints
+// keep the narrow shape.
+func recallLotJSON(l sqlcgen.GetLotWithItemByIDRow) gin.H {
+	return gin.H{
+		"id":          l.ID.String(),
+		"batch_no":    l.BatchNo,
+		"expiry_date": dateOrNil(l.ExpiryDate),
+		"is_recalled": l.IsRecalled,
+		"recall_note": textOrNil(l.RecallNote),
+		"item_code":   l.ItemCode,
+		"item_name":   l.ItemName,
+		"unit_code":   textOrNil(l.UnitCode),
+		"recalled_at": tsOrNil(l.RecalledAt),
+	}
+}
+
 // RecallReportHandler godoc
 // @Summary Lot recall report: lot, balances and issue usages across the company
 // @Tags inventory
@@ -877,7 +916,7 @@ func RecallReportHandler(c *gin.Context) {
 		return
 	}
 	q := sqlcgen.New(TxFromContext(c))
-	lot, err := q.GetLotByID(c.Request.Context(), lotID)
+	lot, err := q.GetLotWithItemByID(c.Request.Context(), lotID)
 	if errors.Is(err, pgx.ErrNoRows) || (err == nil && lot.CompanyID != AuthCompanyID(c)) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "lot not found"})
 		return
@@ -973,7 +1012,7 @@ func RecallReportHandler(c *gin.Context) {
 		}
 	}
 	c.JSON(http.StatusOK, gin.H{"data": gin.H{
-		"lot":      lotJSON(lot),
+		"lot":      recallLotJSON(lot),
 		"balances": balances,
 		"usages":   usages,
 	}, "meta": gin.H{}})
