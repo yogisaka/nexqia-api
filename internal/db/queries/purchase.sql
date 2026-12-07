@@ -215,6 +215,52 @@ RETURNING *;
 SELECT COUNT(*) FROM inventory.purchase_order
 WHERE merchant_id = $1 AND created_at >= $2;
 
+-- P3b T5 (e): root compliance cetak Surat Pesanan — lokasi, supplier
+-- (+ alamat untuk cetak "Kepada"), nama pembuat (pola
+-- GetGoodsReceiptCompliance stock.sql:918).
+-- name: GetPurchaseOrderCompliance :one
+SELECT loc.name AS location_name,
+       s.name AS supplier_name,
+       s.address AS supplier_address,
+       COALESCE(pc.full_name, uc.username, '')::text AS created_by_name
+FROM inventory.purchase_order po
+JOIN core.location loc ON loc.id = po.location_id
+JOIN core.supplier s ON s.id = po.supplier_id
+LEFT JOIN core.app_user uc ON uc.id = po.created_by
+LEFT JOIN core.person pc ON pc.id = uc.person_id
+WHERE po.id = sqlc.arg('id')::uuid;
+
+-- P3b T5 (e): per-line kolom cetak SP — barang, label kemasan, total baris
+-- (pack_qty × pack_price), jumlah dasar yang sudah diterima dari GR tertaut
+-- (0 bila belum ada).
+-- name: ListPurchaseOrderComplianceLines :many
+SELECT l.id,
+       i.code AS item_code,
+       i.name AS item_name,
+       un.name AS unit_label,
+       (l.pack_qty * l.pack_price)::numeric AS line_total,
+       COALESCE(gr.received, 0)::numeric AS received_base_qty
+FROM inventory.purchase_order_line l
+JOIN inventory.item i ON i.id = l.item_id
+JOIN inventory.item_unit iu ON iu.id = l.item_unit_id
+JOIN inventory.unit un ON un.id = iu.unit_id
+LEFT JOIN (
+    SELECT grl.purchase_order_line_id AS pol_id, SUM(grl.base_qty) AS received
+    FROM inventory.goods_receipt_line grl
+    WHERE grl.purchase_order_line_id IS NOT NULL AND grl.base_qty IS NOT NULL
+    GROUP BY grl.purchase_order_line_id
+) gr ON gr.pol_id = l.id
+WHERE l.order_id = sqlc.arg('order_id')::uuid
+ORDER BY l.created_at, l.id;
+
+-- P3b T5 (e): has_controlled = ada barang psikotropika/prekursor di PO.
+-- name: CountControlledPoItems :one
+SELECT COUNT(DISTINCT i.id)
+FROM inventory.purchase_order_line l
+JOIN inventory.item i ON i.id = l.item_id
+WHERE l.order_id = sqlc.arg('order_id')::uuid
+  AND i.drug_class IN ('psikotropika', 'prekursor');
+
 -- §4.2 dual-shape paged lists (plan 2026-12-05-gudang-p1b Task 1): the
 -- filters below apply ONLY to the ?limit/offset form — the legacy
 -- ListPurchaseRequests/ListPurchaseOrders stay untouched. NULL limit means

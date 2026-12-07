@@ -193,6 +193,95 @@ func insertPurchaseOrderLines(c *gin.Context, q *sqlcgen.Queries, po sqlcgen.Inv
 	return true
 }
 
+// enforceOneNarcoticKind applies the narcotics PO rule (P3b T5 kontrak (a),
+// spec §5.5-G): more than one distinct drug_class='narkotika' item across the
+// lines → 400 fields.lines. ok=false when the response is already written.
+func enforceOneNarcoticKind(c *gin.Context, q *sqlcgen.Queries, lines []poLine) bool {
+	ids := make([]string, 0, len(lines))
+	for _, l := range lines {
+		ids = append(ids, l.ItemID.String())
+	}
+	kinds, err := q.CountNarcoticKinds(c.Request.Context(), ids)
+	if err != nil {
+		respondInternalError(c, err)
+		return false
+	}
+	if kinds > 1 {
+		respondFieldErrors(c, "validation_failed", map[string]string{
+			"lines": "Narkotika: satu jenis per Surat Pesanan",
+		})
+		return false
+	}
+	return true
+}
+
+// appendPurchaseOrderCompliance overlays the P3b T5 Surat Pesanan print keys
+// onto a rendered order map (kontrak (e)): root created_by_name,
+// creator_license (SIPA aktif created_by, pola GetActiveSipaByUser),
+// location_name, supplier_name, supplier_address, has_controlled and the
+// per-line item_code/item_name/unit_label/line_total/received_base_qty.
+// Writes the response and returns false on failure.
+func appendPurchaseOrderCompliance(c *gin.Context, q *sqlcgen.Queries, po sqlcgen.InventoryPurchaseOrder, out gin.H) bool {
+	ctx := c.Request.Context()
+	det, err := q.GetPurchaseOrderCompliance(ctx, po.ID)
+	if err != nil {
+		respondInternalError(c, err)
+		return false
+	}
+	out["location_name"] = det.LocationName
+	out["supplier_name"] = det.SupplierName
+	out["supplier_address"] = textOrNil(det.SupplierAddress)
+	out["created_by_name"] = det.CreatedByName
+	// creator_license = SIPA AKTIF milik created_by (null bila tidak ada /
+	// created_by kosong).
+	if po.CreatedBy.Valid {
+		if sipa, errS := q.GetActiveSipaByUser(ctx, po.CreatedBy); errS == nil {
+			vu := any(nil)
+			if sipa.ValidUntil.Valid {
+				vu = dateText(sipa.ValidUntil)
+			}
+			out["creator_license"] = gin.H{
+				"kind": "sipa", "license_number": sipa.LicenseNumber, "valid_until": vu,
+			}
+		} else if !errors.Is(errS, pgx.ErrNoRows) {
+			respondInternalError(c, errS)
+			return false
+		} else {
+			out["creator_license"] = nil
+		}
+	} else {
+		out["creator_license"] = nil
+	}
+	controlled, err := q.CountControlledPoItems(ctx, po.ID)
+	if err != nil {
+		respondInternalError(c, err)
+		return false
+	}
+	out["has_controlled"] = controlled > 0
+	comp, err := q.ListPurchaseOrderComplianceLines(ctx, po.ID)
+	if err != nil {
+		respondInternalError(c, err)
+		return false
+	}
+	byID := make(map[string]sqlcgen.ListPurchaseOrderComplianceLinesRow, len(comp))
+	for _, cl := range comp {
+		byID[cl.ID.String()] = cl
+	}
+	rendered, _ := out["lines"].([]gin.H)
+	for i, line := range rendered {
+		cl, okC := byID[line["id"].(string)]
+		if !okC {
+			continue
+		}
+		rendered[i]["item_code"] = cl.ItemCode
+		rendered[i]["item_name"] = cl.ItemName
+		rendered[i]["unit_label"] = cl.UnitLabel
+		rendered[i]["line_total"] = numericOrNil(cl.LineTotal)
+		rendered[i]["received_base_qty"] = numericOrNil(cl.ReceivedBaseQty)
+	}
+	return true
+}
+
 // CreatePurchaseOrderHandler godoc
 // @Summary Create a purchase-order draft with lines
 // @Tags inventory
@@ -271,6 +360,9 @@ func CreatePurchaseOrderHandler(c *gin.Context) {
 	}
 	lines, ok := parsePurchaseOrderLines(c, q, req)
 	if !ok {
+		return
+	}
+	if !enforceOneNarcoticKind(c, q, lines) {
 		return
 	}
 	if !enforceCentralMode(c, q, AuthCompanyID(c), merchantID, lines) {
@@ -413,7 +505,11 @@ func GetPurchaseOrderHandler(c *gin.Context) {
 		respondInternalError(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"data": purchaseOrderJSON(po, lines), "meta": gin.H{}})
+	out := gin.H{"data": purchaseOrderJSON(po, lines), "meta": gin.H{}}
+	if !appendPurchaseOrderCompliance(c, q, po, out["data"].(gin.H)) {
+		return
+	}
+	c.JSON(http.StatusOK, out)
 }
 
 // PatchPurchaseOrderHandler godoc
@@ -483,6 +579,9 @@ func PatchPurchaseOrderHandler(c *gin.Context) {
 	}
 	lines, ok := parsePurchaseOrderLines(c, q, req)
 	if !ok {
+		return
+	}
+	if !enforceOneNarcoticKind(c, q, lines) {
 		return
 	}
 	updated, err := q.UpdatePurchaseOrderDraft(c.Request.Context(), sqlcgen.UpdatePurchaseOrderDraftParams{

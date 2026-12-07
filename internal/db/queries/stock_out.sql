@@ -24,7 +24,7 @@ ORDER BY created_at DESC, id DESC;
 UPDATE inventory.supplier_return SET
     supplier_id = sqlc.arg('supplier_id')::uuid,
     reason = sqlc.arg('reason')::text,
-    note = sqlc.narg('note')::text,
+    note = CASE WHEN sqlc.arg(note_set)::bool THEN sqlc.narg(note)::text ELSE note END,
     updated_by = sqlc.arg('updated_by')::uuid
 WHERE id = sqlc.arg('return_id')::uuid
   AND status = 'draft'
@@ -105,7 +105,7 @@ UPDATE inventory.destruction SET
     occurred_on = sqlc.arg('occurred_on')::date,
     method = sqlc.arg('method')::text,
     witnesses = sqlc.arg('witnesses')::jsonb,
-    note = sqlc.narg('note')::text,
+    note = CASE WHEN sqlc.arg(note_set)::bool THEN sqlc.narg(note)::text ELSE note END,
     updated_by = sqlc.arg('updated_by')::uuid
 WHERE id = sqlc.arg('destruction_id')::uuid
   AND status = 'draft'
@@ -144,6 +144,50 @@ RETURNING *;
 -- name: CountDestructionsSince :one
 SELECT COUNT(*) FROM inventory.destruction
 WHERE merchant_id = $1 AND created_at >= $2;
+
+-- P3b T5 (a): jumlah jenis narkotika berbeda di satu Surat Pesanan
+-- (lebih dari satu → 400 fields.lines). Param text[] agar handler
+-- mengirim id item sebagai string.
+-- name: CountNarcoticKinds :one
+SELECT COUNT(DISTINCT id) FROM inventory.item
+WHERE drug_class = 'narkotika' AND id::text = ANY(sqlc.arg('items')::text[]);
+
+-- P3b T5 (c): root compliance berita acara — nama lokasi + petugas
+-- buat/post (pola GetGoodsReceiptCompliance, stock.sql).
+-- name: GetDestructionCompliance :one
+SELECT loc.name AS location_name,
+       COALESCE(pc.full_name, uc.username, '')::text AS created_by_name,
+       COALESCE(pu.full_name, uu.username, '')::text AS posted_by_name
+FROM inventory.destruction d
+JOIN core.location loc ON loc.id = d.location_id
+LEFT JOIN core.app_user uc ON uc.id = d.created_by
+LEFT JOIN core.person pc ON pc.id = uc.person_id
+LEFT JOIN core.app_user uu ON uu.id = d.posted_by
+LEFT JOIN core.person pu ON pu.id = uu.person_id
+WHERE d.id = sqlc.arg('id')::uuid;
+
+-- P3b T5 (c): per-line kolom dokumen — barang, satuan dasar, bets, ED,
+-- harga satuan dari gerakan penerimaan terakhir lot (0 bila tidak ada).
+-- name: ListDestructionComplianceLines :many
+SELECT l.id,
+       i.code AS item_code,
+       i.name AS item_name,
+       bu.code AS unit_code,
+       lot.batch_no,
+       lot.expiry_date,
+       COALESCE(sm.unit_cost, 0)::numeric AS unit_cost
+FROM inventory.destruction_line l
+JOIN inventory.item i ON i.id = l.item_id
+JOIN inventory.lot lot ON lot.id = l.lot_id
+JOIN inventory.unit bu ON bu.id = i.base_unit_id
+LEFT JOIN LATERAL (
+    SELECT sm.unit_cost FROM inventory.stock_move sm
+    WHERE sm.lot_id = l.lot_id AND sm.move_type = 'receipt'
+    ORDER BY sm.created_at DESC, sm.id DESC
+    LIMIT 1
+) sm ON true
+WHERE l.destruction_id = sqlc.arg('destruction_id')::uuid
+ORDER BY l.created_at, l.id;
 
 -- §5.2 #4 inter-merchant transfers (company-level documents).
 

@@ -492,10 +492,47 @@ func UpdateSupplierReturnHandler(c *gin.Context) {
 		c.JSON(http.StatusConflict, gin.H{"error": "return is not editable"})
 		return
 	}
+	// Merge Patch (RFC 7396, plan P3b kontrak (d)): decode the body twice —
+	// into the full draft request and the raw key set — so omitted keys keep
+	// the stored value and JSON null clears the field. Only note is clearable;
+	// null on any other registered field → 400 fields.<f>.
+	raw, errR := c.GetRawData()
+	if errR != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": errR.Error()})
+		return
+	}
 	var req supplierReturnRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
+	if err := json.Unmarshal(raw, &req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
+	}
+	var rawFields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &rawFields); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	clearable := map[string]bool{"note": true}
+	badFields := map[string]string{}
+	for k, v := range rawFields {
+		if string(v) == "null" && !clearable[k] {
+			badFields[k] = "Tidak dapat dikosongkan"
+		}
+	}
+	if len(badFields) > 0 {
+		respondFieldErrors(c, "validation_failed", badFields)
+		return
+	}
+	if len(req.Lines) == 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body"})
+		return
+	}
+	noteSet := false
+	noteVal := pgText(req.Note)
+	if rawNote, okN := rawFields["note"]; okN {
+		noteSet = true
+		if string(rawNote) == "null" {
+			noteVal = pgtype.Text{}
+		}
 	}
 	if req.RowVersion <= 0 {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "row_version is required"})
@@ -523,7 +560,7 @@ func UpdateSupplierReturnHandler(c *gin.Context) {
 		return
 	}
 	updated, err := q.UpdateSupplierReturnDraft(c.Request.Context(), sqlcgen.UpdateSupplierReturnDraftParams{
-		SupplierID: supplierID, Reason: req.Reason, Note: pgText(req.Note),
+		SupplierID: supplierID, Reason: req.Reason, Note: noteVal, NoteSet: noteSet,
 		UpdatedBy: AuthUserID(c), ReturnID: r.ID, ExpectedRowVersion: r.RowVersion,
 	})
 	if err != nil {
@@ -880,9 +917,35 @@ func destructionLineJSON(l sqlcgen.InventoryDestructionLine) gin.H {
 	}
 }
 
-// destructionWitnesses decodes the jsonb name array.
-func destructionWitnesses(raw []byte) []string {
-	var out []string
+// destructionWitness is one saksi of the berita acara. Legacy rows/payloads
+// store plain name strings (P3b T5 kontrak (b)); new payloads carry the full
+// object {name, role, institution, license_no}.
+type destructionWitness struct {
+	Name        string `json:"name"`
+	Role        string `json:"role"`
+	Institution string `json:"institution"`
+	LicenseNo   string `json:"license_no"`
+}
+
+// UnmarshalJSON accepts BOTH shapes: a bare "Nama" string (legacy) and the
+// object form. The response always renders objects.
+func (w *destructionWitness) UnmarshalJSON(b []byte) error {
+	if len(b) > 0 && b[0] == '"' {
+		var name string
+		if err := json.Unmarshal(b, &name); err != nil {
+			return err
+		}
+		w.Name = name
+		return nil
+	}
+	type alias destructionWitness
+	return json.Unmarshal(b, (*alias)(w))
+}
+
+// destructionWitnesses decodes the stored jsonb witness array (legacy string
+// entries become objects with only the name).
+func destructionWitnesses(raw []byte) []destructionWitness {
+	out := []destructionWitness{}
 	if len(raw) > 0 {
 		_ = json.Unmarshal(raw, &out)
 	}
@@ -930,7 +993,7 @@ type destructionRequest struct {
 	LocationID string                   `json:"location_id" binding:"required"`
 	OccurredOn string                   `json:"occurred_on" binding:"required"`
 	Method     string                   `json:"method" binding:"required"`
-	Witnesses  []string                 `json:"witnesses"`
+	Witnesses  []destructionWitness     `json:"witnesses"`
 	Note       string                   `json:"note"`
 	Lines      []destructionLineRequest `json:"lines" binding:"required,min=1,dive"`
 	RowVersion int64                    `json:"row_version"`
@@ -999,12 +1062,13 @@ func insertDestructionLines(c *gin.Context, q *sqlcgen.Queries, d sqlcgen.Invent
 	return true
 }
 
-// destructionBodyWitnesses renders the request's witness list for storage.
-func destructionBodyWitnesses(names []string) []byte {
-	if names == nil {
-		names = []string{}
+// destructionBodyWitnesses renders the request's witness list for storage —
+// always the object form (P3b T5 kontrak (b)).
+func destructionBodyWitnesses(witnesses []destructionWitness) []byte {
+	if witnesses == nil {
+		witnesses = []destructionWitness{}
 	}
-	raw, err := json.Marshal(names)
+	raw, err := json.Marshal(witnesses)
 	if err != nil {
 		return []byte("[]")
 	}
@@ -1073,6 +1137,9 @@ func CreateDestructionHandler(c *gin.Context) {
 	if !okP {
 		return
 	}
+	if !validateDestructionWitnesses(c, q, req.Lines, req.Witnesses) {
+		return
+	}
 	destructionNo, errN := nextOutboundNo(c.Request.Context(), q, merchantID, merchantID, "DSTR-", "dstr:",
 		func(day time.Time) (int64, error) {
 			return q.CountDestructionsSince(c.Request.Context(), sqlcgen.CountDestructionsSinceParams{
@@ -1138,7 +1205,11 @@ func ListDestructionsHandler(c *gin.Context) {
 		}
 		data := make([]gin.H, 0, len(rows))
 		for _, d := range rows {
-			data = append(data, destructionJSON(d, nil))
+			row := destructionJSON(d, nil)
+			if !appendDestructionCompliance(c, q, d, row) {
+				return
+			}
+			data = append(data, row)
 		}
 		c.JSON(http.StatusOK, gin.H{"data": data, "meta": gin.H{}})
 		return
@@ -1167,11 +1238,76 @@ func ListDestructionsHandler(c *gin.Context) {
 	}
 	data := make([]gin.H, 0, len(rows))
 	for _, d := range rows {
-		data = append(data, destructionJSON(d, nil))
+		row := destructionJSON(d, nil)
+		if !appendDestructionCompliance(c, q, d, row) {
+			return
+		}
+		data = append(data, row)
 	}
 	c.JSON(http.StatusOK, gin.H{"data": data, "meta": gin.H{
 		"limit": limit, "offset": offset, "total": total,
 	}})
+}
+
+// appendDestructionCompliance overlays the P3b T5 document-print keys onto a
+// rendered destruction map (kontrak (c)): root location_name,
+// created_by_name, posted_by_name, executor_license (SIPA aktif posted_by,
+// pola GetActiveSipaByUser) and the per-line item_code/item_name/unit_code/
+// batch_no/expiry_date/unit_cost. Writes the response and returns false on
+// failure.
+func appendDestructionCompliance(c *gin.Context, q *sqlcgen.Queries, d sqlcgen.InventoryDestruction, out gin.H) bool {
+	ctx := c.Request.Context()
+	det, err := q.GetDestructionCompliance(ctx, d.ID)
+	if err != nil {
+		respondInternalError(c, err)
+		return false
+	}
+	out["location_name"] = det.LocationName
+	out["created_by_name"] = det.CreatedByName
+	out["posted_by_name"] = det.PostedByName
+	// executor_license = SIPA AKTIF milik posted_by (null bila tidak ada /
+	// belum diposting).
+	if d.PostedBy.Valid {
+		if sipa, errS := q.GetActiveSipaByUser(ctx, d.PostedBy); errS == nil {
+			vu := any(nil)
+			if sipa.ValidUntil.Valid {
+				vu = dateText(sipa.ValidUntil)
+			}
+			out["executor_license"] = gin.H{
+				"kind": "sipa", "license_number": sipa.LicenseNumber, "valid_until": vu,
+			}
+		} else if !errors.Is(errS, pgx.ErrNoRows) {
+			respondInternalError(c, errS)
+			return false
+		} else {
+			out["executor_license"] = nil
+		}
+	} else {
+		out["executor_license"] = nil
+	}
+	comp, err := q.ListDestructionComplianceLines(ctx, d.ID)
+	if err != nil {
+		respondInternalError(c, err)
+		return false
+	}
+	byID := make(map[string]sqlcgen.ListDestructionComplianceLinesRow, len(comp))
+	for _, cl := range comp {
+		byID[cl.ID.String()] = cl
+	}
+	rendered, _ := out["lines"].([]gin.H)
+	for i, line := range rendered {
+		cl, okC := byID[line["id"].(string)]
+		if !okC {
+			continue
+		}
+		rendered[i]["item_code"] = cl.ItemCode
+		rendered[i]["item_name"] = cl.ItemName
+		rendered[i]["unit_code"] = cl.UnitCode
+		rendered[i]["batch_no"] = cl.BatchNo
+		rendered[i]["expiry_date"] = dateOrNil(cl.ExpiryDate)
+		rendered[i]["unit_cost"] = numericOrNil(cl.UnitCost)
+	}
+	return true
 }
 
 // GetDestructionHandler godoc
@@ -1193,7 +1329,11 @@ func GetDestructionHandler(c *gin.Context) {
 		respondInternalError(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"data": destructionJSON(d, lines), "meta": gin.H{}})
+	out := gin.H{"data": destructionJSON(d, lines), "meta": gin.H{}}
+	if !appendDestructionCompliance(c, q, d, out["data"].(gin.H)) {
+		return
+	}
+	c.JSON(http.StatusOK, out)
 }
 
 // UpdateDestructionHandler godoc
@@ -1217,9 +1357,38 @@ func UpdateDestructionHandler(c *gin.Context) {
 		c.JSON(http.StatusConflict, gin.H{"error": "destruction is not editable"})
 		return
 	}
+	// Merge Patch (RFC 7396, plan P3b kontrak (d)): decode the body twice —
+	// into the full draft request and the raw key set — so omitted keys keep
+	// the stored value and JSON null clears the field. Only note is clearable;
+	// null on any other registered field → 400 fields.<f>.
+	raw, errR := c.GetRawData()
+	if errR != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": errR.Error()})
+		return
+	}
 	var req destructionRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
+	if err := json.Unmarshal(raw, &req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	var rawFields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &rawFields); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	clearable := map[string]bool{"note": true}
+	badFields := map[string]string{}
+	for k, v := range rawFields {
+		if string(v) == "null" && !clearable[k] {
+			badFields[k] = "Tidak dapat dikosongkan"
+		}
+	}
+	if len(badFields) > 0 {
+		respondFieldErrors(c, "validation_failed", badFields)
+		return
+	}
+	if len(req.Lines) == 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body"})
 		return
 	}
 	if req.RowVersion <= 0 {
@@ -1244,9 +1413,20 @@ func UpdateDestructionHandler(c *gin.Context) {
 	if !okP {
 		return
 	}
+	if !validateDestructionWitnesses(c, q, req.Lines, req.Witnesses) {
+		return
+	}
+	noteSet := false
+	noteVal := pgText(req.Note)
+	if rawNote, okN := rawFields["note"]; okN {
+		noteSet = true
+		if string(rawNote) == "null" {
+			noteVal = pgtype.Text{}
+		}
+	}
 	updated, err := q.UpdateDestructionDraft(c.Request.Context(), sqlcgen.UpdateDestructionDraftParams{
 		LocationID: locationID, OccurredOn: occurredOn, Method: req.Method,
-		Witnesses: destructionBodyWitnesses(req.Witnesses), Note: pgText(req.Note),
+		Witnesses: destructionBodyWitnesses(req.Witnesses), Note: noteVal, NoteSet: noteSet,
 		UpdatedBy: AuthUserID(c), DestructionID: d.ID, ExpectedRowVersion: d.RowVersion,
 	})
 	if err != nil {
@@ -1268,9 +1448,43 @@ func UpdateDestructionHandler(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"data": destructionJSON(updated, saved), "meta": gin.H{}})
 }
 
+// validateDestructionWitnesses enforces the P3b T5 field rules (kontrak (b)):
+// every witness needs a name; when any line's item is a controlled drug
+// (narkotika/psikotropika/prekursor) every witness also needs an institution.
+// ok=false when the response is already written.
+func validateDestructionWitnesses(c *gin.Context, q *sqlcgen.Queries, reqLines []destructionLineRequest, witnesses []destructionWitness) bool {
+	controlled := false
+	for _, lr := range reqLines {
+		itemID, _ := parseUUID(lr.ItemID)
+		item, err := q.GetInventoryItemByID(c.Request.Context(), itemID)
+		if err != nil {
+			respondInternalError(c, err)
+			return false
+		}
+		switch item.DrugClass.String {
+		case "narkotika", "psikotropika", "prekursor":
+			controlled = true
+		}
+	}
+	fields := map[string]string{}
+	for i, w := range witnesses {
+		if strings.TrimSpace(w.Name) == "" {
+			fields[fmt.Sprintf("witnesses.%d.name", i)] = "Nama saksi wajib diisi"
+		}
+		if controlled && strings.TrimSpace(w.Institution) == "" {
+			fields[fmt.Sprintf("witnesses.%d.institution", i)] = "Instansi saksi wajib diisi untuk narkotika, psikotropika, dan prekursor"
+		}
+	}
+	if len(fields) > 0 {
+		respondFieldErrors(c, "validation_failed", fields)
+		return false
+	}
+	return true
+}
+
 // destructionReportRequired reports whether the narcotics four-eyes guard
 // fails: controlled drug classes need ≥2 witnesses and a method (spec §5.2 #2).
-func destructionReportRequired(drugClass pgtype.Text, witnesses []string, method string) bool {
+func destructionReportRequired(drugClass pgtype.Text, witnesses []destructionWitness, method string) bool {
 	switch drugClass.String {
 	case "narkotika", "psikotropika", "prekursor":
 	default:
@@ -1278,7 +1492,7 @@ func destructionReportRequired(drugClass pgtype.Text, witnesses []string, method
 	}
 	count := 0
 	for _, w := range witnesses {
-		if strings.TrimSpace(w) != "" {
+		if strings.TrimSpace(w.Name) != "" {
 			count++
 		}
 	}
