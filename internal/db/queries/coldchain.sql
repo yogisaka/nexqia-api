@@ -68,6 +68,24 @@ SELECT * FROM inventory.fridge
 WHERE merchant_id = $1
 ORDER BY name, id;
 
+-- Paged fridge list for the envelope mode (plan
+-- 2026-12-05-gudang-p1a-api-list-stok Task 5): identical filters to the
+-- legacy list, plus a name search; NULL limit/offset = unbounded.
+-- name: ListFridgesPaged :many
+SELECT * FROM inventory.fridge
+WHERE merchant_id = sqlc.arg('merchant_id')::uuid
+  AND (sqlc.narg('q')::text IS NULL OR name ILIKE '%' || sqlc.narg('q') || '%')
+ORDER BY name, id
+LIMIT sqlc.narg('limit')::int OFFSET sqlc.narg('offset')::int;
+
+-- Filtered fridge count for the envelope (identical filters to the paged
+-- list — filter dibangun SEKALI dipakai List+Count, pola incident.go).
+-- name: CountFridges :one
+SELECT COUNT(*)::bigint
+FROM inventory.fridge
+WHERE merchant_id = sqlc.arg('merchant_id')::uuid
+  AND (sqlc.narg('q')::text IS NULL OR name ILIKE '%' || sqlc.narg('q') || '%');
+
 -- name: UpdateFridge :one
 UPDATE inventory.fridge SET
     name = COALESCE(sqlc.narg('name')::text, name),
@@ -91,3 +109,24 @@ WHERE merchant_id = $1
   AND (sqlc.narg('from_date')::date IS NULL OR logged_at >= sqlc.narg('from_date')::date)
   AND (sqlc.narg('to_date')::date IS NULL OR logged_at < sqlc.narg('to_date')::date + INTERVAL '1 day')
 ORDER BY logged_at DESC;
+
+-- Paged temperature log list for the envelope mode (Task 5): fridge filter
+-- plus merchant-timezone day bounds; NULL limit/offset = unbounded.
+-- name: ListFridgeTempLogsPaged :many
+SELECT * FROM inventory.fridge_temp_log
+WHERE merchant_id = sqlc.arg('merchant_id')::uuid
+  AND (sqlc.narg('fridge_id')::uuid IS NULL OR fridge_id = sqlc.narg('fridge_id')::uuid)
+  AND (sqlc.narg('from_ts')::timestamptz IS NULL OR logged_at >= sqlc.narg('from_ts')::timestamptz)
+  AND (sqlc.narg('to_ts')::timestamptz IS NULL OR logged_at < sqlc.narg('to_ts')::timestamptz)
+ORDER BY logged_at DESC, id DESC
+LIMIT sqlc.narg('limit')::int OFFSET sqlc.narg('offset')::int;
+
+-- Filtered temperature log count for the envelope (identical filters to the
+-- paged list — filter dibangun SEKALI dipakai List+Count, pola incident.go).
+-- name: CountFridgeTempLogs :one
+SELECT COUNT(*)::bigint
+FROM inventory.fridge_temp_log
+WHERE merchant_id = sqlc.arg('merchant_id')::uuid
+  AND (sqlc.narg('fridge_id')::uuid IS NULL OR fridge_id = sqlc.narg('fridge_id')::uuid)
+  AND (sqlc.narg('from_ts')::timestamptz IS NULL OR logged_at >= sqlc.narg('from_ts')::timestamptz)
+  AND (sqlc.narg('to_ts')::timestamptz IS NULL OR logged_at < sqlc.narg('to_ts')::timestamptz);

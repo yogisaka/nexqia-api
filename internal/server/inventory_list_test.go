@@ -600,6 +600,174 @@ func TestInventoryListLegacyShape(t *testing.T) {
 		first, _ := rawRows[0].(map[string]any)
 		ilstAssertKeys(t, "legacy receipt row", first, ilstGRRowKeys) // subset
 	})
+
+	// Lemari dingin bentuk lama (Task 5): tanpa limit/offset → {data:[…],
+	// meta:{}} dengan kunci baris lama utuh (subset).
+	t.Run("fridges", func(t *testing.T) {
+		e := ilstSetup(t, "legacyfridge", "+62811100309")
+		ctx := context.Background()
+		ilstSeedFridge(t, ctx, e, "Lemari Legacy A")
+		status, out := ilstGetPath(t, e, ilstFridgesPath(e), "")
+		if status != http.StatusOK {
+			t.Fatalf("GET fridges legacy: %d %v", status, out)
+		}
+		rawRows, _ := out["data"].([]any)
+		if len(rawRows) != 1 {
+			t.Fatalf("legacy fridges rows: %d (%v)", len(rawRows), out)
+		}
+		meta, _ := out["meta"].(map[string]any)
+		if len(meta) != 0 {
+			t.Fatalf("legacy fridges meta tidak kosong: %v", meta)
+		}
+		first, _ := rawRows[0].(map[string]any)
+		ilstAssertKeys(t, "legacy fridge row", first, []string{
+			"id", "merchant_id", "name", "location_id", "note", "is_active",
+		})
+	})
+
+	// Log suhu bentuk lama (Task 5): tanpa limit/offset → {data:[…], meta:{}}.
+	t.Run("fridge-temp-logs", func(t *testing.T) {
+		e := ilstSetup(t, "legacytemp", "+62811100310")
+		ctx := context.Background()
+		fridgeID := ilstSeedFridge(t, ctx, e, "Lemari Legacy B")
+		ilstSeedFridgeTempLog(t, ctx, e, fridgeID, 4.5)
+		status, out := ilstGetPath(t, e, ilstTempLogsPath(e), "")
+		if status != http.StatusOK {
+			t.Fatalf("GET temp logs legacy: %d %v", status, out)
+		}
+		rawRows, _ := out["data"].([]any)
+		if len(rawRows) != 1 {
+			t.Fatalf("legacy temp logs rows: %d (%v)", len(rawRows), out)
+		}
+		meta, _ := out["meta"].(map[string]any)
+		if len(meta) != 0 {
+			t.Fatalf("legacy temp logs meta tidak kosong: %v", meta)
+		}
+		first, _ := rawRows[0].(map[string]any)
+		ilstAssertKeys(t, "legacy temp log row", first, []string{
+			"id", "merchant_id", "fridge_id", "logged_at", "temperature",
+			"taken_by", "note", "out_of_range",
+		})
+	})
+}
+
+// ilstFridgesPath is the fridge list endpoint for the env merchant.
+func ilstFridgesPath(e *ilstEnv) string {
+	return "/api/v1/merchants/" + e.merchantID + "/fridges"
+}
+
+// ilstTempLogsPath is the fridge temperature log list endpoint.
+func ilstTempLogsPath(e *ilstEnv) string {
+	return "/api/v1/merchants/" + e.merchantID + "/fridge-temp-logs"
+}
+
+// ilstSeedFridge inserts one vaccine fridge (schema 000083: name NOT NULL
+// CHECK btrim <> ”) and returns its id.
+func ilstSeedFridge(t *testing.T, ctx context.Context, e *ilstEnv, name string) string {
+	t.Helper()
+	var id string
+	if err := e.pool.QueryRow(ctx, `
+		INSERT INTO inventory.fridge (company_id, merchant_id, name, created_by)
+		VALUES ($1,$2,$3,$4) RETURNING id::text`,
+		e.companyID, e.merchantID, name, e.userID).Scan(&id); err != nil {
+		t.Fatalf("insert fridge %s: %v", name, err)
+	}
+	return id
+}
+
+// ilstSeedFridgeTempLog inserts one temperature reading logged now
+// (temperature numeric(4,1), REVOKE UPDATE/DELETE = append-only).
+func ilstSeedFridgeTempLog(t *testing.T, ctx context.Context, e *ilstEnv, fridgeID string, temperature float64) string {
+	t.Helper()
+	var id string
+	if err := e.pool.QueryRow(ctx, `
+		INSERT INTO inventory.fridge_temp_log
+			(company_id, merchant_id, fridge_id, logged_at, temperature, taken_by)
+		VALUES ($1,$2,$3,now(),$4,$5) RETURNING id::text`,
+		e.companyID, e.merchantID, fridgeID, temperature, e.userID).Scan(&id); err != nil {
+		t.Fatalf("insert fridge_temp_log %s: %v", fridgeID, err)
+	}
+	return id
+}
+
+// TestInventoryListFridges — envelope mode (plan Task 5): both /fridges (q
+// search) and /fridge-temp-logs (fridge_id + date_from/date_to in the
+// merchant timezone) answer {data:[…],meta:{limit,offset,total}}; bad
+// fridge_id / date_from are 400 INVALID_PARAM.
+func TestInventoryListFridges(t *testing.T) {
+	e := ilstSetup(t, "fridges", "+62811100311")
+	ctx := context.Background()
+	fridgeA := ilstSeedFridge(t, ctx, e, "Lemari Vaksin A")
+	fridgeB := ilstSeedFridge(t, ctx, e, "Lemari Vaksin B")
+	// Two readings on fridge A, one on fridge B.
+	ilstSeedFridgeTempLog(t, ctx, e, fridgeA, 4.0)
+	ilstSeedFridgeTempLog(t, ctx, e, fridgeA, 9.5)
+	ilstSeedFridgeTempLog(t, ctx, e, fridgeB, 5.0)
+
+	// /fridges envelope + q filter.
+	status, out := ilstGetPath(t, e, ilstFridgesPath(e), "?limit=1&offset=0")
+	if status != http.StatusOK {
+		t.Fatalf("GET fridges paged: %d %v", status, out)
+	}
+	rows := ilstRows(t, out)
+	if len(rows) != 1 {
+		t.Fatalf("fridges rows: %d (%v)", len(rows), out)
+	}
+	if meta, _ := out["meta"].(map[string]any); meta["limit"] != float64(1) ||
+		meta["offset"] != float64(0) || meta["total"] != float64(2) {
+		t.Fatalf("fridges meta: %v", meta)
+	}
+	ilstAssertKeys(t, "fridge row", rows[0], []string{
+		"id", "merchant_id", "name", "location_id", "note", "is_active",
+	})
+	if rows[0]["name"] != "Lemari Vaksin A" {
+		t.Fatalf("order by name: %v", rows[0]["name"])
+	}
+	status, out = ilstGetPath(t, e, ilstFridgesPath(e), "?q=Vaksin+B&limit=10&offset=0")
+	if status != http.StatusOK {
+		t.Fatalf("GET fridges q: %d %v", status, out)
+	}
+	if rows = ilstRows(t, out); len(rows) != 1 || rows[0]["name"] != "Lemari Vaksin B" {
+		t.Fatalf("q=Vaksin+B rows: %v", out)
+	}
+	if meta, _ := out["meta"].(map[string]any); meta["total"] != float64(1) {
+		t.Fatalf("q total: %v", meta["total"])
+	}
+
+	// /fridge-temp-logs envelope: fridge_id filter + day range that excludes
+	// nothing (yesterday..tomorrow, merchant timezone).
+	today := time.Now().Format("2006-01-02")
+	query := "?fridge_id=" + fridgeA + "&date_from=" + today +
+		"&date_to=" + today + "&limit=1&offset=0"
+	status, out = ilstGetPath(t, e, ilstTempLogsPath(e), query)
+	if status != http.StatusOK {
+		t.Fatalf("GET temp logs paged: %d %v", status, out)
+	}
+	rows = ilstRows(t, out)
+	if len(rows) != 1 {
+		t.Fatalf("temp logs rows: %d (%v)", len(rows), out)
+	}
+	if meta, _ := out["meta"].(map[string]any); meta["limit"] != float64(1) ||
+		meta["offset"] != float64(0) || meta["total"] != float64(2) {
+		t.Fatalf("temp logs meta: %v", meta)
+	}
+	ilstAssertKeys(t, "temp log row", rows[0], []string{
+		"id", "merchant_id", "fridge_id", "logged_at", "temperature",
+		"taken_by", "note", "out_of_range",
+	})
+	if rows[0]["fridge_id"] != fridgeA || rows[0]["out_of_range"] != true {
+		t.Fatalf("newest first + flag: %v (fridgeA %s)", rows[0], fridgeA)
+	}
+
+	// Bad fridge_id and bad date_from → 400 INVALID_PARAM.
+	status, out = ilstGetPath(t, e, ilstTempLogsPath(e), "?fridge_id=nope&limit=1&offset=0")
+	if status != http.StatusBadRequest || out["error"] != "INVALID_PARAM" {
+		t.Fatalf("fridge_id=nope: %d %v", status, out)
+	}
+	status, out = ilstGetPath(t, e, ilstTempLogsPath(e), "?date_from=07-12-2026&limit=1&offset=0")
+	if status != http.StatusBadRequest || out["error"] != "INVALID_PARAM" {
+		t.Fatalf("date_from salah format: %d %v", status, out)
+	}
 }
 
 // ilstGRPath is the goods receipts list endpoint for the env merchant.

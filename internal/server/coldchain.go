@@ -463,6 +463,18 @@ func ListFridgesHandler(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid id"})
 		return
 	}
+	// Dual-shape (plan 2026-12-05-gudang-p1a-api-list-stok Task 5): no
+	// limit/offset → the legacy response, unchanged.
+	if c.Query("limit") == "" && c.Query("offset") == "" {
+		fridgesLegacy(c, merchantID)
+		return
+	}
+	fridgesPaged(c, merchantID)
+}
+
+// fridgesLegacy is the pre-r4 fridge list response (legacy shape kept
+// byte-compatible; additive-only rollout).
+func fridgesLegacy(c *gin.Context, merchantID pgtype.UUID) {
 	if !RequirePermissionForMerchant(c, PermColdChainLog, merchantID) {
 		return
 	}
@@ -477,6 +489,49 @@ func ListFridgesHandler(c *gin.Context) {
 		data = append(data, fridgeJSON(r))
 	}
 	c.JSON(http.StatusOK, gin.H{"data": data, "meta": gin.H{}})
+}
+
+// fridgesPaged is the envelope mode: name search + limit/offset + total.
+// Single-write 403: cold chain members pass without any response write;
+// non-members get exactly one RequirePermissionForMerchant(PermStockView)
+// attempt.
+func fridgesPaged(c *gin.Context, merchantID pgtype.UUID) {
+	q := sqlcgen.New(TxFromContext(c))
+	has, err := userHasPermissionNoWrite(c, q, merchantID, PermColdChainLog)
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	if !has && !RequirePermissionForMerchant(c, PermStockView, merchantID) {
+		return
+	}
+	limit, offset := paginationParamsDefault(c, 20)
+	filter := sqlcgen.CountFridgesParams{
+		MerchantID: merchantID,
+		Q:          nargQueryText(c, "q"),
+	}
+	rows, err := q.ListFridgesPaged(c.Request.Context(), sqlcgen.ListFridgesPagedParams{
+		MerchantID: filter.MerchantID,
+		Q:          filter.Q,
+		Limit:      pgtype.Int4{Int32: limit, Valid: true},
+		Offset:     pgtype.Int4{Int32: offset, Valid: true},
+	})
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	total, err := q.CountFridges(c.Request.Context(), filter)
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	data := make([]gin.H, 0, len(rows))
+	for _, r := range rows {
+		data = append(data, fridgeJSON(r))
+	}
+	c.JSON(http.StatusOK, gin.H{"data": data, "meta": gin.H{
+		"limit": limit, "offset": offset, "total": total,
+	}})
 }
 
 // GetFridgeHandler godoc
@@ -674,6 +729,18 @@ func ListFridgeTempLogsHandler(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid id"})
 		return
 	}
+	// Dual-shape (plan 2026-12-05-gudang-p1a-api-list-stok Task 5): no
+	// limit/offset → the legacy response, unchanged.
+	if c.Query("limit") == "" && c.Query("offset") == "" {
+		fridgeTempLogsLegacy(c, merchantID)
+		return
+	}
+	fridgeTempLogsPaged(c, merchantID)
+}
+
+// fridgeTempLogsLegacy is the pre-r4 temperature log list response (legacy
+// shape kept byte-compatible; additive-only rollout).
+func fridgeTempLogsLegacy(c *gin.Context, merchantID pgtype.UUID) {
 	q := sqlcgen.New(TxFromContext(c))
 	// Single-write 403: cold chain members pass without any response write;
 	// non-members get exactly one RequirePermissionForMerchant attempt.
@@ -712,6 +779,89 @@ func ListFridgeTempLogsHandler(c *gin.Context) {
 		data = append(data, fridgeTempLogJSON(r))
 	}
 	c.JSON(http.StatusOK, gin.H{"data": data, "meta": gin.H{}})
+}
+
+// fridgeTempLogsPaged is the envelope mode: fridge_id + date_from/date_to
+// (YYYY-MM-DD, bounds computed in the merchant timezone) + limit/offset +
+// total. Single-write 403 same as the legacy branch.
+func fridgeTempLogsPaged(c *gin.Context, merchantID pgtype.UUID) {
+	ctx := c.Request.Context()
+	q := sqlcgen.New(TxFromContext(c))
+	has, err := userHasPermissionNoWrite(c, q, merchantID, PermColdChainLog)
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	if !has && !RequirePermissionForMerchant(c, PermStockView, merchantID) {
+		return
+	}
+	limit, offset := paginationParamsDefault(c, 20)
+	filter := sqlcgen.CountFridgeTempLogsParams{MerchantID: merchantID}
+	if raw := c.Query("fridge_id"); raw != "" {
+		id, okF := parseUUID(raw)
+		if !okF {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "INVALID_PARAM"})
+			return
+		}
+		filter.FridgeID = id
+	}
+	// Day bounds in the merchant timezone (merchantLocation, merchant_day.go):
+	// from = local midnight, to = local midnight of the day AFTER date_to.
+	loc, errL := merchantLocation(ctx, q, merchantID)
+	if errL != nil {
+		loc, _ = time.LoadLocation(defaultMerchantTimezone)
+	}
+	localBound := func(raw string) (pgtype.Timestamptz, bool) {
+		d, okD := parseDateStr(raw)
+		if !okD {
+			return pgtype.Timestamptz{}, false
+		}
+		y, m, day := d.Time.Date()
+		start := time.Date(y, m, day, 0, 0, 0, 0, loc)
+		return pgtype.Timestamptz{Time: start, Valid: true}, true
+	}
+	var fromTs, toTs pgtype.Timestamptz
+	if raw := c.Query("date_from"); raw != "" {
+		var okB bool
+		if fromTs, okB = localBound(raw); !okB {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "INVALID_PARAM"})
+			return
+		}
+	}
+	if raw := c.Query("date_to"); raw != "" {
+		var okB bool
+		if toTs, okB = localBound(raw); !okB {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "INVALID_PARAM"})
+			return
+		}
+		toTs.Time = toTs.Time.AddDate(0, 0, 1) // exclusive upper bound
+	}
+	filter.FromTs = fromTs
+	filter.ToTs = toTs
+	rows, err := q.ListFridgeTempLogsPaged(ctx, sqlcgen.ListFridgeTempLogsPagedParams{
+		MerchantID: filter.MerchantID,
+		FridgeID:   filter.FridgeID,
+		FromTs:     filter.FromTs,
+		ToTs:       filter.ToTs,
+		Limit:      pgtype.Int4{Int32: limit, Valid: true},
+		Offset:     pgtype.Int4{Int32: offset, Valid: true},
+	})
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	total, err := q.CountFridgeTempLogs(ctx, filter)
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	data := make([]gin.H, 0, len(rows))
+	for _, r := range rows {
+		data = append(data, fridgeTempLogJSON(r))
+	}
+	c.JSON(http.StatusOK, gin.H{"data": data, "meta": gin.H{
+		"limit": limit, "offset": offset, "total": total,
+	}})
 }
 
 // §7.2 #2 — VVM stage log history (read-only, amandemen 2026-10-21).
