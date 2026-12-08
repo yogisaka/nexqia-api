@@ -53,8 +53,13 @@ func RegisterStockOutRoutes(rg *gin.RouterGroup) {
 	rg.POST("/merchants/:id/inter-merchant-transfers", CreateInterMerchantTransferHandler)
 	rg.GET("/merchants/:id/inter-merchant-transfers", ListInterMerchantTransfersHandler)
 	rg.GET("/inter-merchant-transfers/:id", GetInterMerchantTransferHandler)
+	rg.POST("/inter-merchant-transfers/:id/send", SendInterMerchantTransferHandler)
 	rg.POST("/inter-merchant-transfers/:id/receive", ReceiveInterMerchantTransferHandler)
 	rg.POST("/inter-merchant-transfers/:id/cancel", CancelInterMerchantTransferHandler)
+	rg.DELETE("/inter-merchant-transfers/:id",
+		AccessLog("inter_merchant_transfer", "delete", ":id"), DeleteInterMerchantTransferHandler)
+	rg.DELETE("/destructions/:id",
+		AccessLog("destruction", "delete", ":id"), DeleteDestructionHandler)
 
 	// §5.2 #3 lot recall report — company-level (no merchant in the path).
 	rg.GET("/lots/:id/recall-report", RecallReportHandler)
@@ -1869,7 +1874,7 @@ func loadInterMerchantTransfer(c *gin.Context, q *sqlcgen.Queries, rawID string)
 }
 
 // CreateInterMerchantTransferHandler godoc
-// @Summary Send an inter-merchant transfer (status sent, transfer_out moves)
+// @Summary Create a draft inter-merchant transfer (no stock movement yet)
 // @Tags inventory
 // @Accept json
 // @Produce json
@@ -1938,12 +1943,116 @@ func CreateInterMerchantTransferHandler(c *gin.Context) {
 	if !okP {
 		return
 	}
+	// Draf (review-ready gudang 2026-12-08): saldo belum dikunci dan stok
+	// belum bergerak saat create. Nomor seri item track_serial divalidasi
+	// bentuknya, disimpan di baris draf, lalu dipindahkan saat kirim
+	// (SendInterMerchantTransferHandler).
+	serialNos := make([][]string, len(lines))
+	for i, l := range lines {
+		item, err := q.GetInventoryItemByID(c.Request.Context(), l.ItemID)
+		if err != nil {
+			respondInternalError(c, err)
+			return
+		}
+		if !item.TrackSerial {
+			continue
+		}
+		if len(l.SerialIDs) == 0 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "serial required"})
+			return
+		}
+		sns, okS := cleanSerialNos(c, l.SerialIDs)
+		if !okS {
+			return
+		}
+		serialNos[i] = sns
+	}
+	// Daily number per company (spec §9.7): lock the company-scoped
+	// "imt:" sequence on the sender's business day.
+	imtNo, errN := nextOutboundNo(c.Request.Context(), q, fromMerchantID, AuthCompanyID(c), "IMT-", "imt:",
+		func(day time.Time) (int64, error) {
+			return q.CountInterMerchantTransfersSince(c.Request.Context(), sqlcgen.CountInterMerchantTransfersSinceParams{
+				CompanyID: AuthCompanyID(c), CreatedAt: pgtype.Timestamptz{Time: day, Valid: true},
+			})
+		})
+	if errN != nil {
+		respondInternalError(c, errN)
+		return
+	}
+	t, err := q.InsertInterMerchantTransfer(c.Request.Context(), sqlcgen.InsertInterMerchantTransferParams{
+		CompanyID: AuthCompanyID(c), FromMerchantID: fromMerchantID, ToMerchantID: toMerchantID,
+		FromLocationID: fromLocationID, ToLocationID: toLocationID,
+		ImtNo: imtNo, Note: pgText(req.Note),
+	})
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	// Baris draf: unit_cost 0 — HPP pengirim dihitung ulang saat kirim.
+	zeroCost := pgtype.Numeric{Int: big.NewInt(0), Valid: true}
+	for i, l := range lines {
+		// A nil slice marshals to null → store an empty JSON array instead
+		// (serial_nos CHECK requires jsonb_typeof = 'array').
+		snJSON := []byte("[]")
+		if len(serialNos[i]) > 0 {
+			enc, errJ := json.Marshal(serialNos[i])
+			if errJ != nil {
+				respondInternalError(c, errJ)
+				return
+			}
+			snJSON = enc
+		}
+		if _, err := q.InsertInterMerchantTransferLine(c.Request.Context(), sqlcgen.InsertInterMerchantTransferLineParams{
+			CompanyID: AuthCompanyID(c), InterTransferID: t.ID,
+			ItemID: l.ItemID, LotID: l.LotID, Source: l.Source, Status: l.Status,
+			BaseQty: l.BaseQty, UnitCost: zeroCost, SerialNos: snJSON, CreatedBy: AuthUserID(c),
+		}); err != nil {
+			respondInternalError(c, err)
+			return
+		}
+	}
+	saved, err := q.ListInterMerchantTransferLines(c.Request.Context(), t.ID)
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	c.JSON(http.StatusCreated, gin.H{"data": interMerchantTransferJSON(t, saved), "meta": gin.H{}})
+}
+
+// SendInterMerchantTransferHandler godoc
+// @Summary Send a draft transfer (lock balances, transfer_out moves, serials)
+// @Tags inventory
+// @Produce json
+// @Security BearerAuth
+// @Param id path string true "Transfer UUID"
+// @Success 200 {object} apiResponse
+// @Failure 403 {object} apiErrorResponse
+// @Failure 409 {object} apiErrorResponse
+// @Router /inter-merchant-transfers/{id}/send [post]
+func SendInterMerchantTransferHandler(c *gin.Context) {
+	q := sqlcgen.New(TxFromContext(c))
+	t, ok := loadInterMerchantTransfer(c, q, c.Param("id"))
+	if !ok {
+		return
+	}
+	if !RequirePermissionForMerchant(c, PermStockManage, t.FromMerchantID) {
+		return
+	}
+	if t.Status != "draft" {
+		c.JSON(http.StatusConflict, gin.H{"error": "transfer is not draft"})
+		return
+	}
+	lines, err := q.ListInterMerchantTransferLines(c.Request.Context(), t.ID)
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
 	// Guard every line's sender balance before the first write.
 	locked := make([]int64, 0, len(lines))
 	suppliers := make([]pgtype.UUID, 0, len(lines))
 	for _, l := range lines {
 		row, err := q.LockStockBalance(c.Request.Context(), sqlcgen.LockStockBalanceParams{
-			MerchantID: fromMerchantID, LocationID: fromLocationID,
+			MerchantID: t.FromMerchantID, LocationID: t.FromLocationID,
 			LotID: l.LotID, Source: l.Source, Status: l.Status,
 		})
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -1958,7 +2067,7 @@ func CreateInterMerchantTransferHandler(c *gin.Context) {
 		// dimension (amendment 2026-10-21).
 		var supplierID pgtype.UUID
 		if l.Source == "consignment" {
-			supplierID, err = balanceSupplierByID(c.Request.Context(), TxFromContext(c), fromMerchantID, row.ID)
+			supplierID, err = balanceSupplierByID(c.Request.Context(), TxFromContext(c), t.FromMerchantID, row.ID)
 			if err != nil {
 				respondInternalError(c, err)
 				return
@@ -1977,29 +2086,8 @@ func CreateInterMerchantTransferHandler(c *gin.Context) {
 		locked = append(locked, needMilli)
 		suppliers = append(suppliers, supplierID)
 	}
-	// Daily number per company (spec §9.7): lock the company-scoped
-	// "imt:" sequence on the sender's business day.
-	imtNo, errN := nextOutboundNo(c.Request.Context(), q, fromMerchantID, AuthCompanyID(c), "IMT-", "imt:",
-		func(day time.Time) (int64, error) {
-			return q.CountInterMerchantTransfersSince(c.Request.Context(), sqlcgen.CountInterMerchantTransfersSinceParams{
-				CompanyID: AuthCompanyID(c), CreatedAt: pgtype.Timestamptz{Time: day, Valid: true},
-			})
-		})
-	if errN != nil {
-		respondInternalError(c, errN)
-		return
-	}
-	t, err := q.InsertInterMerchantTransfer(c.Request.Context(), sqlcgen.InsertInterMerchantTransferParams{
-		CompanyID: AuthCompanyID(c), FromMerchantID: fromMerchantID, ToMerchantID: toMerchantID,
-		FromLocationID: fromLocationID, ToLocationID: toLocationID,
-		ImtNo: imtNo, Note: pgText(req.Note), SentBy: AuthUserID(c),
-	})
-	if err != nil {
-		respondInternalError(c, err)
-		return
-	}
 	// transfer_out moves follow the sending merchant's business day.
-	sendLoc, err := merchantLocation(c.Request.Context(), q, fromMerchantID)
+	sendLoc, err := merchantLocation(c.Request.Context(), q, t.FromMerchantID)
 	if err != nil {
 		respondInternalError(c, err)
 		return
@@ -2014,7 +2102,7 @@ func CreateInterMerchantTransferHandler(c *gin.Context) {
 		var unitCost pgtype.Numeric
 		if l.Source == "purchase" || l.Source == "consignment" {
 			avg, errA := q.GetItemAvgCost(c.Request.Context(), sqlcgen.GetItemAvgCostParams{
-				MerchantID: fromMerchantID, ItemID: l.ItemID,
+				MerchantID: t.FromMerchantID, ItemID: l.ItemID,
 			})
 			if errA != nil {
 				respondInternalError(c, errA)
@@ -2024,16 +2112,14 @@ func CreateInterMerchantTransferHandler(c *gin.Context) {
 		} else {
 			unitCost = pgtype.Numeric{Int: big.NewInt(0), Valid: true}
 		}
-		if _, err := q.InsertInterMerchantTransferLine(c.Request.Context(), sqlcgen.InsertInterMerchantTransferLineParams{
-			CompanyID: AuthCompanyID(c), InterTransferID: t.ID,
-			ItemID: l.ItemID, LotID: l.LotID, Source: l.Source, Status: l.Status,
-			BaseQty: l.BaseQty, UnitCost: unitCost, CreatedBy: AuthUserID(c),
+		if err := q.UpdateInterMerchantTransferLineCost(c.Request.Context(), sqlcgen.UpdateInterMerchantTransferLineCostParams{
+			UnitCost: unitCost, LineID: l.ID,
 		}); err != nil {
 			respondInternalError(c, err)
 			return
 		}
-		if _, err := applyStockMove(c.Request.Context(), q, fromMerchantID, AuthCompanyID(c), AuthUserID(c), stockMoveInput{
-			Key:      stockKey{LocationID: fromLocationID, LotID: l.LotID, Source: l.Source, Status: l.Status, SupplierID: suppliers[i]},
+		if _, err := applyStockMove(c.Request.Context(), q, t.FromMerchantID, t.CompanyID, AuthUserID(c), stockMoveInput{
+			Key:      stockKey{LocationID: t.FromLocationID, LotID: l.LotID, Source: l.Source, Status: l.Status, SupplierID: suppliers[i]},
 			ItemID:   l.ItemID,
 			Qty:      numericFromMilli(-locked[i]),
 			UnitCost: unitCost,
@@ -2048,8 +2134,8 @@ func CreateInterMerchantTransferHandler(c *gin.Context) {
 			return
 		}
 	}
-	// Serial transfer (spec 17b §6.2 #2): track_serial items move their
-	// serials to the receiving merchant/location at send time; the receipt
+	// Serial transfer (spec 17b §6.2 #2): track_serial items move the
+	// serial numbers stored on the draft line at send time; the receipt
 	// leaves them untouched (already moved).
 	for _, l := range lines {
 		item, err := q.GetInventoryItemByID(c.Request.Context(), l.ItemID)
@@ -2060,27 +2146,102 @@ func CreateInterMerchantTransferHandler(c *gin.Context) {
 		if !item.TrackSerial {
 			continue
 		}
-		if len(l.SerialIDs) == 0 {
+		var serials []string
+		if len(l.SerialNos) > 0 {
+			if err := json.Unmarshal(l.SerialNos, &serials); err != nil {
+				respondInternalError(c, err)
+				return
+			}
+		}
+		if len(serials) == 0 {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "serial required"})
 			return
 		}
-		serials, okS := cleanSerialNos(c, l.SerialIDs)
-		if !okS {
-			return
-		}
-		if err := moveSerialsForTransfer(c.Request.Context(), q, TxFromContext(c), fromMerchantID, toMerchantID, toLocationID, l.ItemID, serials); err != nil {
+		if err := moveSerialsForTransfer(c.Request.Context(), q, TxFromContext(c), t.FromMerchantID, t.ToMerchantID, t.ToLocationID, l.ItemID, serials); err != nil {
 			if !respondIdentityError(c, err) {
 				respondInternalError(c, err)
 			}
 			return
 		}
 	}
+	sent, err := q.MarkInterMerchantTransferSent(c.Request.Context(), sqlcgen.MarkInterMerchantTransferSentParams{
+		SentBy: AuthUserID(c), TransferID: t.ID,
+	})
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			c.JSON(http.StatusConflict, gin.H{"error": "transfer is not draft"})
+			return
+		}
+		respondInternalError(c, err)
+		return
+	}
 	saved, err := q.ListInterMerchantTransferLines(c.Request.Context(), t.ID)
 	if err != nil {
 		respondInternalError(c, err)
 		return
 	}
-	c.JSON(http.StatusCreated, gin.H{"data": interMerchantTransferJSON(t, saved), "meta": gin.H{}})
+	c.JSON(http.StatusOK, gin.H{"data": interMerchantTransferJSON(sent, saved), "meta": gin.H{}})
+}
+
+// DeleteInterMerchantTransferHandler godoc
+// @Summary Delete a draft inter-merchant transfer
+// @Tags inventory
+// @Produce json
+// @Security BearerAuth
+// @Param id path string true "Transfer UUID"
+// @Success 200 {object} apiResponse
+// @Failure 409 {object} apiErrorResponse
+// @Router /inter-merchant-transfers/{id} [delete]
+func DeleteInterMerchantTransferHandler(c *gin.Context) {
+	q := sqlcgen.New(TxFromContext(c))
+	t, ok := loadInterMerchantTransfer(c, q, c.Param("id"))
+	if !ok {
+		return
+	}
+	if !RequirePermissionForMerchant(c, PermStockManage, t.FromMerchantID) {
+		return
+	}
+	// Kontrak review-ready 2026-12-08: hanya draf yang boleh dihapus
+	// (baris ter-cascade lewat FK ON DELETE CASCADE).
+	rows, err := q.DeleteInterMerchantTransferDraft(c.Request.Context(), t.ID)
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	if rows == 0 {
+		c.JSON(http.StatusConflict, gin.H{"error": "INVALID_STATE"})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"data": gin.H{"id": t.ID.String()}, "meta": gin.H{}})
+}
+
+// DeleteDestructionHandler godoc
+// @Summary Delete a draft destruction
+// @Tags inventory
+// @Produce json
+// @Security BearerAuth
+// @Param id path string true "Destruction UUID"
+// @Success 200 {object} apiResponse
+// @Failure 409 {object} apiErrorResponse
+// @Router /destructions/{id} [delete]
+func DeleteDestructionHandler(c *gin.Context) {
+	q := sqlcgen.New(TxFromContext(c))
+	d, ok := loadDestruction(c, q, c.Param("id"))
+	if !ok {
+		return
+	}
+	// Kontrak review-ready 2026-12-08: hanya draf yang boleh dihapus
+	// (baris ter-cascade lewat FK ON DELETE CASCADE).
+	rows, err := q.DeleteDestructionDraft(c.Request.Context(), d.ID)
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	if rows == 0 {
+		c.JSON(http.StatusConflict, gin.H{"error": "INVALID_STATE"})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"data": gin.H{"id": d.ID.String()}, "meta": gin.H{}})
 }
 
 // ListInterMerchantTransfersHandler godoc

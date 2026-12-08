@@ -141,6 +141,12 @@ UPDATE inventory.destruction SET
 WHERE id = sqlc.arg('destruction_id')::uuid AND status = 'posted'
 RETURNING *;
 
+-- Hapus draf pemusnahan (baris ter-cascade lewat FK ON DELETE CASCADE);
+-- hanya status draft yang terhapus → rows 0 berarti bukan draft.
+-- name: DeleteDestructionDraft :execrows
+DELETE FROM inventory.destruction
+WHERE id = sqlc.arg('id')::uuid AND status = 'draft';
+
 -- name: CountDestructionsSince :one
 SELECT COUNT(*) FROM inventory.destruction
 WHERE merchant_id = $1 AND created_at >= $2;
@@ -191,11 +197,13 @@ ORDER BY l.created_at, l.id;
 
 -- §5.2 #4 inter-merchant transfers (company-level documents).
 
+-- Draf IMT (000130): sent_by diisi saat kirim (MarkInterMerchantTransferSent),
+-- bukan saat create.
 -- name: InsertInterMerchantTransfer :one
 INSERT INTO inventory.inter_merchant_transfer (
     company_id, from_merchant_id, to_merchant_id, from_location_id,
-    to_location_id, imt_no, note, sent_by, created_by
-) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8)
+    to_location_id, imt_no, note, created_by
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
 RETURNING *;
 
 -- name: GetInterMerchantTransferByID :one
@@ -210,8 +218,8 @@ ORDER BY sent_at DESC, id DESC;
 -- name: InsertInterMerchantTransferLine :one
 INSERT INTO inventory.inter_merchant_transfer_line (
     company_id, inter_transfer_id, item_id, lot_id, source, status,
-    base_qty, unit_cost, created_by
-) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+    base_qty, unit_cost, serial_nos, created_by
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, sqlc.arg('serial_nos')::jsonb, $9)
 RETURNING *;
 
 -- name: ListInterMerchantTransferLines :many
@@ -227,6 +235,23 @@ UPDATE inventory.inter_merchant_transfer SET
     updated_by = sqlc.arg('received_by')::uuid
 WHERE id = sqlc.arg('transfer_id')::uuid AND status = 'sent'
 RETURNING *;
+
+-- name: MarkInterMerchantTransferSent :one
+UPDATE inventory.inter_merchant_transfer SET
+    status = 'sent', sent_at = now(),
+    sent_by = sqlc.arg('sent_by')::uuid,
+    updated_by = sqlc.arg('sent_by')::uuid
+WHERE id = sqlc.arg('transfer_id')::uuid AND status = 'draft'
+RETURNING *;
+
+-- name: DeleteInterMerchantTransferDraft :execrows
+DELETE FROM inventory.inter_merchant_transfer
+WHERE id = sqlc.arg('id')::uuid AND status = 'draft';
+
+-- HPP pengirim dihitung ulang saat kirim (bukan saat create draf).
+-- name: UpdateInterMerchantTransferLineCost :exec
+UPDATE inventory.inter_merchant_transfer_line SET unit_cost = sqlc.arg('unit_cost')
+WHERE id = sqlc.arg('line_id')::uuid;
 
 -- name: MarkInterMerchantTransferCancelled :one
 UPDATE inventory.inter_merchant_transfer SET

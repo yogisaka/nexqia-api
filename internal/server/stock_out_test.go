@@ -504,7 +504,9 @@ func soIMTSeed(t *testing.T, label, phone string) (*grEnv, string, string, strin
 	return e, merchantB, locB, itemID, lotID, cookie
 }
 
-// soSendIMT ships qty base units of the lot from A to B.
+// soSendIMT ships qty base units of the lot from A to B: creates the draft
+// (201, no stock movement) then posts /send (review-ready 2026-12-08
+// draft→sent lifecycle). Returns the send response.
 func soSendIMT(t *testing.T, e *grEnv, merchantB, locB, itemID, lotID, qty string) (int, map[string]any, string) {
 	t.Helper()
 	status, out := grRequest(t, e, http.MethodPost, "/api/v1/merchants/"+e.merchantID+"/inter-merchant-transfers",
@@ -515,10 +517,15 @@ func soSendIMT(t *testing.T, e *grEnv, merchantB, locB, itemID, lotID, qty strin
 				"status": "available", "base_qty": qty,
 			}},
 		})
-	id := ""
-	if data, ok := out["data"].(map[string]any); ok {
-		id, _ = data["id"].(string)
+	if status != http.StatusCreated {
+		return status, out, ""
 	}
+	doc := out["data"].(map[string]any)
+	if doc["status"] != "draft" {
+		t.Fatalf("create expected draft, got %v", doc)
+	}
+	id := doc["id"].(string)
+	status, out = grRequest(t, e, http.MethodPost, "/api/v1/inter-merchant-transfers/"+id+"/send", nil)
 	return status, out, id
 }
 
@@ -529,8 +536,8 @@ func TestInterMerchantTransferLifecycle(t *testing.T) {
 	tokenB := soTokenFor(t, e, cookie, merchantB)
 
 	status, out, id := soSendIMT(t, e, merchantB, locB, itemID, lotID, "5")
-	if status != http.StatusCreated || id == "" {
-		t.Fatalf("send expected 201, got %d: %v", status, out)
+	if status != http.StatusOK || id == "" {
+		t.Fatalf("send expected 200, got %d: %v", status, out)
 	}
 	doc := out["data"].(map[string]any)
 	if doc["status"] != "sent" || !strings.HasPrefix(doc["imt_no"].(string), "IMT-") {
@@ -618,7 +625,14 @@ func TestInterMerchantTransferSerialCrossMerchant(t *testing.T) {
 			}},
 		})
 	if status != http.StatusCreated {
-		t.Fatalf("send expected 201, got %d: %v", status, out)
+		t.Fatalf("create draft expected 201, got %d: %v", status, out)
+	}
+	id := out["data"].(map[string]any)["id"].(string)
+
+	// Send the draft: serials move only now (draft→sent).
+	status, out = grRequest(t, e, http.MethodPost, "/api/v1/inter-merchant-transfers/"+id+"/send", nil)
+	if status != http.StatusOK {
+		t.Fatalf("send expected 200, got %d: %v", status, out)
 	}
 
 	// Serials now belong to merchant B, in_stock at the target location;
@@ -667,8 +681,8 @@ func TestInterMerchantTransferCancel(t *testing.T) {
 	before := grAvgCost(t, e, itemID)
 
 	status, out, id := soSendIMT(t, e, merchantB, locB, itemID, lotID, "5")
-	if status != http.StatusCreated {
-		t.Fatalf("send expected 201, got %d: %v", status, out)
+	if status != http.StatusOK {
+		t.Fatalf("send expected 200, got %d: %v", status, out)
 	}
 	// Cancel runs under a sender session whose token carries mid = merchant A
 	// (the guard checks the active merchant, not just the role).
@@ -685,8 +699,8 @@ func TestInterMerchantTransferCancel(t *testing.T) {
 	}
 	// Cancel is only for the sender: the receiver cannot cancel.
 	status, out2, id2 := soSendIMT(t, e, merchantB, locB, itemID, lotID, "1")
-	if status != http.StatusCreated {
-		t.Fatalf("send 2 expected 201, got %d: %v", status, out2)
+	if status != http.StatusOK {
+		t.Fatalf("send 2 expected 200, got %d: %v", status, out2)
 	}
 	status, out2 = soRequestAs(t, e, tokenB, merchantB, http.MethodPost, "/api/v1/inter-merchant-transfers/"+id2+"/cancel", nil)
 	if status != http.StatusForbidden {
@@ -702,8 +716,8 @@ func TestInterMerchantTransferReceiverGuard(t *testing.T) {
 	tokenC := soTokenFor(t, e, cookie, merchantC)
 
 	status, out, id := soSendIMT(t, e, merchantB, locB, itemID, lotID, "5")
-	if status != http.StatusCreated {
-		t.Fatalf("send expected 201, got %d: %v", status, out)
+	if status != http.StatusOK {
+		t.Fatalf("send expected 200, got %d: %v", status, out)
 	}
 	status, out = soRequestAs(t, e, tokenC, merchantC, http.MethodPost, "/api/v1/inter-merchant-transfers/"+id+"/receive", nil)
 	if status != http.StatusForbidden || grErr(out) != "wrong receiving merchant" {
@@ -732,6 +746,104 @@ func TestInterMerchantTransferForeignCompanyTarget(t *testing.T) {
 	// Sender's stock is untouched by the rejected send.
 	if got := grBalanceQty(t, e, itemID, "purchase"); got != "10.000" {
 		t.Fatalf("sender balance after rejected send = %q, want 10.000", got)
+	}
+}
+
+// TestInterMerchantTransferDraftAndDelete — the draft creation leaves stock
+// untouched; /send moves it; delete only works on drafts (delete non-draft →
+// 409 INVALID_STATE; deleted draft is gone).
+func TestInterMerchantTransferDraftAndDelete(t *testing.T) {
+	e, merchantB, locB, itemID, lotID, _ := soIMTSeed(t, "draftdel", "081234620118")
+
+	status, out := grRequest(t, e, http.MethodPost, "/api/v1/merchants/"+e.merchantID+"/inter-merchant-transfers",
+		map[string]any{
+			"to_merchant_id": merchantB, "from_location_id": e.locationID, "to_location_id": locB,
+			"lines": []map[string]any{{
+				"item_id": itemID, "lot_id": lotID, "source": "purchase",
+				"status": "available", "base_qty": "4",
+			}},
+		})
+	if status != http.StatusCreated {
+		t.Fatalf("create draft expected 201, got %d: %v", status, out)
+	}
+	doc := out["data"].(map[string]any)
+	if doc["status"] != "draft" {
+		t.Fatalf("created doc = %v, want draft", doc)
+	}
+	if got := grBalanceQty(t, e, itemID, "purchase"); got != "10.000" {
+		t.Fatalf("sender balance after draft = %q, want untouched 10.000", got)
+	}
+	id := doc["id"].(string)
+
+	// Send moves the stock and flips the status.
+	status, out = grRequest(t, e, http.MethodPost, "/api/v1/inter-merchant-transfers/"+id+"/send", nil)
+	if status != http.StatusOK || out["data"].(map[string]any)["status"] != "sent" {
+		t.Fatalf("send expected 200 sent, got %d: %v", status, out)
+	}
+	if got := grBalanceQty(t, e, itemID, "purchase"); got != "6.000" {
+		t.Fatalf("sender balance after send = %q, want 6.000", got)
+	}
+
+	// Delete a sent document → 409 INVALID_STATE.
+	status, out = grRequest(t, e, http.MethodDelete, "/api/v1/inter-merchant-transfers/"+id, nil)
+	if status != http.StatusConflict || grErr(out) != "INVALID_STATE" {
+		t.Fatalf("delete sent expected 409 INVALID_STATE, got %d: %v", status, out)
+	}
+
+	// A second draft is deletable; the stock stays untouched and the
+	// document disappears.
+	status, out = grRequest(t, e, http.MethodPost, "/api/v1/merchants/"+e.merchantID+"/inter-merchant-transfers",
+		map[string]any{
+			"to_merchant_id": merchantB, "from_location_id": e.locationID, "to_location_id": locB,
+			"lines": []map[string]any{{
+				"item_id": itemID, "lot_id": lotID, "source": "purchase",
+				"status": "available", "base_qty": "1",
+			}},
+		})
+	if status != http.StatusCreated {
+		t.Fatalf("create draft 2 expected 201, got %d: %v", status, out)
+	}
+	id2 := out["data"].(map[string]any)["id"].(string)
+	status, out = grRequest(t, e, http.MethodDelete, "/api/v1/inter-merchant-transfers/"+id2, nil)
+	if status != http.StatusOK {
+		t.Fatalf("delete draft expected 200, got %d: %v", status, out)
+	}
+	if got := grBalanceQty(t, e, itemID, "purchase"); got != "6.000" {
+		t.Fatalf("sender balance after delete = %q, want 6.000", got)
+	}
+	status, out = grRequest(t, e, http.MethodGet, "/api/v1/inter-merchant-transfers/"+id2, nil)
+	if status != http.StatusNotFound {
+		t.Fatalf("get deleted draft expected 404, got %d: %v", status, out)
+	}
+}
+
+// TestDeleteDestructionDraft — a destruction draft deletes with 200; a
+// posted destruction refuses with 409 INVALID_STATE.
+func TestDeleteDestructionDraft(t *testing.T) {
+	e := grSetup(t, "dstrdel", "081234620119")
+	supplierID := grCreateSupplier(t, e, "SUP-DS-DEL")
+	itemID, unitRowID := grItem(t, e, "SR-DD-1", nil)
+	receipt := grPostAndAssert(t, e, grDraftBody(e, supplierID, itemID, unitRowID, nil))
+	lotID := receipt["lines"].([]any)[0].(map[string]any)["lot_id"].(string)
+
+	_, _, id := soCreateDestruction(t, e, soDestructionDraft(e, itemID, lotID, nil))
+	status, out := grRequest(t, e, http.MethodDelete, "/api/v1/destructions/"+id, nil)
+	if status != http.StatusOK {
+		t.Fatalf("delete draft expected 200, got %d: %v", status, out)
+	}
+
+	// A posted destruction is no longer deletable.
+	_, _, id2 := soCreateDestruction(t, e, soDestructionDraft(e, itemID, lotID, nil))
+	status, out = grRequest(t, e, http.MethodPost, "/api/v1/destructions/"+id2+"/post", nil)
+	if status != http.StatusCreated {
+		t.Fatalf("post expected 201, got %d: %v", status, out)
+	}
+	status, out = grRequest(t, e, http.MethodDelete, "/api/v1/destructions/"+id2, nil)
+	if status != http.StatusConflict || grErr(out) != "INVALID_STATE" {
+		t.Fatalf("delete posted expected 409 INVALID_STATE, got %d: %v", status, out)
+	}
+	if got := grBalanceQty(t, e, itemID, "purchase"); got != "8.000" {
+		t.Fatalf("balance after post+delete attempt = %q, want 8.000", got)
 	}
 }
 
