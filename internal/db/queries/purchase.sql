@@ -200,6 +200,13 @@ UPDATE inventory.purchase_order_line
 SET received_base_qty = received_base_qty + $1
 WHERE id = $2;
 
+-- P7 gate: kunci baris PO sebelum decrement received_base_qty saat void GR
+-- (transaksi yang sama dengan void, cegah race dengan GR paralel).
+-- name: LockPurchaseOrderLineForUpdate :one
+SELECT received_base_qty FROM inventory.purchase_order_line
+WHERE id = $1
+FOR UPDATE;
+
 -- name: SubPurchaseOrderLineReceived :exec
 UPDATE inventory.purchase_order_line
 SET received_base_qty = received_base_qty - $1

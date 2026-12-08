@@ -14846,7 +14846,7 @@ paths:
         in: query
         name: status
         type: string
-      - description: ed_30|ed_m1|ed_m2|below_min (idle arrives with plan P3b)
+      - description: ed_30|ed_m1|ed_m2|below_min|idle
         in: query
         name: chip
         type: string

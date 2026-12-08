@@ -98,11 +98,14 @@ func poBody(supplierID, locationID string, lines []map[string]any, extra map[str
 	return body
 }
 
-// poLineIn is one PO line: 10 packs × content 10 (base 10 per pack).
+// poLineIn is one PO line: 10 packs × content 10 (base 10 per pack). The
+// default pack_price is a real price (never 0) so a PO-linked receipt posted
+// at the helper's 10000 (grLinkedLine) does not trip the PRICE_MISMATCH rule
+// (P3b Task 3); data setup only — callers may override via extra.
 func poLineIn(itemID, unitID string, extra map[string]any) map[string]any {
 	line := map[string]any{
 		"item_id": itemID, "item_unit_id": unitID,
-		"pack_qty": "10", "pack_content": "10",
+		"pack_qty": "10", "pack_content": "10", "pack_price": "10000",
 	}
 	for k, v := range extra {
 		line[k] = v
@@ -557,10 +560,15 @@ func TestPurchaseOrderContractPriceDefault(t *testing.T) {
 		t.Fatalf("put new contract expected 201, got %d: %v", status, out)
 	}
 
-	body := poBody(supplierID, e.locationID, []map[string]any{poLineIn(itemID, unitID, nil)}, nil)
+	// The poLineIn helper now defaults a real pack_price (P3b Task 3 fixture
+	// fix); the contract-default prefill only applies when the line carries
+	// no price, so drop it here — data setup only.
+	line := poLineIn(itemID, unitID, nil)
+	delete(line, "pack_price")
+	body := poBody(supplierID, e.locationID, []map[string]any{line}, nil)
 	po := poCreateAndAssert(t, e, e.merchantID, e.token, body, http.StatusCreated)
 	lines, _ := po["lines"].([]any)
-	line := lines[0].(map[string]any)
+	line = lines[0].(map[string]any)
 	if line["pack_price"] != "200.00" {
 		t.Fatalf("prefilled pack_price = %v, want 200.00", line["pack_price"])
 	}
@@ -638,13 +646,6 @@ func TestGoodsReceiptPOLinkage(t *testing.T) {
 	if status != http.StatusCreated {
 		t.Fatalf("GR1 expected 201, got %d: %v", status, out)
 	}
-	var dbgHdr, dbgLn *string
-	if err := e.pool.QueryRow(e.ctx, `
-		SELECT g.purchase_order_id::text, (SELECT purchase_order_line_id::text FROM inventory.goods_receipt_line WHERE receipt_id = g.id LIMIT 1)
-		FROM inventory.goods_receipt g WHERE g.id = $1`, gr1).Scan(&dbgHdr, &dbgLn); err != nil {
-		t.Fatalf("dbg create read: %v", err)
-	}
-	t.Logf("DBG after create hdr=%v line=%v", dbgHdr, dbgLn)
 	if status, out = grPost(t, e, gr1); status != http.StatusOK {
 		t.Fatalf("post GR1 expected 200, got %d: %v", status, out)
 	}
@@ -833,10 +834,15 @@ func TestContractPriceUpsert(t *testing.T) {
 	if status, out = grRequest(t, e, http.MethodPut, "/api/v1/contract-prices", old); status != http.StatusCreated {
 		t.Fatalf("put old contract expected 201, got %d: %v", status, out)
 	}
+	// The poLineIn helper now defaults a real pack_price (P3b Task 3 fixture
+	// fix); the contract-effective prefill only applies when the line carries
+	// no price, so drop it here — data setup only.
+	line := poLineIn(itemID, unitID, nil)
+	delete(line, "pack_price")
 	po := poCreateAndAssert(t, e, e.merchantID, e.token, poBody(supplierID, e.locationID,
-		[]map[string]any{poLineIn(itemID, unitID, nil)}, nil), http.StatusCreated)
+		[]map[string]any{line}, nil), http.StatusCreated)
 	lines, _ := po["lines"].([]any)
-	if line := lines[0].(map[string]any); line["pack_price"] != "15250.00" {
+	if line = lines[0].(map[string]any); line["pack_price"] != "15250.00" {
 		t.Fatalf("effective pack_price = %v, want 15250.00", line["pack_price"])
 	}
 }

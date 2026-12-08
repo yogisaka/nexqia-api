@@ -99,19 +99,22 @@ func mreqSeedKit(t *testing.T, ctx context.Context, e *mreqEnv, kindA, kindB str
 
 // mreqSeedItem inserts one inventory item of the given kind (drug needs
 // kfa_code + drug_class per chk_item_kfa; other kinds keep drug_class NULL).
+// is_consumable=true: the material-request/kit flows gate on BHP
+// (item_not_consumable), so seeded items must be consumable to exercise
+// request logic instead of the gate.
 func mreqSeedItem(t *testing.T, ctx context.Context, tx pgx.Tx, e *mreqEnv, kind, suffix, unitID string) string {
 	t.Helper()
 	var id string
 	var err error
 	if kind == "drug" {
 		err = tx.QueryRow(ctx, `
-			INSERT INTO inventory.item (company_id, code, name, item_kind, pricing_category, base_unit_id, kfa_code, drug_class)
-			VALUES ($1,$2,$3,'drug','generic',$4,'93100090','keras') RETURNING id::text`,
+			INSERT INTO inventory.item (company_id, code, name, item_kind, pricing_category, base_unit_id, kfa_code, drug_class, is_consumable)
+			VALUES ($1,$2,$3,'drug','generic',$4,'93100090','keras',true) RETURNING id::text`,
 			e.companyID, "ITM-"+kind+suffix, "Obat Uji "+suffix, unitID).Scan(&id)
 	} else {
 		err = tx.QueryRow(ctx, `
-			INSERT INTO inventory.item (company_id, code, name, item_kind, pricing_category, base_unit_id)
-			VALUES ($1,$2,$3,$4,'bmhp',$5) RETURNING id::text`,
+			INSERT INTO inventory.item (company_id, code, name, item_kind, pricing_category, base_unit_id, is_consumable)
+			VALUES ($1,$2,$3,$4,'bmhp',$5,true) RETURNING id::text`,
 			e.companyID, "ITM-"+kind+suffix, "Bahan Uji "+suffix, kind, unitID).Scan(&id)
 	}
 	if err != nil {

@@ -140,9 +140,10 @@ func TestMigration128EffectiveDate(t *testing.T) {
 		t.Fatalf("effective_date = %v, want NULL", *got)
 	}
 
-	// DOWN: the column is gone.
-	if err := m.Steps(-1); err != nil {
-		t.Fatalf("migrate down one step: %v", err)
+	// DOWN: the column is gone. Two steps — 000129 (chk_repack_locations)
+	// now sits on top of 000128 as the head.
+	if err := m.Steps(-2); err != nil {
+		t.Fatalf("migrate down two steps: %v", err)
 	}
 	if _, err := pool.Exec(ctx,
 		"SELECT effective_date FROM inventory.stock_move LIMIT 0"); err == nil {

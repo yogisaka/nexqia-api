@@ -231,7 +231,7 @@ func stockOnHandRowJSON(r sqlcgen.ListStockOnHandPagedRow, today time.Time) gin.
 // @Param item_id query string false "Filter by item UUID"
 // @Param q query string false "Search item code or name"
 // @Param status query string false "available|quarantine|damaged"
-// @Param chip query string false "ed_30|ed_m1|ed_m2|below_min (idle arrives with plan P3b)"
+// @Param chip query string false "ed_30|ed_m1|ed_m2|below_min|idle"
 // @Param flags query string false "Comma list of oot|high_alert|lasa (AND)"
 // @Param drug_class query string false "Drug class filter"
 // @Param limit query int false "Page size (envelope mode; fallback default 20)"

@@ -19,6 +19,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -930,6 +931,115 @@ func TestRepackAPI(t *testing.T) {
 	if out["data"].(map[string]any)["status"] != "void" {
 		t.Fatalf("voided status = %v, want void", out["data"])
 	}
+
+	// Default-location coverage (plan 2026-12-07-gudang-p2b-api-mockup-align):
+	// a draft created without out/in_location_id resolves both to the source
+	// lot's active stock_balance location, out==in is allowed when defaulted,
+	// and >1 active slot is rejected as ambiguous.
+	t.Run("default locations", func(t *testing.T) {
+		tx := stockRuntimeTx(t, ctx, e.w.pool, e.w.companyStr, e.w.merchantStr)
+		ed2 := e.w.day.AddDate(0, 2, 0)
+		lotD := identitySeedLot(t, ctx, tx, e.w, itemA, "B-HRAD", &ed2)
+		identitySeedBalance(t, ctx, tx, e.w, itemA, lotD, "purchase", "available", 10_000, pgtype.UUID{})
+		if err := tx.Commit(ctx); err != nil {
+			t.Fatalf("commit default-location seed: %v", err)
+		}
+		inLines := func() []map[string]any {
+			return []map[string]any{
+				{"item_id": itemC.String(), "item_unit_id": unitC.String(),
+					"pack_qty": "10", "pack_content": "1", "base_qty": "10",
+					"batch_no": "B-HRC", "expiry_date": "2026-12-01"},
+			}
+		}
+
+		// (a) no locations sent → both default to the lot's stock_balance slot.
+		status, out = identityAPI(t, e, http.MethodPost,
+			"/api/v1/merchants/"+e.w.merchantStr+"/repacks", map[string]any{
+				"out_lines": []map[string]any{
+					{"item_id": itemA.String(), "lot_id": lotD.String(), "source": "purchase", "base_qty": "10"},
+				},
+				"in_lines": inLines(),
+			})
+		if status != http.StatusCreated {
+			t.Fatalf("default-location repack expected 201, got %d: %v", status, out)
+		}
+		data, _ = out["data"].(map[string]any)
+		if data["status"] != "draft" {
+			t.Fatalf("default-location repack status = %v, want draft", data["status"])
+		}
+		if data["out_location_id"] != e.w.location.String() || data["in_location_id"] != e.w.location.String() {
+			t.Fatalf("default locations = %v/%v, want both %s",
+				data["out_location_id"], data["in_location_id"], e.w.location.String())
+		}
+		// Equivalent explicit request (different in location, since explicit
+		// out==in is rejected) yields the same response shape/status.
+		status, out = identityAPI(t, e, http.MethodPost,
+			"/api/v1/merchants/"+e.w.merchantStr+"/repacks", map[string]any{
+				"out_location_id": e.w.location.String(), "in_location_id": inLocation.String(),
+				"out_lines": []map[string]any{
+					{"item_id": itemA.String(), "lot_id": lotD.String(), "source": "purchase", "base_qty": "10"},
+				},
+				"in_lines": inLines(),
+			})
+		if status != http.StatusCreated {
+			t.Fatalf("explicit-location repack expected 201, got %d: %v", status, out)
+		}
+		if out["data"].(map[string]any)["status"] != "draft" {
+			t.Fatalf("explicit repack status = %v, want draft", out["data"])
+		}
+
+		// (b) out==in allowed when the location is defaulted (single-location
+		// split panel): send only out_location_id, in falls back to the same.
+		status, out = identityAPI(t, e, http.MethodPost,
+			"/api/v1/merchants/"+e.w.merchantStr+"/repacks", map[string]any{
+				"out_location_id": e.w.location.String(),
+				"out_lines": []map[string]any{
+					{"item_id": itemA.String(), "lot_id": lotD.String(), "source": "purchase", "base_qty": "10"},
+				},
+				"in_lines": inLines(),
+			})
+		if status != http.StatusCreated {
+			t.Fatalf("defaulted out==in repack expected 201, got %d: %v", status, out)
+		}
+		data, _ = out["data"].(map[string]any)
+		if data["out_location_id"] != data["in_location_id"] {
+			t.Fatalf("defaulted in location = %v, want out %v", data["in_location_id"], data["out_location_id"])
+		}
+
+		// (c) >1 active slot for the lot → 400 ambiguous.
+		tx = stockRuntimeTx(t, ctx, e.w.pool, e.w.companyStr, e.w.merchantStr)
+		loc2 := identitySeedLocation(t, ctx, tx, e.w, "PACK-D2", "Ruang Kemas Dua")
+		ed3 := e.w.day.AddDate(0, 2, 0)
+		lotE := identitySeedLot(t, ctx, tx, e.w, itemA, "B-HRAE", &ed3)
+		identitySeedBalance(t, ctx, tx, e.w, itemA, lotE, "purchase", "available", 10_000, pgtype.UUID{})
+		if _, err := applyStockMove(ctx, sqlcgen.New(tx), e.w.merchant, e.w.company, e.w.user, stockMoveInput{
+			Key:        stockKey{LocationID: loc2, LotID: lotE, Source: "purchase", Status: "available"},
+			ItemID:     itemA,
+			Qty:        numericFromMilli(10_000),
+			UnitCost:   pgtype.Numeric{Valid: true},
+			MoveType:   "receipt",
+			MoveDate:   e.w.day,
+			ReceivedAt: e.w.day,
+		}); err != nil {
+			t.Fatalf("seed second slot: %v", err)
+		}
+		if err := tx.Commit(ctx); err != nil {
+			t.Fatalf("commit ambiguity seed: %v", err)
+		}
+		status, out = identityAPI(t, e, http.MethodPost,
+			"/api/v1/merchants/"+e.w.merchantStr+"/repacks", map[string]any{
+				"out_lines": []map[string]any{
+					{"item_id": itemA.String(), "lot_id": lotE.String(), "source": "purchase", "base_qty": "10"},
+				},
+				"in_lines": inLines(),
+			})
+		if status != http.StatusBadRequest {
+			t.Fatalf("ambiguous lot repack expected 400, got %d: %v", status, out)
+		}
+		if msg, _ := out["error"].(string); !strings.Contains(msg, "ambiguous") {
+			t.Fatalf("ambiguous error = %v, want 'lot location is ambiguous'", out)
+		}
+	})
 }
 
 // TestConsignmentReportAPI: two consignment issues on different dates price at

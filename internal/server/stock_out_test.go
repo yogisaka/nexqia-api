@@ -355,8 +355,14 @@ func TestDestructionNarcoticsWitnessRequired(t *testing.T) {
 	if status != http.StatusBadRequest || grErr(out) != "destruction report required" {
 		t.Fatalf("post expected 400 destruction report required, got %d: %v", status, out)
 	}
-	// Fix the report on the same draft (full replace).
+	// Fix the report on the same draft (full replace). P3b T5 (b), keputusan
+	// user 2026-12-07 (strict spec §5.5): saksi narkotika kini wajib ber-
+	// institusi — fixture dilengkapi, INTENSI asersi tidak berubah.
 	patch := soDestructionDraft(e, itemID, lotID, nil)
+	patch["witnesses"] = []map[string]any{
+		{"name": "dr. Andi Wijaya", "role": "Apoteker", "institution": "Dinas Kesehatan Kab/Kota", "license_no": "SIPA-001"},
+		{"name": "Siti Rahayu, S.Farm", "role": "Saksi", "institution": "Balai POM", "license_no": "SIPA-002"},
+	}
 	patch["row_version"] = 1
 	status, out = grRequest(t, e, http.MethodPatch, "/api/v1/destructions/"+id, patch)
 	if status != http.StatusOK {

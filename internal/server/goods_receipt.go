@@ -2033,12 +2033,24 @@ func VoidGoodsReceiptHandler(c *gin.Context) {
 			if !p.Line.PurchaseOrderLineID.Valid {
 				continue
 			}
+			// Lock the PO line first (spec §4.2 #4) so concurrent receipts
+			// cannot race the decrement below; same void transaction.
+			if _, err := q.LockPurchaseOrderLineForUpdate(c.Request.Context(), p.Line.PurchaseOrderLineID); err != nil {
+				respondInternalError(c, err)
+				return
+			}
 			if err := q.SubPurchaseOrderLineReceived(c.Request.Context(), sqlcgen.SubPurchaseOrderLineReceivedParams{
 				ReceivedBaseQty: p.Line.BaseQty, ID: p.Line.PurchaseOrderLineID,
 			}); err != nil {
 				respondInternalError(c, err)
 				return
 			}
+		}
+		// Clear the stale GR↔PO line links (intent d816550) so PO aggregation
+		// over goods_receipt_line stops counting the voided receipt.
+		if err := q.ClearGoodsReceiptLinesPOLink(c.Request.Context(), r.ID); err != nil {
+			respondInternalError(c, err)
+			return
 		}
 		if !recomputePurchaseOrderStatus(c, q, r.PurchaseOrderID) {
 			return

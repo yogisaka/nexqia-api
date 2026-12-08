@@ -254,6 +254,14 @@ UPDATE inventory.goods_receipt SET
 WHERE id = sqlc.arg('receipt_id')::uuid AND status = 'posted'
 RETURNING *;
 
+-- P7 gate (intent d816550 "clear stale GR PO link"): setelah void, hapus
+-- tautan baris GR ke baris PO agar agregasi received_base_qty PO
+-- (ListPurchaseOrderComplianceLines) tidak lagi menghitung baris ini.
+-- name: ClearGoodsReceiptLinesPOLink :exec
+UPDATE inventory.goods_receipt_line
+SET purchase_order_line_id = NULL
+WHERE receipt_id = $1 AND purchase_order_line_id IS NOT NULL;
+
 -- name: UpsertReceiptLot :one
 INSERT INTO inventory.lot (company_id, item_id, batch_no, expiry_date)
 VALUES ($1, $2, $3, $4)

@@ -277,7 +277,7 @@ func appendPurchaseOrderCompliance(c *gin.Context, q *sqlcgen.Queries, po sqlcge
 		rendered[i]["item_name"] = cl.ItemName
 		rendered[i]["unit_label"] = cl.UnitLabel
 		rendered[i]["line_total"] = numericOrNil(cl.LineTotal)
-		rendered[i]["received_base_qty"] = numericOrNil(cl.ReceivedBaseQty)
+		rendered[i]["received_base_qty"] = numericExact(cl.ReceivedBaseQty)
 	}
 	return true
 }

@@ -304,9 +304,17 @@ func TestPengadaanListContractAndCentral(t *testing.T) {
 	e := grSetup(t, "pgcc", "081234640005")
 	itemID, unitID := grItem(t, e, "PG-CC-1", nil)
 	sup := grCreateSupplier(t, e, "PG-CC")
-	today := time.Now().Format("2006-01-02")
-	past := time.Now().AddDate(0, 0, -10).Format("2006-01-02")
-	yesterday := time.Now().AddDate(0, 0, -1).Format("2006-01-02")
+	// Dates must come from the DB's CURRENT_DATE (query filter timezone),
+	// not time.Now() — when local time is ahead of the Postgres session
+	// timezone (e.g. WIB vs UTC), "yesterday" local == CURRENT_DATE UTC and
+	// the expired contract no longer satisfies valid_until < CURRENT_DATE.
+	var dbToday time.Time
+	if err := e.pool.QueryRow(e.ctx, `SELECT CURRENT_DATE`).Scan(&dbToday); err != nil {
+		t.Fatalf("read CURRENT_DATE: %v", err)
+	}
+	today := dbToday.Format("2006-01-02")
+	past := dbToday.AddDate(0, 0, -10).Format("2006-01-02")
+	yesterday := dbToday.AddDate(0, 0, -1).Format("2006-01-02")
 	activeC := pengadaanSeedContract(t, e, itemID, unitID, sup, today, "")
 	expiredC := pengadaanSeedContract(t, e, itemID, unitID, sup, past, yesterday)
 

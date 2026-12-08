@@ -18013,7 +18013,7 @@ const docTemplate = `{
                     },
                     {
                         "type": "string",
-                        "description": "ed_30|ed_m1|ed_m2|below_min (idle arrives with plan P3b)",
+                        "description": "ed_30|ed_m1|ed_m2|below_min|idle",
                         "name": "chip",
                         "in": "query"
                     },
