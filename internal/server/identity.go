@@ -11,6 +11,7 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math/big"
 	"net/http"
 	"strings"
@@ -925,8 +926,8 @@ func postRepack(ctx context.Context, tx pgx.Tx, q *sqlcgen.Queries, merchantID, 
 	if err != nil {
 		return err
 	}
-	for _, l := range inLines {
-		batchNo, expiry, err := repackInLotDefaults(ctx, q, outLines, l)
+	for i, l := range inLines {
+		batchNo, expiry, err := repackInLotDefaults(ctx, q, r.ID, outLines, l, i)
 		if err != nil {
 			return err
 		}
@@ -958,7 +959,17 @@ func postRepack(ctx context.Context, tx pgx.Tx, q *sqlcgen.Queries, merchantID, 
 
 // repackInLotDefaults resolves the in line's batch/ED: input values win;
 // empty input copies the first out line's lot of the same item (spec §6.2 #3).
-func repackInLotDefaults(ctx context.Context, q *sqlcgen.Queries, outLines []sqlcgen.InventoryRepackOutLine, in sqlcgen.InventoryRepackInLine) (string, pgtype.Date, error) {
+// Repack lintas barang (bug 2026-12-08): tanpa out line item-sama dan tanpa
+// input batch, lot hasil memakai batch otomatis "RP-<id>-<n>" — DDL menolak
+// batch kosong (CHECK btrim <> ”, migrasi 000071) sehingga dulunya 500.
+func repackInLotDefaults(
+	ctx context.Context,
+	q *sqlcgen.Queries,
+	repackID pgtype.UUID,
+	outLines []sqlcgen.InventoryRepackOutLine,
+	in sqlcgen.InventoryRepackInLine,
+	index int,
+) (string, pgtype.Date, error) {
 	if in.BatchNo.Valid || in.ExpiryDate.Valid {
 		batch := ""
 		if in.BatchNo.Valid {
@@ -976,12 +987,8 @@ func repackInLotDefaults(ctx context.Context, q *sqlcgen.Queries, outLines []sql
 		}
 		return lot.BatchNo, lot.ExpiryDate, nil
 	}
-	// No same-item out line: fall back to the input (possibly empty batch).
-	batch := ""
-	if in.BatchNo.Valid {
-		batch = in.BatchNo.String
-	}
-	return batch, in.ExpiryDate, nil
+	// No same-item out line: fall back to an auto batch (btrim check 000071).
+	return fmt.Sprintf("RP-%s-%d", repackID.String()[:8], index+1), pgtype.Date{}, nil
 }
 
 // repackPostedMoves reads the repack's own posted moves in write order — the
