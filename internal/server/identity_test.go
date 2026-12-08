@@ -932,6 +932,55 @@ func TestRepackAPI(t *testing.T) {
 		t.Fatalf("voided status = %v, want void", out["data"])
 	}
 
+	// Bug 2026-12-08: repack lintas barang TANPA batch_no/expiry pada in line —
+	// lot hasil memakai batch otomatis "RP-<id>-<n>" (DDL menolak batch kosong,
+	// migrasi 000071); dulu 500 saat posting.
+	t.Run("cross-item auto batch", func(t *testing.T) {
+		tx := stockRuntimeTx(t, ctx, e.w.pool, e.w.companyStr, e.w.merchantStr)
+		lotX := identitySeedLot(t, ctx, tx, e.w, itemA, "B-HRAX", nil)
+		identitySeedBalance(t, ctx, tx, e.w, itemA, lotX, "purchase", "available", 10_000, pgtype.UUID{})
+		if err := tx.Commit(ctx); err != nil {
+			t.Fatalf("commit auto-batch seed: %v", err)
+		}
+		status, out := identityAPI(t, e, http.MethodPost,
+			"/api/v1/merchants/"+e.w.merchantStr+"/repacks", map[string]any{
+				"out_location_id": e.w.location.String(),
+				"out_lines": []map[string]any{
+					{"item_id": itemA.String(), "lot_id": lotX.String(), "source": "purchase", "base_qty": "10"},
+				},
+				"in_lines": []map[string]any{
+					{"item_id": itemC.String(), "item_unit_id": unitC.String(),
+						"pack_qty": "5", "pack_content": "1", "base_qty": "5"},
+				},
+			})
+		if status != http.StatusCreated {
+			t.Fatalf("create cross-item repack expected 201, got %d: %v", status, out)
+		}
+		repackID, _ := out["data"].(map[string]any)["id"].(string)
+		status, out = identityAPI(t, e, http.MethodPost, "/api/v1/repacks/"+repackID+"/post", nil)
+		if status != http.StatusOK {
+			t.Fatalf("post cross-item repack expected 200, got %d: %v", status, out)
+		}
+		// Lot hasil = batch otomatis, bukan kosong.
+		var batch string
+		repackUUID, err := pgtypeUUIDFromString(repackID)
+		if err != nil {
+			t.Fatalf("parse repack id: %v", err)
+		}
+		if err := e.w.pool.QueryRow(ctx, `
+			SELECT l.batch_no FROM inventory.repack_in_line il
+			JOIN inventory.lot l ON l.id = (
+				SELECT lot_id FROM inventory.stock_move
+				WHERE ref_type = 'repack' AND ref_id = $1 AND move_type = 'repack_in'
+				LIMIT 1
+			)
+			WHERE il.repack_id = $1 LIMIT 1`, repackUUID).Scan(&batch); err != nil {
+			t.Fatalf("query posted in-lot: %v", err)
+		}
+		if batch == "" {
+			t.Fatalf("posted in-lot batch empty, want auto RP-<id>")
+		}
+	})
 	// Default-location coverage (plan 2026-12-07-gudang-p2b-api-mockup-align):
 	// a draft created without out/in_location_id resolves both to the source
 	// lot's active stock_balance location, out==in is allowed when defaulted,

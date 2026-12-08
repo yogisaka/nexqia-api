@@ -970,9 +970,12 @@ func repackInLotDefaults(
 	in sqlcgen.InventoryRepackInLine,
 	index int,
 ) (string, pgtype.Date, error) {
-	if in.BatchNo.Valid || in.ExpiryDate.Valid {
+	// JSON tanpa batch_no tetap menghasilkan Text{"" , Valid:true} (nargText)
+	// — perlakukan string kosong sebagai tidak ada, bukan input eksplisit.
+	hasBatch := in.BatchNo.Valid && strings.TrimSpace(in.BatchNo.String) != ""
+	if hasBatch || in.ExpiryDate.Valid {
 		batch := ""
-		if in.BatchNo.Valid {
+		if hasBatch {
 			batch = in.BatchNo.String
 		}
 		return batch, in.ExpiryDate, nil
