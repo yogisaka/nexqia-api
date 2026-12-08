@@ -903,6 +903,23 @@ WHERE g.merchant_id = sqlc.arg('merchant_id')::uuid
   AND (sqlc.narg('from_date')::date IS NULL OR g.received_on >= sqlc.narg('from_date'))
   AND (sqlc.narg('to_date')::date IS NULL OR g.received_on <= sqlc.narg('to_date'));
 
+-- Enrichment baris list paged goods receipts (kolom yang dirender FE daftar:
+-- supplier_name, location_name, line_count, total_amount = Σ pack_qty ×
+-- pack_price per receipt — rumus sama dengan penyusunan FE sebelumnya).
+-- name: ListGoodsReceiptsEnrich :many
+SELECT g.id,
+       loc.name AS location_name,
+       COALESCE(s.name, '')::text AS supplier_name,
+       (SELECT COUNT(*) FROM inventory.goods_receipt_line gl
+         WHERE gl.receipt_id = g.id)::int AS line_count,
+       COALESCE((SELECT ROUND(SUM(gl.pack_qty * gl.pack_price), 2)
+                 FROM inventory.goods_receipt_line gl
+                 WHERE gl.receipt_id = g.id), 0)::numeric AS total_amount
+FROM inventory.goods_receipt g
+JOIN core.location loc ON loc.id = g.location_id
+LEFT JOIN core.supplier s ON s.id = g.supplier_id
+WHERE g.id = ANY(sqlc.arg('ids')::uuid[]);
+
 -- Paged stock counts (opname) — kontrak (b): no `number` column (skema
 -- 000071:182-198); total/variance line counts as lateral subselects.
 -- name: ListStockCountsPaged :many

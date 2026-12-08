@@ -1288,8 +1288,33 @@ func goodsReceiptsPaged(c *gin.Context, merchantID pgtype.UUID) {
 		return
 	}
 	data := make([]gin.H, 0, len(rows))
+	// Enrichment kolom daftar (supplier_name, location_name, line_count,
+	// total_amount) — kolom yang dirender FE daftar; detail tetap kaya via
+	// appendGoodsReceiptCompliance. Satu query untuk seluruh halaman.
+	ids := make([]pgtype.UUID, 0, len(rows))
 	for _, r := range rows {
-		data = append(data, goodsReceiptJSON(r, nil, nil))
+		ids = append(ids, r.ID)
+	}
+	enrich := map[string]sqlcgen.ListGoodsReceiptsEnrichRow{}
+	if len(ids) > 0 {
+		enrichRows, errE := q.ListGoodsReceiptsEnrich(c.Request.Context(), ids)
+		if errE != nil {
+			respondInternalError(c, errE)
+			return
+		}
+		for _, e := range enrichRows {
+			enrich[e.ID.String()] = e
+		}
+	}
+	for _, r := range rows {
+		out := goodsReceiptJSON(r, nil, nil)
+		if e, ok := enrich[r.ID.String()]; ok {
+			out["location_name"] = e.LocationName
+			out["supplier_name"] = e.SupplierName
+			out["line_count"] = e.LineCount
+			out["total_amount"] = numericExact(e.TotalAmount)
+		}
+		data = append(data, out)
 	}
 	c.JSON(http.StatusOK, gin.H{"data": data, "meta": gin.H{
 		"limit": limit, "offset": offset, "total": total,
