@@ -1160,14 +1160,15 @@ func ilstSeedSecondMerchant(t *testing.T, ctx context.Context, e *ilstEnv, code 
 	return merchantID, locID
 }
 
-// ilstSeedIMT inserts one sent inter_merchant_transfer header.
+// ilstSeedIMT inserts one sent inter_merchant_transfer header (status eksplisit
+// karena migrasi 000130 mengubah default kolom status menjadi 'draft').
 func ilstSeedIMT(t *testing.T, ctx context.Context, e *ilstEnv, toMerchantID, toLocationID, imtNo string) string {
 	t.Helper()
 	var id string
 	if err := e.pool.QueryRow(ctx, `
 		INSERT INTO inventory.inter_merchant_transfer
-			(company_id, from_merchant_id, to_merchant_id, from_location_id, to_location_id, imt_no)
-		VALUES ($1,$2,$3,$4,$5,$6) RETURNING id::text`,
+			(company_id, from_merchant_id, to_merchant_id, from_location_id, to_location_id, imt_no, status)
+		VALUES ($1,$2,$3,$4,$5,$6,'sent') RETURNING id::text`,
 		e.companyID, e.merchantID, toMerchantID, e.warehouse, toLocationID, imtNo).Scan(&id); err != nil {
 		t.Fatalf("insert IMT %s: %v", imtNo, err)
 	}
