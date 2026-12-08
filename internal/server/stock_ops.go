@@ -1297,7 +1297,7 @@ func stockLevelJSON(l sqlcgen.InventoryStockLevel) gin.H {
 }
 
 // PutStockLevelsHandler godoc
-// @Summary Replace the min/max set for each location sent
+// @Summary Upsert min/max rows sent (per item×location); other rows untouched
 // @Tags inventory
 // @Accept json
 // @Produce json
@@ -1322,10 +1322,13 @@ func PutStockLevelsHandler(c *gin.Context) {
 		return
 	}
 	q := sqlcgen.New(TxFromContext(c))
-	// Group the request by location: each location sent gets its whole set
-	// replaced; other locations are untouched.
-	order := make([]pgtype.UUID, 0, len(req.Levels))
-	perLoc := map[pgtype.UUID][]stockLevelInput{}
+	// Bug 2026-12-08 (laporan user): semula tiap lokasi yang dikirim di-DELETE
+	// seluruh set-nya → menyimpan SATU baris dari halaman minmax menghapus
+	// min/max barang lain di lokasi yang sama. Sekarang upsert per baris;
+	// baris yang tidak dikirim tidak disentuh. (Impor CSV tetap replace penuh
+	// per lokasi — jalurnya delete+insert sendiri di inventory_import_2.go.)
+	saved := make([]gin.H, 0, len(req.Levels))
+	seen := map[string]bool{}
 	for _, lr := range req.Levels {
 		locID, okL := parseUUID(lr.LocationID)
 		itemID, okI := parseUUID(lr.ItemID)
@@ -1345,45 +1348,32 @@ func PutStockLevelsHandler(c *gin.Context) {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "max_qty must be >= min_qty"})
 			return
 		}
-		if _, seen := perLoc[locID]; !seen {
-			order = append(order, locID)
+		dup := locID.String() + "/" + itemID.String()
+		if seen[dup] {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "duplicate item for location"})
+			return
 		}
-		perLoc[locID] = append(perLoc[locID], lr)
-		_ = itemID
-	}
-	saved := make([]gin.H, 0, len(req.Levels))
-	for _, locID := range order {
+		seen[dup] = true
 		if _, ok := loadMerchantRoom(c, q, locID, merchantID); !ok {
 			return
 		}
-		if err := q.DeleteStockLevelsByLocation(c.Request.Context(), sqlcgen.DeleteStockLevelsByLocationParams{
-			MerchantID: merchantID, LocationID: locID,
-		}); err != nil {
+		if _, err := q.GetInventoryItemByID(c.Request.Context(), itemID); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				c.JSON(http.StatusBadRequest, gin.H{"error": "unknown item"})
+				return
+			}
 			respondInternalError(c, err)
 			return
 		}
-		for _, lr := range perLoc[locID] {
-			itemID, _ := parseUUID(lr.ItemID)
-			if _, err := q.GetInventoryItemByID(c.Request.Context(), itemID); err != nil {
-				if errors.Is(err, pgx.ErrNoRows) {
-					c.JSON(http.StatusBadRequest, gin.H{"error": "unknown item"})
-					return
-				}
-				respondInternalError(c, err)
-				return
-			}
-			minQty, _ := parseNumeric(lr.MinQty)
-			maxQty, _ := parseNumeric(lr.MaxQty)
-			level, err := q.InsertStockLevel(c.Request.Context(), sqlcgen.InsertStockLevelParams{
-				CompanyID: AuthCompanyID(c), MerchantID: merchantID,
-				LocationID: locID, ItemID: itemID, MinQty: minQty, MaxQty: maxQty,
-			})
-			if err != nil {
-				respondInternalError(c, err)
-				return
-			}
-			saved = append(saved, stockLevelJSON(level))
+		level, err := q.UpsertStockLevel(c.Request.Context(), sqlcgen.UpsertStockLevelParams{
+			CompanyID: AuthCompanyID(c), MerchantID: merchantID,
+			LocationID: locID, ItemID: itemID, MinQty: minQty, MaxQty: maxQty,
+		})
+		if err != nil {
+			respondInternalError(c, err)
+			return
 		}
+		saved = append(saved, stockLevelJSON(level))
 	}
 	c.JSON(http.StatusOK, gin.H{"data": saved, "meta": gin.H{}})
 }

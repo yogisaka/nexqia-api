@@ -640,7 +640,26 @@ func TestStockOps_LevelsAndSettings(t *testing.T) {
 		t.Fatalf("levels = %v", out["data"])
 	}
 
-	// Re-put replaces the set for the location sent.
+	// Re-put updates only the row sent (upsert) — baris lain di lokasi yang
+	// sama TIDAK ikut terhapus (bug 2026-12-08: delete-per-lokasi).
+	tx := stockRuntimeTx(t, ctx, e.w.pool, e.w.companyStr, e.w.merchantStr)
+	var otherItem pgtype.UUID
+	if err := tx.QueryRow(ctx, `
+		INSERT INTO inventory.item (company_id, code, name, item_kind, pricing_category, base_unit_id, kfa_code, drug_class)
+		VALUES ($1,'ITM-OPS-OTH','Obat Lain Minmax','drug','generic',
+			(SELECT id FROM inventory.unit WHERE code='tablet'),'93100093','keras')
+		RETURNING id`, e.w.companyStr).Scan(&otherItem); err != nil {
+		t.Fatalf("insert other item: %v", err)
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO inventory.stock_level (company_id, merchant_id, location_id, item_id, min_qty, max_qty)
+		VALUES ($1,$2,$3,$4,3,9)`,
+		e.w.companyStr, e.w.merchantStr, e.w.location, otherItem); err != nil {
+		t.Fatalf("seed stock_level lain: %v", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("commit seed lain: %v", err)
+	}
 	status, _ = opsRequest(t, e, http.MethodPut, levelsPath, map[string]any{
 		"levels": []map[string]any{{
 			"location_id": e.w.location.String(), "item_id": e.w.item.String(),
@@ -650,11 +669,22 @@ func TestStockOps_LevelsAndSettings(t *testing.T) {
 	if status != http.StatusOK {
 		t.Fatalf("re-put levels expected 200, got %d", status)
 	}
-	var minQty string
+	var otherMin string
+	var count int
 	if err := e.w.pool.QueryRow(ctx, `
-		SELECT min_qty::text FROM inventory.stock_level
-		WHERE merchant_id = $1 AND location_id = $2`, e.w.merchant, e.w.location).Scan(&minQty); err != nil || minQty != "1.000" {
-		t.Fatalf("replaced min_qty = %s (err %v), want 1.000", minQty, err)
+		SELECT min_qty::text, (
+			SELECT COUNT(*)::int FROM inventory.stock_level
+			WHERE merchant_id = $1 AND location_id = $2
+		) FROM inventory.stock_level
+		WHERE merchant_id = $1 AND location_id = $2 AND item_id = $3`,
+		e.w.merchant, e.w.location, e.w.item).Scan(&otherMin, &count); err != nil {
+		t.Fatalf("query levels setelah upsert: %v", err)
+	}
+	if otherMin != "1.000" {
+		t.Fatalf("upserted min_qty = %s, want 1.000", otherMin)
+	}
+	if count != 2 {
+		t.Fatalf("baris lain di lokasi sama ikut hilang: sisa %d baris, want 2 (bug delete-per-lokasi)", count)
 	}
 
 	settingsPath := "/api/v1/merchants/" + e.w.merchantStr + "/inventory-settings"

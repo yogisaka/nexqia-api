@@ -356,6 +356,15 @@ DELETE FROM inventory.stock_level WHERE merchant_id = $1 AND location_id = $2;
 INSERT INTO inventory.stock_level (company_id, merchant_id, location_id, item_id, min_qty, max_qty)
 VALUES ($1, $2, $3, $4, $5, $6) RETURNING *;
 
+-- Upsert satu baris min/max per item×lokasi (bug 2026-12-08: PUT satu baris
+-- memakai delete-per-lokasi → min/max barang lain di lokasi itu ikut terhapus).
+-- name: UpsertStockLevel :one
+INSERT INTO inventory.stock_level (company_id, merchant_id, location_id, item_id, min_qty, max_qty)
+VALUES ($1, $2, $3, $4, $5, $6)
+ON CONFLICT (location_id, item_id) DO UPDATE
+SET min_qty = EXCLUDED.min_qty, max_qty = EXCLUDED.max_qty
+RETURNING *;
+
 -- §4.2/§4.5 merchant inventory settings (all columns).
 -- name: GetOrCreateMerchantSettingFull :one
 INSERT INTO inventory.merchant_setting (merchant_id, company_id)
