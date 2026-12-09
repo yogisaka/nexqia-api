@@ -377,9 +377,14 @@ func ListPurchaseRequestsHandler(c *gin.Context) {
 			respondInternalError(c, err)
 			return
 		}
+		grouped, errG := listPurchaseRequestLinesGrouped(ctx, q, rows)
+		if errG != nil {
+			respondInternalError(c, errG)
+			return
+		}
 		data := make([]gin.H, 0, len(rows))
 		for _, r := range rows {
-			data = append(data, purchaseRequestJSON(r, nil))
+			data = append(data, purchaseRequestJSON(r, grouped[r.ID]))
 		}
 		c.JSON(http.StatusOK, gin.H{"data": data, "meta": gin.H{}})
 		return
@@ -407,11 +412,38 @@ func ListPurchaseRequestsHandler(c *gin.Context) {
 		respondInternalError(c, err)
 		return
 	}
+	grouped, errG := listPurchaseRequestLinesGrouped(ctx, q, rows)
+	if errG != nil {
+		respondInternalError(c, errG)
+		return
+	}
 	data := make([]gin.H, 0, len(rows))
 	for _, r := range rows {
-		data = append(data, purchaseRequestJSON(r, nil))
+		data = append(data, purchaseRequestJSON(r, grouped[r.ID]))
 	}
 	c.JSON(http.StatusOK, gin.H{"data": data, "meta": gin.H{"limit": limit, "offset": offset, "total": total}})
+}
+
+// listPurchaseRequestLinesGrouped fetches all lines for the given PR rows in
+// one batched query and groups them by request ID so list rows carry the same
+// "lines" shape as the detail endpoint.
+func listPurchaseRequestLinesGrouped(ctx context.Context, q *sqlcgen.Queries, rows []sqlcgen.InventoryPurchaseRequest) (map[pgtype.UUID][]sqlcgen.InventoryPurchaseRequestLine, error) {
+	grouped := make(map[pgtype.UUID][]sqlcgen.InventoryPurchaseRequestLine, len(rows))
+	if len(rows) == 0 {
+		return grouped, nil
+	}
+	ids := make([]pgtype.UUID, 0, len(rows))
+	for _, r := range rows {
+		ids = append(ids, r.ID)
+	}
+	lines, err := q.ListPurchaseRequestLinesByIDs(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
+	for _, l := range lines {
+		grouped[l.RequestID] = append(grouped[l.RequestID], l)
+	}
+	return grouped, nil
 }
 
 // PatchPurchaseRequestHandler godoc

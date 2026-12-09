@@ -7,6 +7,7 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"math/big"
 	"net/http"
@@ -425,14 +426,14 @@ func ListPurchaseOrdersHandler(c *gin.Context) {
 			respondInternalError(c, err)
 			return
 		}
+		grouped, errG := listPurchaseOrderLinesGrouped(ctx, q, rows)
+		if errG != nil {
+			respondInternalError(c, errG)
+			return
+		}
 		data := make([]gin.H, 0, len(rows))
 		for _, r := range rows {
-			lines, errL := q.ListPurchaseOrderLines(ctx, r.ID)
-			if errL != nil {
-				respondInternalError(c, errL)
-				return
-			}
-			data = append(data, purchaseOrderJSON(r, lines))
+			data = append(data, purchaseOrderJSON(r, grouped[r.ID]))
 		}
 		c.JSON(http.StatusOK, gin.H{"data": data, "meta": gin.H{}})
 		return
@@ -471,16 +472,38 @@ func ListPurchaseOrdersHandler(c *gin.Context) {
 		respondInternalError(c, err)
 		return
 	}
+	grouped, errG := listPurchaseOrderLinesGrouped(ctx, q, rows)
+	if errG != nil {
+		respondInternalError(c, errG)
+		return
+	}
 	data := make([]gin.H, 0, len(rows))
 	for _, r := range rows {
-		lines, errL := q.ListPurchaseOrderLines(ctx, r.ID)
-		if errL != nil {
-			respondInternalError(c, errL)
-			return
-		}
-		data = append(data, purchaseOrderJSON(r, lines))
+		data = append(data, purchaseOrderJSON(r, grouped[r.ID]))
 	}
 	c.JSON(http.StatusOK, gin.H{"data": data, "meta": gin.H{"limit": limit, "offset": offset, "total": total}})
+}
+
+// listPurchaseOrderLinesGrouped fetches all lines for the given PO rows in one
+// batched query and groups them by order ID so list rows carry the same
+// "lines" shape as the detail endpoint.
+func listPurchaseOrderLinesGrouped(ctx context.Context, q *sqlcgen.Queries, rows []sqlcgen.InventoryPurchaseOrder) (map[pgtype.UUID][]sqlcgen.InventoryPurchaseOrderLine, error) {
+	grouped := make(map[pgtype.UUID][]sqlcgen.InventoryPurchaseOrderLine, len(rows))
+	if len(rows) == 0 {
+		return grouped, nil
+	}
+	ids := make([]pgtype.UUID, 0, len(rows))
+	for _, r := range rows {
+		ids = append(ids, r.ID)
+	}
+	lines, err := q.ListPurchaseOrderLinesByIDs(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
+	for _, l := range lines {
+		grouped[l.OrderID] = append(grouped[l.OrderID], l)
+	}
+	return grouped, nil
 }
 
 // GetPurchaseOrderHandler godoc

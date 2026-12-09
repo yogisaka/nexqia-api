@@ -107,6 +107,11 @@ SELECT * FROM inventory.purchase_request_line
 WHERE request_id = $1
 ORDER BY created_at, id;
 
+-- name: ListPurchaseRequestLinesByIDs :many
+SELECT * FROM inventory.purchase_request_line
+WHERE request_id = ANY($1::uuid[])
+ORDER BY request_id, created_at, id;
+
 -- name: MarkPurchaseRequestSubmitted :one
 UPDATE inventory.purchase_request SET
     status = 'submitted', submitted_at = now(), submitted_by = $2, updated_by = $2
@@ -172,6 +177,11 @@ RETURNING *;
 SELECT * FROM inventory.purchase_order_line
 WHERE order_id = $1
 ORDER BY created_at, id;
+
+-- name: ListPurchaseOrderLinesByIDs :many
+SELECT * FROM inventory.purchase_order_line
+WHERE order_id = ANY($1::uuid[])
+ORDER BY order_id, created_at, id;
 
 -- name: MarkPurchaseOrderSent :one
 UPDATE inventory.purchase_order SET

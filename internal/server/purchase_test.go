@@ -891,3 +891,90 @@ func TestPurchaseRequestBadUnitClean400(t *testing.T) {
 		t.Fatalf("expected no PR rows after failed create, got %d", len(rows))
 	}
 }
+
+// listRowByID finds one list row by its id field.
+func listRowByID(t *testing.T, rows []any, id string) map[string]any {
+	t.Helper()
+	for _, raw := range rows {
+		r, ok := raw.(map[string]any)
+		if ok && r["id"] == id {
+			return r
+		}
+	}
+	t.Fatalf("list row %s not found", id)
+	return nil
+}
+
+// TestPurchaseListCarriesLines — list PR & PO rows must carry the same
+// "lines" shape as the detail endpoints (list page shows an Item summary and
+// PO total per row). pack_qty is numeric(12,3) → "3.000"/"5.000"; pack_price
+// numeric(15,2) → "10000.00" (numericExact renders the column scale).
+func TestPurchaseListCarriesLines(t *testing.T) {
+	e := grSetup(t, "prlines", "081234630014")
+	itemID, unitID := grItem(t, e, "PR-LIST-1", nil)
+	supplierID := grCreateSupplier(t, e, "SUP-PR-LIST")
+
+	// PR draft with two lines.
+	status, out := grRequest(t, e, http.MethodPost,
+		"/api/v1/merchants/"+e.merchantID+"/purchase-requests", map[string]any{
+			"location_id": e.locationID, "needed_on": grToday(7),
+			"lines": []map[string]any{
+				{"item_id": itemID, "item_unit_id": unitID, "pack_qty": "3"},
+				{"item_id": itemID, "item_unit_id": unitID, "pack_qty": "5"},
+			},
+		})
+	if status != http.StatusCreated {
+		t.Fatalf("create PR expected 201, got %d: %v", status, out)
+	}
+	prID := out["data"].(map[string]any)["id"].(string)
+
+	// PO draft with two lines (pack_price defaults 10000 via poLineIn).
+	po := poCreateAndAssert(t, e, e.merchantID, e.token, poBody(supplierID, e.locationID,
+		[]map[string]any{poLineIn(itemID, unitID, map[string]any{"pack_qty": "3"}),
+			poLineIn(itemID, unitID, map[string]any{"pack_qty": "5"})}, nil), http.StatusCreated)
+	poID := po["id"].(string)
+
+	// Paged PR list.
+	status, out = grRequest(t, e, http.MethodGet,
+		"/api/v1/merchants/"+e.merchantID+"/purchase-requests?limit=20&offset=0", nil)
+	if status != http.StatusOK {
+		t.Fatalf("paged PR list expected 200, got %d: %v", status, out)
+	}
+	rows, _ := out["data"].([]any)
+	prRow := listRowByID(t, rows, prID)
+	prLines, _ := prRow["lines"].([]any)
+	if len(prLines) != 2 {
+		t.Fatalf("PR list lines = %d, want 2: %v", len(prLines), prRow["lines"])
+	}
+	for i, want := range []string{"3.000", "5.000"} {
+		l := prLines[i].(map[string]any)
+		if l["pack_qty"] != want {
+			t.Fatalf("PR list line %d pack_qty = %v, want %s", i, l["pack_qty"], want)
+		}
+		if l["item_id"] != itemID || l["item_unit_id"] != unitID {
+			t.Fatalf("PR list line %d ids = %v", i, l)
+		}
+	}
+
+	// Paged PO list.
+	status, out = grRequest(t, e, http.MethodGet,
+		"/api/v1/merchants/"+e.merchantID+"/purchase-orders?limit=20&offset=0", nil)
+	if status != http.StatusOK {
+		t.Fatalf("paged PO list expected 200, got %d: %v", status, out)
+	}
+	rows, _ = out["data"].([]any)
+	poRow := listRowByID(t, rows, poID)
+	poLines, _ := poRow["lines"].([]any)
+	if len(poLines) != 2 {
+		t.Fatalf("PO list lines = %d, want 2: %v", len(poLines), poRow["lines"])
+	}
+	for i, wantQty := range []string{"3.000", "5.000"} {
+		l := poLines[i].(map[string]any)
+		if l["pack_qty"] != wantQty {
+			t.Fatalf("PO list line %d pack_qty = %v, want %s", i, l["pack_qty"], wantQty)
+		}
+		if l["pack_price"] != "10000.00" {
+			t.Fatalf("PO list line %d pack_price = %v, want 10000.00", i, l["pack_price"])
+		}
+	}
+}
