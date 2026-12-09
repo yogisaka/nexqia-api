@@ -14,6 +14,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/url"
 	"sync"
 
 	"github.com/gin-gonic/gin"
@@ -219,6 +220,72 @@ func ListGoodsReceiptAttachmentsHandler(c *gin.Context) {
 		data = append(data, receiptAttachmentJSON(m))
 	}
 	c.JSON(http.StatusOK, gin.H{"data": data, "meta": gin.H{}})
+}
+
+// DownloadGoodsReceiptAttachmentHandler godoc
+// @Summary Download one attached receipt document (streams the stored object)
+// @Description Streams the object from storage; anyone who can open the
+// @Description receipt (list access) can download its documents.
+// @Tags inventory
+// @Produce octet-stream
+// @Security BearerAuth
+// @Param X-Merchant-ID header string true "Active merchant UUID"
+// @Param id path string true "Receipt UUID"
+// @Param mediaId path string true "Media UUID"
+// @Success 200 {string} string
+// @Failure 404 {object} apiErrorResponse
+// @Failure 503 {object} apiErrorResponse
+// @Router /goods-receipts/{id}/attachments/{mediaId}/content [get]
+func DownloadGoodsReceiptAttachmentHandler(c *gin.Context) {
+	q := sqlcgen.New(TxFromContext(c))
+	r, ok := loadGoodsReceipt(c, q, c.Param("id"))
+	if !ok {
+		return
+	}
+	mediaID, okM := parseUUID(c.Param("mediaId"))
+	if !okM {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid id"})
+		return
+	}
+	ctx := c.Request.Context()
+	// Link harus milik penerimaan ini (bukan media lain via id langsung).
+	if _, err := q.GetGoodsReceiptAttachment(ctx, sqlcgen.GetGoodsReceiptAttachmentParams{
+		OwnerID: r.ID, MediaID: mediaID,
+	}); errors.Is(err, pgx.ErrNoRows) {
+		c.JSON(http.StatusNotFound, gin.H{"error": "attachment not found"})
+		return
+	} else if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	media, err := q.GetMediaByID(ctx, mediaID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		c.JSON(http.StatusNotFound, gin.H{"error": "attachment not found"})
+		return
+	}
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	store, err := goodsReceiptObjectStore()
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	rc, err := store.Get(ctx, media.StorageKey)
+	if errors.Is(err, storage.ErrNotConfigured) {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "penyimpanan objek belum dikonfigurasi"})
+		return
+	}
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	defer rc.Close()
+	c.Header("Content-Type", media.MimeType)
+	c.Header("Content-Disposition", "attachment; filename*=UTF-8''"+url.PathEscape(media.OriginalFilename))
+	c.Status(http.StatusOK)
+	_, _ = io.Copy(c.Writer, rc)
 }
 
 // DeleteGoodsReceiptAttachmentHandler godoc

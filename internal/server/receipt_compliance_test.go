@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"regexp"
+	"strings"
 	"testing"
 
 	"github.com/yogisaka/nexqia-api/internal/server"
@@ -274,6 +275,51 @@ func TestGoodsReceiptAttachments(t *testing.T) {
 	data, _ = out["data"].([]any)
 	if len(data) != 0 {
 		t.Fatalf("list after delete expected 0, got %d: %v", len(data), out)
+	}
+}
+
+// TestGoodsReceiptAttachmentDownload — Lihat/Unduh lampiran (kontrak FE
+// viewer): GET content mengembalikan byte asli dengan Content-Type asli +
+// Content-Disposition nama file; media di luar penerimaan ini → 404.
+func TestGoodsReceiptAttachmentDownload(t *testing.T) {
+	server.SetGoodsReceiptAttachmentStore(newFakeObjectStorage(10 << 20))
+	e := grSetup(t, "rcdl", "081234620105")
+	itemID, unitRowID := grItem(t, e, "RCM-ITEM-5", nil)
+	supplierID := grCreateSupplier(t, e, "RCM-SUP-5")
+	id, _ := rcmDraft(t, e, itemID, unitRowID, supplierID, nil)
+	base := "/api/v1/goods-receipts/" + id + "/attachments"
+
+	pdf := []byte("%PDF-1.4\n%unduh uji lampiran\n")
+	status, out := rcmMultipart(t, e, http.MethodPost, base, "file", "unduh.pdf", pdf)
+	if status != http.StatusCreated {
+		t.Fatalf("upload expected 201, got %d: %v", status, out)
+	}
+	att, _ := out["data"].(map[string]any)
+	mediaID, _ := att["media_id"].(string)
+	if mediaID == "" {
+		t.Fatalf("upload response missing media_id: %v", out)
+	}
+
+	rec := accountRequest(e.router, http.MethodGet, base+"/"+mediaID+"/content",
+		e.token, e.companyID, e.merchantID, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("download expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if !bytes.Equal(rec.Body.Bytes(), pdf) {
+		t.Fatalf("downloaded bytes differ: %d vs %d", rec.Body.Len(), len(pdf))
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != "application/pdf" {
+		t.Fatalf("content-type = %q, want application/pdf", ct)
+	}
+	if cd := rec.Header().Get("Content-Disposition"); !strings.Contains(cd, "unduh.pdf") {
+		t.Fatalf("content-disposition = %q, want filename unduh.pdf", cd)
+	}
+
+	// Media UUID acak (bukan link penerimaan ini) → 404.
+	rec = accountRequest(e.router, http.MethodGet, base+"/00000000-0000-0000-0000-00000000000f/content",
+		e.token, e.companyID, e.merchantID, nil)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("unknown media expected 404, got %d: %s", rec.Code, rec.Body.String())
 	}
 }
 

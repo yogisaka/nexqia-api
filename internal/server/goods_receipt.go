@@ -48,6 +48,8 @@ func RegisterStockRoutes(rg *gin.RouterGroup) {
 	rg.POST("/goods-receipts/:id/attachments",
 		AccessLog("goods_receipt", "attachment-upload", ":id"), UploadGoodsReceiptAttachmentHandler)
 	rg.GET("/goods-receipts/:id/attachments", ListGoodsReceiptAttachmentsHandler)
+	rg.GET("/goods-receipts/:id/attachments/:mediaId/content",
+		AccessLog("goods_receipt", "attachment-download", ":id"), DownloadGoodsReceiptAttachmentHandler)
 	rg.DELETE("/goods-receipts/:id/attachments/:mediaId",
 		AccessLog("goods_receipt", "attachment-delete", ":id"), DeleteGoodsReceiptAttachmentHandler)
 	rg.DELETE("/goods-receipts/:id",
