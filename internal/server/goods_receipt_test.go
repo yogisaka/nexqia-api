@@ -269,6 +269,60 @@ func TestGoodsReceipt_MovingAverage(t *testing.T) {
 	}
 }
 
+// TestGoodsReceipt_ZeroPackPricePosts — barang gratis/hibah: pack_price 0
+// tetap diposting dengan unit_cost 0, bukan 500 (bug ditemukan e2e
+// 2026-12-09: posting GR tanpa harga → 500 internal server error).
+func TestGoodsReceipt_ZeroPackPricePosts(t *testing.T) {
+	e := grSetup(t, "zeroprice", "081234620010")
+	supplierID := grCreateSupplier(t, e, "SUP-GR-Z")
+	itemID, unitRowID := grItem(t, e, "GR-ZP-1", nil)
+
+	body := grDraftBody(e, supplierID, itemID, unitRowID, nil)
+	delete(body["lines"].([]map[string]any)[0], "pack_price")
+	// Live delta 1: item sudah punya avg_cost dari pembelian sebelumnya.
+	if _, err := e.pool.Exec(e.ctx, `
+		INSERT INTO inventory.item_cost (company_id, merchant_id, item_id, avg_cost)
+		VALUES ($1, $2, $3, 125000)`, e.companyID, e.merchantID, itemID); err != nil {
+		t.Fatalf("seed item_cost: %v", err)
+	}
+	// Live delta 2: item terdaftar formularium aktif (merchant_item) — posting
+	// harga 0 dulu meledak di SetMerchantItemReference (CHECK amount > 0).
+	var svcID string
+	if err := e.pool.QueryRow(e.ctx, `
+		INSERT INTO core.service_item (company_id, merchant_id, code, name, item_type)
+		VALUES ($1, $2, 'SI-GR-ZP', 'Barang ZP', 'material') RETURNING id`,
+		e.companyID, e.merchantID).Scan(&svcID); err != nil {
+		t.Fatalf("seed service_item: %v", err)
+	}
+	if _, err := e.pool.Exec(e.ctx, `
+		INSERT INTO inventory.merchant_item (company_id, merchant_id, item_id, service_item_id)
+		VALUES ($1, $2, $3, $4)`, e.companyID, e.merchantID, itemID, svcID); err != nil {
+		t.Fatalf("seed merchant_item: %v", err)
+	}
+	receipt := grPostAndAssert(t, e, body)
+	line := receipt["lines"].([]any)[0].(map[string]any)
+	if uc := line["unit_cost"]; uc != "0" && uc != "0.000000" {
+		t.Fatalf("unit_cost = %v, want 0", uc)
+	}
+	if got := grBalanceQty(t, e, itemID, "purchase"); got != "10.000" {
+		t.Fatalf("balance = %q, want 10.000", got)
+	}
+	if got := grAvgCost(t, e, itemID); got != "0" && got != "0.000000" {
+		t.Fatalf("avg cost = %q, want 0", got)
+	}
+	// Harga referensi formularium TIDAK diubah oleh barang gratis.
+	var refAmt *string
+	if err := e.pool.QueryRow(e.ctx, `
+		SELECT reference_amount::text FROM inventory.merchant_item
+		WHERE merchant_id = $1 AND item_id = $2 AND deleted_at IS NULL`,
+		e.merchantID, itemID).Scan(&refAmt); err != nil {
+		t.Fatalf("read reference_amount: %v", err)
+	}
+	if refAmt != nil {
+		t.Fatalf("reference_amount = %v, want NULL (harga 0 tidak menetapkan referensi)", refAmt)
+	}
+}
+
 // TestGoodsReceipt_ProgramStockNotInCost — a program receipt adds stock but
 // never touches item_cost (spec §4.1.5: HPP only for purchase).
 func TestGoodsReceipt_ProgramStockNotInCost(t *testing.T) {

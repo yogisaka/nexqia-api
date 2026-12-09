@@ -1856,7 +1856,10 @@ func PostGoodsReceiptHandler(c *gin.Context) {
 			respondInternalError(c, err)
 			return
 		}
-		if err == nil && mi.IsActive {
+		// Harga 0 (barang gratis/hibah) tidak boleh mengubah harga referensi
+		// formularium — DDL CHECK reference_amount > 0 (000067:176) menolak 0
+		// dan posting jadi 500 (bug e2e 2026-12-09). Skip update saat 0.
+		if err == nil && mi.IsActive && numericToRat(p.HnaPpn).Sign() > 0 {
 			updated, err := q.SetMerchantItemReference(c.Request.Context(), sqlcgen.SetMerchantItemReferenceParams{
 				MerchantItemID:      mi.ID,
 				ReferenceAmount:     p.HnaPpn,
