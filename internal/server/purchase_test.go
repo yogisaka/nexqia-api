@@ -846,3 +846,48 @@ func TestContractPriceUpsert(t *testing.T) {
 		t.Fatalf("effective pack_price = %v, want 15250.00", line["pack_price"])
 	}
 }
+
+// TestPurchaseRequestBadUnitClean400 — invalid packaging unit (bukan baris
+// inventory.item_unit, mis. id unit dictionary) harus menghasilkan SATU JSON
+// 400 bersih {"error": …} tanpa payload draf dan tanpa PR tersisa
+// (bug 2026-12-09: respons menggabungkan {"error":…} dengan body draf yang
+// di-rollback, membocorkan pr_no/id yang tidak pernah tersimpan).
+func TestPurchaseRequestBadUnitClean400(t *testing.T) {
+	e := grSetup(t, "prbadunit", "081234630013")
+	itemID, _ := grItem(t, e, "PR-BU-1", nil)
+
+	raw, _ := json.Marshal(map[string]any{
+		"location_id": e.locationID,
+		"lines": []map[string]any{{
+			"item_id":      itemID,
+			"item_unit_id": "00000000-0000-0000-0000-000000000001",
+			"pack_qty":     "5",
+		}},
+	})
+	rec := accountRequest(e.router, http.MethodPost,
+		"/api/v1/merchants/"+e.merchantID+"/purchase-requests",
+		e.token, e.companyID, e.merchantID, raw)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("bad unit expected 400, got %d: %s", rec.Code, rec.Body.String())
+	}
+	b := rec.Body.String()
+	if strings.Contains(b, "}{") {
+		t.Fatalf("response must be a single JSON object, got concatenated body: %s", b)
+	}
+	out := map[string]any{}
+	if err := json.Unmarshal([]byte(b), &out); err != nil {
+		t.Fatalf("response not a single JSON: %v (body: %s)", err, b)
+	}
+	if grErr(out) == "" || out["data"] != nil {
+		t.Fatalf("expected only {\"error\"}, got: %s", b)
+	}
+	// Tidak ada PR yang tersisa (tx rollback / tidak pernah insert).
+	status, list := grRequest(t, e, http.MethodGet,
+		"/api/v1/merchants/"+e.merchantID+"/purchase-requests", nil)
+	if status != http.StatusOK {
+		t.Fatalf("list PR expected 200, got %d: %v", status, list)
+	}
+	if rows, _ := list["data"].([]any); len(rows) != 0 {
+		t.Fatalf("expected no PR rows after failed create, got %d", len(rows))
+	}
+}

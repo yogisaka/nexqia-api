@@ -58,53 +58,57 @@ func counterJSON(ct sqlcgen.OperationsCounter) gin.H {
 // 'schedule_room' only for physician stages, location kind must be 'room'.
 // Writes the 400 and returns the resolved values (nil pgtype.UUID = NULL).
 func validateCounterBinding(c *gin.Context, q *sqlcgen.Queries, merchantID pgtype.UUID, stageIDRaw, locationIDRaw, binding string) (stageID, locationID pgtype.UUID, bindingOut string, ok bool) {
+	// Early returns are EXPLICIT (never naked): `stageID/locationID, ok =
+	// parseUUID(...)` below leaves ok=true in named results, so a later
+	// validation failure would write a 400 yet the caller would still run its
+	// insert — same class of bug as parsePurchaseRequestPayload (2026-12-09).
 	bindingOut = binding
 	if bindingOut == "" {
 		bindingOut = "fixed"
 	}
 	if bindingOut != "fixed" && bindingOut != "schedule_room" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "binding must be fixed or schedule_room"})
-		return stageID, locationID, bindingOut, false
+		return pgtype.UUID{}, pgtype.UUID{}, bindingOut, false
 	}
 	if stageIDRaw != "" {
 		var err error
 		stageID, ok = parseUUID(stageIDRaw)
 		if !ok {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid stage_id"})
-			return
+			return pgtype.UUID{}, pgtype.UUID{}, bindingOut, false
 		}
 		stage, err := q.GetQueueStageByID(c.Request.Context(), stageID)
 		if err != nil && err != pgx.ErrNoRows {
 			respondInternalError(c, err)
-			return
+			return pgtype.UUID{}, pgtype.UUID{}, bindingOut, false
 		}
 		if err != nil || stage.MerchantID != merchantID {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "stage not found for this merchant"})
-			return
+			return pgtype.UUID{}, pgtype.UUID{}, bindingOut, false
 		}
 		if bindingOut == "schedule_room" && stage.Kind != "physician" {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "schedule_room binding is only allowed for physician stages"})
-			return
+			return pgtype.UUID{}, pgtype.UUID{}, bindingOut, false
 		}
 	}
 	if locationIDRaw != "" {
 		locationID, ok = parseUUID(locationIDRaw)
 		if !ok {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid location_id"})
-			return
+			return pgtype.UUID{}, pgtype.UUID{}, bindingOut, false
 		}
 		loc, err := q.GetLocationByID(c.Request.Context(), locationID)
 		if err != nil && err != pgx.ErrNoRows {
 			respondInternalError(c, err)
-			return
+			return pgtype.UUID{}, pgtype.UUID{}, bindingOut, false
 		}
 		if err != nil || loc.MerchantID != merchantID {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "location not found for this merchant"})
-			return
+			return pgtype.UUID{}, pgtype.UUID{}, bindingOut, false
 		}
 		if loc.Kind != "room" {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "counter location must have kind room"})
-			return
+			return pgtype.UUID{}, pgtype.UUID{}, bindingOut, false
 		}
 	}
 	return stageID, locationID, bindingOut, true

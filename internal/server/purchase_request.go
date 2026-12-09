@@ -195,25 +195,32 @@ type prLine struct {
 
 // parsePurchaseRequestPayload validates the shared draft body and returns the
 // parsed lines. ok=false when the response is already written.
+// parsePurchaseRequestPayload validates the shared draft body and returns the
+// parsed lines. ok=false when the response is already written. Early returns
+// are EXPLICIT (never naked): the leading `locID, ok = parseUUID(...)`
+// otherwise leaves ok=true in named results, so a validation failure wrote a
+// 400 yet the caller still ran the insert and appended a 201 body to the same
+// response (bug 2026-12-09 — concatenated {"error":…}{…201…} body, PR rolled
+// back by RunRequestTx but the payload leaked).
 func parsePurchaseRequestPayload(c *gin.Context, q *sqlcgen.Queries, req purchaseRequestPayload, merchantID pgtype.UUID) (locID pgtype.UUID, neededOn pgtype.Date, lines []prLine, ok bool) {
 	locID, ok = parseUUID(req.LocationID)
 	if !ok {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid location_id"})
-		return
+		return pgtype.UUID{}, pgtype.Date{}, nil, false
 	}
 	loc, err := q.GetLocationByID(c.Request.Context(), locID)
 	if errors.Is(err, pgx.ErrNoRows) || (err == nil && loc.MerchantID != merchantID) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "location not found"})
-		return
+		return pgtype.UUID{}, pgtype.Date{}, nil, false
 	}
 	if err != nil {
 		respondInternalError(c, err)
-		return
+		return pgtype.UUID{}, pgtype.Date{}, nil, false
 	}
 	// needed_on is optional (NULL); anything set must parse as a date.
 	if d, okD := parseDateStr(req.NeededOn); !okD {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid needed_on"})
-		return
+		return pgtype.UUID{}, pgtype.Date{}, nil, false
 	} else {
 		neededOn = d
 	}
@@ -223,21 +230,21 @@ func parsePurchaseRequestPayload(c *gin.Context, q *sqlcgen.Queries, req purchas
 		unitID, ok2 := parseUUID(lr.ItemUnitID)
 		if !ok1 || !ok2 {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid line reference"})
-			return
+			return pgtype.UUID{}, pgtype.Date{}, nil, false
 		}
 		unit, err := q.GetInventoryItemUnitByID(c.Request.Context(), unitID)
 		if errors.Is(err, pgx.ErrNoRows) || (err == nil && (!unit.IsActive || unit.ItemID != itemID)) {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid packaging unit"})
-			return
+			return pgtype.UUID{}, pgtype.Date{}, nil, false
 		}
 		if err != nil {
 			respondInternalError(c, err)
-			return
+			return pgtype.UUID{}, pgtype.Date{}, nil, false
 		}
 		qty, errN := numericOrZero(lr.PackQty)
 		if errN != nil || !qty.Valid {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid pack_qty"})
-			return
+			return pgtype.UUID{}, pgtype.Date{}, nil, false
 		}
 		line.ItemID = itemID
 		line.ItemUnitID = unitID
