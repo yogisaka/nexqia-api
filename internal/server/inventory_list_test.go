@@ -1638,6 +1638,27 @@ func TestInventoryListDestructions(t *testing.T) {
 	}
 	ilstAssertKeys(t, "destruction row", rows[0], ilstDestructionRowKeys)
 
+	// Agregat mockup V11 (2026-12-11): baris pertama + line_count +
+	// first_exp_days per row — DES-UJI-1 punya 1 line (base_qty 1).
+	var desARow map[string]any
+	for _, r := range rows {
+		if r["id"] == desA {
+			desARow = r
+		}
+	}
+	if desARow == nil {
+		t.Fatalf("row %s tidak ada: %v", desA, out)
+	}
+	if desARow["first_item_name"] == nil || desARow["first_batch_no"] != "IL-DES" {
+		t.Fatalf("first line aggregates: %v", desARow)
+	}
+	if desARow["line_count"] != float64(1) {
+		t.Fatalf("line_count: %v", desARow["line_count"])
+	}
+	if _, ok := desARow["first_exp_days"].(float64); !ok {
+		t.Fatalf("first_exp_days number: %v", desARow["first_exp_days"])
+	}
+
 	status, out = ilstGetPath(t, e, ilstDestructionsPath(e), "?limit=10&offset=0&source=consignment")
 	if status != http.StatusOK {
 		t.Fatalf("GET source=consignment: %d %v", status, out)

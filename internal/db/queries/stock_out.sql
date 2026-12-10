@@ -363,9 +363,32 @@ WHERE r.merchant_id = sqlc.arg('merchant_id')::uuid
         WHERE rl.return_id = r.id AND rl.source = sqlc.narg('source')));
 
 -- Paged destructions — legacy filters plus status, q (destruction_no) and
--- source (EXISTS on destruction lines).
+-- source (EXISTS on destruction lines). Kolom mockup V11
+-- (2026-12-05-gudang-menu-review-shot-v12b :7690): Item · Lot = baris PERTAMA
+-- (nama item + bets + ED, LATERAL urut created_at), Qty = base_qty baris
+-- pertama + kode satuan dasar, agregat line_count (cast ::numeric agar sqlc
+-- → pgtype.Numeric).
 -- name: ListDestructionsPaged :many
-SELECT d.* FROM inventory.destruction d
+SELECT d.*,
+       (SELECT COUNT(*)::int FROM inventory.destruction_line dl
+        WHERE dl.destruction_id = d.id) AS line_count,
+       fl.item_name AS first_item_name,
+       fl.batch_no AS first_batch_no,
+       fl.expiry_date AS first_expiry_date,
+       fl.base_qty AS first_base_qty,
+       fl.unit_code AS first_unit_code
+FROM inventory.destruction d
+LEFT JOIN LATERAL (
+  SELECT dl.base_qty, i.name AS item_name, lb.batch_no, lb.expiry_date,
+         u.code AS unit_code
+  FROM inventory.destruction_line dl
+  JOIN inventory.item i ON i.id = dl.item_id
+  JOIN inventory.lot lb ON lb.id = dl.lot_id
+  LEFT JOIN inventory.unit u ON u.id = i.base_unit_id
+  WHERE dl.destruction_id = d.id
+  ORDER BY dl.created_at, dl.id
+  LIMIT 1
+) fl ON true
 WHERE d.merchant_id = sqlc.arg('merchant_id')::uuid
   AND (sqlc.narg('status')::text IS NULL OR d.status = sqlc.narg('status'))
   AND (sqlc.narg('q')::text IS NULL

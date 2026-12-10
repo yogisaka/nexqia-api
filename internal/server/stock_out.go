@@ -1014,6 +1014,46 @@ func destructionJSON(d sqlcgen.InventoryDestruction, lines []sqlcgen.InventoryDe
 	return out
 }
 
+// destructionListRowJSON renders a paged list row (mockup V11
+// 2026-12-05-gudang-menu-review-shot-v12b :7690): kolom Item · Lot = baris
+// pertama (nama + bets + ED), Qty = base_qty baris pertama + satuan dasar,
+// line_count agregat. Kolom dasar = destructionJSON minus lines.
+func destructionListRowJSON(r sqlcgen.ListDestructionsPagedRow, today time.Time) gin.H {
+	out := gin.H{
+		"id":             r.ID.String(),
+		"merchant_id":    r.MerchantID.String(),
+		"location_id":    r.LocationID.String(),
+		"occurred_on":    dateText(r.OccurredOn),
+		"destruction_no": r.DestructionNo,
+		"method":         r.Method,
+		"witnesses":      destructionWitnesses(r.Witnesses),
+		"status":         r.Status,
+		"note":           textOrNil(r.Note),
+		"posted_at":      tsOrNil(r.PostedAt),
+		"posted_by":      uuidOrNil(r.PostedBy),
+		"void_reason":    textOrNil(r.VoidReason),
+		"created_at":     tsOrNil(r.CreatedAt),
+		"row_version":    r.RowVersion,
+		"line_count":     r.LineCount,
+		// Baris pertama (LATERAL ORDER created_at) — kosong bila tanpa baris.
+		"first_item_name":   r.FirstItemName,
+		"first_batch_no":    r.FirstBatchNo,
+		"first_expiry_date": dateOrNil(r.FirstExpiryDate),
+		"first_base_qty":    numericOrNil(r.FirstBaseQty),
+		"first_unit_code":   textOrNil(r.FirstUnitCode),
+	}
+	// first_exp_days = expiry_date − hari transaksi merchant (pola exp_days
+	// saldo, 19a #9) — dipakai chip ED kritikal ≤ 30 hari di daftar.
+	if r.FirstExpiryDate.Valid {
+		ty, tm, td := today.Date()
+		dy, dm, dd := r.FirstExpiryDate.Time.In(today.Location()).Date()
+		t0 := time.Date(ty, tm, td, 0, 0, 0, 0, today.Location())
+		d0 := time.Date(dy, dm, dd, 0, 0, 0, 0, today.Location())
+		out["first_exp_days"] = int(d0.Sub(t0).Hours() / 24)
+	}
+	return out
+}
+
 type destructionLineRequest struct {
 	ItemID     string `json:"item_id" binding:"required"`
 	LotID      string `json:"lot_id" binding:"required"`
@@ -1241,7 +1281,7 @@ func ListDestructionsHandler(c *gin.Context) {
 		data := make([]gin.H, 0, len(rows))
 		for _, d := range rows {
 			row := destructionJSON(d, nil)
-			if !appendDestructionCompliance(c, q, d, row) {
+			if !appendDestructionCompliance(c, q, d.ID, d.PostedBy, row) {
 				return
 			}
 			data = append(data, row)
@@ -1271,10 +1311,21 @@ func ListDestructionsHandler(c *gin.Context) {
 		respondInternalError(c, err)
 		return
 	}
+	// Hari transaksi merchant untuk first_exp_days (pola stockOnHandBucketDates).
+	loc, errLoc := merchantLocation(c.Request.Context(), q, merchantID)
+	if errLoc != nil {
+		respondInternalError(c, errLoc)
+		return
+	}
+	today, errDay := txDayStart(c.Request.Context(), q, loc)
+	if errDay != nil {
+		respondInternalError(c, errDay)
+		return
+	}
 	data := make([]gin.H, 0, len(rows))
 	for _, d := range rows {
-		row := destructionJSON(d, nil)
-		if !appendDestructionCompliance(c, q, d, row) {
+		row := destructionListRowJSON(d, today)
+		if !appendDestructionCompliance(c, q, d.ID, d.PostedBy, row) {
 			return
 		}
 		data = append(data, row)
@@ -1289,10 +1340,11 @@ func ListDestructionsHandler(c *gin.Context) {
 // created_by_name, posted_by_name, executor_license (SIPA aktif posted_by,
 // pola GetActiveSipaByUser) and the per-line item_code/item_name/unit_code/
 // batch_no/expiry_date/unit_cost. Writes the response and returns false on
-// failure.
-func appendDestructionCompliance(c *gin.Context, q *sqlcgen.Queries, d sqlcgen.InventoryDestruction, out gin.H) bool {
+// failure. (id + postedBy dipisah agar bisa dipakai row paged yang bukan
+// struct InventoryDestruction.)
+func appendDestructionCompliance(c *gin.Context, q *sqlcgen.Queries, id pgtype.UUID, postedBy pgtype.UUID, out gin.H) bool {
 	ctx := c.Request.Context()
-	det, err := q.GetDestructionCompliance(ctx, d.ID)
+	det, err := q.GetDestructionCompliance(ctx, id)
 	if err != nil {
 		respondInternalError(c, err)
 		return false
@@ -1302,8 +1354,8 @@ func appendDestructionCompliance(c *gin.Context, q *sqlcgen.Queries, d sqlcgen.I
 	out["posted_by_name"] = det.PostedByName
 	// executor_license = SIPA AKTIF milik posted_by (null bila tidak ada /
 	// belum diposting).
-	if d.PostedBy.Valid {
-		if sipa, errS := q.GetActiveSipaByUser(ctx, d.PostedBy); errS == nil {
+	if postedBy.Valid {
+		if sipa, errS := q.GetActiveSipaByUser(ctx, postedBy); errS == nil {
 			vu := any(nil)
 			if sipa.ValidUntil.Valid {
 				vu = dateText(sipa.ValidUntil)
@@ -1320,7 +1372,7 @@ func appendDestructionCompliance(c *gin.Context, q *sqlcgen.Queries, d sqlcgen.I
 	} else {
 		out["executor_license"] = nil
 	}
-	comp, err := q.ListDestructionComplianceLines(ctx, d.ID)
+	comp, err := q.ListDestructionComplianceLines(ctx, id)
 	if err != nil {
 		respondInternalError(c, err)
 		return false
@@ -1365,7 +1417,7 @@ func GetDestructionHandler(c *gin.Context) {
 		return
 	}
 	out := gin.H{"data": destructionJSON(d, lines), "meta": gin.H{}}
-	if !appendDestructionCompliance(c, q, d, out["data"].(gin.H)) {
+	if !appendDestructionCompliance(c, q, d.ID, d.PostedBy, out["data"].(gin.H)) {
 		return
 	}
 	c.JSON(http.StatusOK, out)
