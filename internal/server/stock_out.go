@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math/big"
 	"net/http"
 	"strings"
@@ -1830,11 +1831,12 @@ type interMerchantTransferLineRequest struct {
 }
 
 type interMerchantTransferRequest struct {
-	ToMerchantID   string                             `json:"to_merchant_id" binding:"required"`
-	FromLocationID string                             `json:"from_location_id" binding:"required"`
-	ToLocationID   string                             `json:"to_location_id" binding:"required"`
-	Note           string                             `json:"note"`
-	Lines          []interMerchantTransferLineRequest `json:"lines" binding:"required,min=1,dive"`
+	ToMerchantID   string `json:"to_merchant_id" binding:"required"`
+	FromLocationID string `json:"from_location_id" binding:"required"`
+	// Opsional (000133): penerima menentukan lokasi masuk saat Terima.
+	ToLocationID string                             `json:"to_location_id"`
+	Note         string                             `json:"note"`
+	Lines        []interMerchantTransferLineRequest `json:"lines" binding:"required,min=1,dive"`
 }
 
 // parseIMTLines validates the send lines (source/status follow the migration
@@ -1945,8 +1947,7 @@ func CreateInterMerchantTransferHandler(c *gin.Context) {
 		return
 	}
 	fromLocationID, okFL := parseUUID(req.FromLocationID)
-	toLocationID, okTL := parseUUID(req.ToLocationID)
-	if !okFL || !okTL {
+	if !okFL {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid location_id"})
 		return
 	}
@@ -1959,14 +1960,25 @@ func CreateInterMerchantTransferHandler(c *gin.Context) {
 		respondInternalError(c, err)
 		return
 	}
-	toLoc, err := q.GetLocationByID(c.Request.Context(), toLocationID)
-	if errors.Is(err, pgx.ErrNoRows) || (err == nil && toLoc.MerchantID != toMerchantID) {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid to_location_id"})
-		return
-	}
-	if err != nil {
-		respondInternalError(c, err)
-		return
+	// to_location_id opsional (000133): penerima menentukan lokasi masuk saat
+	// Terima; bila pengirim mengirim, validasi milik merchant tujuan.
+	var toLocationID pgtype.UUID
+	if req.ToLocationID != "" {
+		tl, okTL := parseUUID(req.ToLocationID)
+		if !okTL {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid to_location_id"})
+			return
+		}
+		toLoc, err := q.GetLocationByID(c.Request.Context(), tl)
+		if errors.Is(err, pgx.ErrNoRows) || (err == nil && toLoc.MerchantID != toMerchantID) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid to_location_id"})
+			return
+		}
+		if err != nil {
+			respondInternalError(c, err)
+			return
+		}
+		toLocationID = tl
 	}
 	lines, okP := parseIMTLines(c, q, req.Lines)
 	if !okP {
@@ -2431,6 +2443,38 @@ func ReceiveInterMerchantTransferHandler(c *gin.Context) {
 		respondInternalError(c, err)
 		return
 	}
+	// Lokasi masuk: penerima menentukan (000133) — wajib bila draf/kiriman
+	// tidak membawa to_location_id; divalidasi milik merchant penerima.
+	var toLocationID pgtype.UUID
+	var req struct {
+		ToLocationID string `json:"to_location_id"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil && !errors.Is(err, io.EOF) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid body"})
+		return
+	}
+	if req.ToLocationID != "" {
+		tl, okTL := parseUUID(req.ToLocationID)
+		if !okTL {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid to_location_id"})
+			return
+		}
+		toLocationID = tl
+	}
+	if !toLocationID.Valid {
+		toLocationID = t.ToLocationID
+	}
+	if !toLocationID.Valid {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "to_location_id required"})
+		return
+	}
+	if locRow, err := q.GetLocationByID(c.Request.Context(), toLocationID); err != nil {
+		respondInternalError(c, err)
+		return
+	} else if locRow.MerchantID != t.ToMerchantID {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid to_location_id"})
+		return
+	}
 	// received_on follows the receiving merchant's business day (txDayStart).
 	loc, err := merchantLocation(c.Request.Context(), q, t.ToMerchantID)
 	if err != nil {
@@ -2454,7 +2498,7 @@ func ReceiveInterMerchantTransferHandler(c *gin.Context) {
 			}
 		}
 		if _, err := applyStockMove(c.Request.Context(), q, t.ToMerchantID, t.CompanyID, AuthUserID(c), stockMoveInput{
-			Key:      stockKey{LocationID: t.ToLocationID, LotID: l.LotID, Source: l.Source, Status: l.Status},
+			Key:      stockKey{LocationID: toLocationID, LotID: l.LotID, Source: l.Source, Status: l.Status},
 			ItemID:   l.ItemID,
 			Qty:      l.BaseQty,
 			UnitCost: l.UnitCost,
@@ -2471,6 +2515,7 @@ func ReceiveInterMerchantTransferHandler(c *gin.Context) {
 	}
 	received, err := q.MarkInterMerchantTransferReceived(c.Request.Context(), sqlcgen.MarkInterMerchantTransferReceivedParams{
 		ReceivedBy: AuthUserID(c), ReceivedOn: pgDate(dayStart), TransferID: t.ID,
+		ToLocationID: toLocationID,
 	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {

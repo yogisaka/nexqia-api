@@ -198,12 +198,13 @@ ORDER BY l.created_at, l.id;
 -- §5.2 #4 inter-merchant transfers (company-level documents).
 
 -- Draf IMT (000130): sent_by diisi saat kirim (MarkInterMerchantTransferSent),
--- bukan saat create.
+-- bukan saat create. to_location_id opsional (000133): penerima menentukan
+-- lokasi masuk saat POST /receive.
 -- name: InsertInterMerchantTransfer :one
 INSERT INTO inventory.inter_merchant_transfer (
     company_id, from_merchant_id, to_merchant_id, from_location_id,
     to_location_id, imt_no, note, created_by
-) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+) VALUES ($1, $2, $3, $4, COALESCE(sqlc.narg('to_location_id')::uuid, NULL), $5, $6, $7)
 RETURNING *;
 
 -- name: GetInterMerchantTransferByID :one
@@ -232,6 +233,7 @@ UPDATE inventory.inter_merchant_transfer SET
     status = 'received', received_at = now(),
     received_by = sqlc.arg('received_by')::uuid,
     received_on = sqlc.arg('received_on')::date,
+    to_location_id = COALESCE(sqlc.narg('to_location_id')::uuid, to_location_id),
     updated_by = sqlc.arg('received_by')::uuid
 WHERE id = sqlc.arg('transfer_id')::uuid AND status = 'sent'
 RETURNING *;
