@@ -930,16 +930,20 @@ LEFT JOIN core.supplier s ON s.id = g.supplier_id
 WHERE g.id = ANY(sqlc.arg('ids')::uuid[]);
 
 -- Paged stock counts (opname) — kontrak (b): no `number` column (skema
--- 000071:182-198); total/variance line counts as lateral subselects.
+-- 000071:182-198); total/variance line counts + NET selisih qty (badge +/−
+-- mockup V7) sebagai lateral subselect; created_at untuk jam snapshot.
 -- name: ListStockCountsPaged :many
 SELECT sc.id, sc.count_date, sc.status, sc.location_id, loc.name AS location_name,
-       sc.note, sc.posted_at,
+       sc.note, sc.posted_at, sc.created_at,
        COALESCE(pu.full_name, uu.username, '')::text AS posted_by_name,
        (SELECT COUNT(*) FROM inventory.stock_count_line cl
          WHERE cl.count_id = sc.id)::bigint AS total_lines,
        (SELECT COUNT(*) FROM inventory.stock_count_line cl
          WHERE cl.count_id = sc.id AND cl.counted_qty IS NOT NULL
-           AND cl.counted_qty <> cl.system_qty)::bigint AS variance_lines
+           AND cl.counted_qty <> cl.system_qty)::bigint AS variance_lines,
+       (SELECT COALESCE(SUM(cl.counted_qty - cl.system_qty), 0)::numeric
+         FROM inventory.stock_count_line cl
+         WHERE cl.count_id = sc.id AND cl.counted_qty IS NOT NULL) AS variance_qty
 FROM inventory.stock_count sc
 JOIN core.location loc ON loc.id = sc.location_id
 LEFT JOIN core.app_user uu ON uu.id = sc.posted_by

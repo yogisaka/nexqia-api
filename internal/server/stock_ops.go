@@ -1839,8 +1839,12 @@ func stockCountListRowJSON(r sqlcgen.ListStockCountsPagedRow) gin.H {
 		postedByName = r.PostedByName
 	}
 	return gin.H{
-		"id":             r.ID.String(),
-		"count_date":     dateText(r.CountDate),
+		"id":         r.ID.String(),
+		"count_date": dateText(r.CountDate),
+		// Jam snapshot (mockup V7: "05 Des 07.00 · N lot") + NET selisih qty
+		// untuk badge bertanda +/− (positif warning, negatif critical).
+		"created_at":     tsOrNil(r.CreatedAt),
+		"variance_qty":   numericExact(r.VarianceQty),
 		"status":         r.Status,
 		"location_id":    r.LocationID.String(),
 		"location_name":  r.LocationName,
