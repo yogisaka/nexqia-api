@@ -1925,7 +1925,11 @@ func ListStockCountsHandler(c *gin.Context) {
 // expiring_6m dihitung di query (expiry_date ≤ count_date + 6 bulan).
 func stockCountDetailLineJSON(r sqlcgen.ListStockCountDetailLinesRow) gin.H {
 	return gin.H{
-		"id":          r.ID.String(),
+		"id": r.ID.String(),
+		// balance_id langsung dari snapshot — FE tidak perlu menebak saldo
+		// saat menyimpan hitungan (bug E2E 2026-12-10: resolve gagal di lot
+		// tanpa batch; fallback FE tetap ada untuk data lama).
+		"balance_id":  r.BalanceID.String(),
 		"item_id":     r.ItemID.String(),
 		"item_code":   r.ItemCode,
 		"item_name":   r.ItemName,

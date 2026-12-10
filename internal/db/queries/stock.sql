@@ -980,7 +980,7 @@ WHERE sc.id = $1;
 -- Detail lines — kontrak (c) line keys; expiring_6m = expiry_date ≤
 -- count_date + 6 bulan (NULL expiry → false); unit_code = base unit item.
 -- name: ListStockCountDetailLines :many
-SELECT cl.id, b.item_id, i.code AS item_code, i.name AS item_name,
+SELECT cl.id, cl.balance_id, b.item_id, i.code AS item_code, i.name AS item_name,
        un.code AS unit_code, l.batch_no, l.expiry_date, b.source, b.status,
        cl.system_qty, cl.counted_qty, cl.reason,
        (l.expiry_date IS NOT NULL
