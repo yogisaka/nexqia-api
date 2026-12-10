@@ -323,9 +323,20 @@ ORDER BY b.location_id, i.code, l.batch_no, b.id;
 -- documents that HAVE at least one line with that source (EXISTS, kontrak).
 
 -- Paged supplier returns — legacy filters (merchant) plus status, q
--- (return_no) and source (EXISTS on return lines).
+-- (return_no) and source (EXISTS on return lines). Kolom mockup V10
+-- (2026-12-05-gudang-menu-review-shot-v12b): Baris = jumlah baris retur,
+-- Nilai = SUM(base_qty * unit_cost) (cast ::numeric agar sqlc → pgtype.Numeric,
+-- bukan interface{}).
 -- name: ListSupplierReturnsPaged :many
-SELECT r.* FROM inventory.supplier_return r
+SELECT r.*,
+       s.name AS supplier_name,
+       (SELECT COUNT(*)::int FROM inventory.supplier_return_line rl
+        WHERE rl.return_id = r.id) AS line_count,
+       (SELECT COALESCE(SUM(rl.base_qty * rl.unit_cost), 0)::numeric
+        FROM inventory.supplier_return_line rl
+        WHERE rl.return_id = r.id) AS total_value
+FROM inventory.supplier_return r
+JOIN core.supplier s ON s.id = r.supplier_id
 WHERE r.merchant_id = sqlc.arg('merchant_id')::uuid
   AND (sqlc.narg('status')::text IS NULL OR r.status = sqlc.narg('status'))
   AND (sqlc.narg('q')::text IS NULL

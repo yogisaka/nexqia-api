@@ -447,11 +447,34 @@ func ListSupplierReturnsHandler(c *gin.Context) {
 	}
 	data := make([]gin.H, 0, len(rows))
 	for _, r := range rows {
-		data = append(data, supplierReturnJSON(r, nil))
+		data = append(data, supplierReturnListRowJSON(r))
 	}
 	c.JSON(http.StatusOK, gin.H{"data": data, "meta": gin.H{
 		"limit": limit, "offset": offset, "total": total,
 	}})
+}
+
+// supplierReturnListRowJSON renders the paged list row (mockup V10 kolom
+// Baris/Nilai: line_count + total_value agregat per retur).
+func supplierReturnListRowJSON(r sqlcgen.ListSupplierReturnsPagedRow) gin.H {
+	out := gin.H{
+		"id":            r.ID.String(),
+		"merchant_id":   r.MerchantID.String(),
+		"supplier_id":   r.SupplierID.String(),
+		"return_no":     r.ReturnNo,
+		"status":        r.Status,
+		"reason":        r.Reason,
+		"note":          textOrNil(r.Note),
+		"posted_at":     tsOrNil(r.PostedAt),
+		"posted_by":     uuidOrNil(r.PostedBy),
+		"void_reason":   textOrNil(r.VoidReason),
+		"created_at":    tsOrNil(r.CreatedAt),
+		"row_version":   r.RowVersion,
+		"supplier_name": r.SupplierName,
+		"line_count":    r.LineCount,
+		"total_value":   numericExact(r.TotalValue),
+	}
+	return out
 }
 
 // GetSupplierReturnHandler godoc
