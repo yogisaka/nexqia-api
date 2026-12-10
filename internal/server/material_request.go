@@ -649,6 +649,10 @@ func allocateFEFOMilli(ctx context.Context, q *sqlcgen.Queries, merchantID, loca
 			take = remaining
 		}
 		remaining -= take
+		// Saldo 0 ikut FEFO — transfer 0-unit melanggar CHECK (quantity <> 0).
+		if take == 0 {
+			continue
+		}
 		takes = append(takes, fefoTake{Row: row, Take: take})
 	}
 	return takes, total, nil

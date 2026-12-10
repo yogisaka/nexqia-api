@@ -265,6 +265,11 @@ func issueStock(ctx context.Context, q *sqlcgen.Queries, merchantID, companyID, 
 			take = remaining
 		}
 		remaining -= take
+		// Saldo 0 ikut jadi kandidat — move 0-unit melanggar CHECK
+		// (quantity <> 0); lewati tanpa menulis take kosong.
+		if take == 0 {
+			continue
+		}
 		takes = append(takes, stockTake{cand: cand, take: take})
 	}
 

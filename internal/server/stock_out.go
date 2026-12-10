@@ -733,6 +733,12 @@ func PostSupplierReturnHandler(c *gin.Context) {
 				take = remaining
 			}
 			remaining -= take
+			// Saldo 0 ikut ter-lock (LockAvailableByLot tanpa filter qty) —
+			// move 0-unit melanggar CHECK (quantity <> 0). Lewati (bug E2E
+			// dev 2026-12-10: retur lot dengan saldo kosong tersebar → 500).
+			if take == 0 {
+				continue
+			}
 			if _, err := applyStockMove(c.Request.Context(), q, r.MerchantID, r.CompanyID, AuthUserID(c), stockMoveInput{
 				Key:      stockKey{LocationID: a.LocationID, LotID: p.Line.LotID, Source: p.Line.Source, Status: "available", SupplierID: a.SupplierID},
 				ItemID:   p.Line.ItemID,

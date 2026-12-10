@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/yogisaka/nexqia-api/internal/db/sqlcgen"
@@ -184,6 +185,118 @@ func TestSupplierReturnReversesCost(t *testing.T) {
 	}
 	if qty != "-4.000" || moveType != "supplier_return" {
 		t.Fatalf("move = %s %s", qty, moveType)
+	}
+}
+
+// TestSupplierReturnNoSupplierBalance — a purchase balance WITHOUT a supplier
+// (hasil repack/import) tidak boleh diretur: posting = 409 dengan pesan
+// kontrak, bukan 500 (bug E2E dev 2026-12-10: saldo selotip repack semua
+// supplier_id NULL → posting 500 diam-diam).
+func TestSupplierReturnNoSupplierBalance(t *testing.T) {
+	e := grSetup(t, "sretnosup", "081234620104")
+	supplierID := grCreateSupplier(t, e, "SUP-SR-4")
+	itemID, _ := grItem(t, e, "SR-NS-1", nil)
+
+	// Saldo purchase tanpa supplier (lot repack) — INSERT langsung, meniru
+	// hasil repack di dev.
+	lotID := uuid.NewString()
+	tx := runtimeTenantTx(t, e.ctx, e.pool, e.companyID, e.merchantID)
+	if _, err := tx.Exec(e.ctx, `
+		INSERT INTO inventory.lot (id, company_id, item_id, batch_no, expiry_date)
+		VALUES ($1, $2, $3, 'RP-NS-1', now() + interval '300 days')`,
+		lotID, e.companyID, itemID); err != nil {
+		t.Fatalf("seed lot: %v", err)
+	}
+	if _, err := tx.Exec(e.ctx, `
+		INSERT INTO inventory.stock_balance
+			(company_id, merchant_id, location_id, item_id, lot_id, source, status, quantity)
+		VALUES ($1, $2, $3, $4, $5, 'purchase', 'available', 10)`,
+		e.companyID, e.merchantID, e.locationID, itemID, lotID); err != nil {
+		t.Fatalf("seed balance: %v", err)
+	}
+	if err := tx.Commit(e.ctx); err != nil {
+		t.Fatalf("commit seed: %v", err)
+	}
+
+	createStatus, createOut, id := soCreateReturn(t, e, supplierID, itemID, lotID, "2", nil)
+	if createStatus != http.StatusCreated || id == "" {
+		t.Fatalf("create return expected 201, got %d: %v", createStatus, createOut)
+	}
+	// Kontrak 2026-12-11: saldo tanpa supplier tetap bisa diretur (supplier
+	// dimensi opsional) — posting sukses + move supplier_return tertulis.
+	status, out := grRequest(t, e, http.MethodPost, "/api/v1/supplier-returns/"+id+"/post", nil)
+	if status != http.StatusOK || out["data"].(map[string]any)["status"] != "posted" {
+		t.Fatalf("post expected 200 posted, got %d: %v", status, out)
+	}
+	var qty string
+	if err := e.pool.QueryRow(e.ctx, `
+		SELECT quantity::text FROM inventory.stock_move
+		WHERE ref_type = 'supplier_return' AND ref_id = $1`, id).Scan(&qty); err != nil {
+		t.Fatalf("read move: %v", err)
+	}
+	if qty != "-2.000" {
+		t.Fatalf("move qty = %q, want -2.000", qty)
+	}
+}
+
+// TestSupplierReturnZeroBalanceAllocation — lot dengan saldo kosong (0) di
+// lokasi lain ikut ter-lock (LockAvailableByLot tanpa filter qty): posting
+// tetap sukses dan TIDAK menulis move 0-unit (CHECK quantity <> 0 — bug E2E
+// dev 2026-12-10: retur lot dengan saldo 0.000 tersebar → 500).
+func TestSupplierReturnZeroBalanceAllocation(t *testing.T) {
+	e := grSetup(t, "sretzero", "081234620105")
+	supplierID := grCreateSupplier(t, e, "SUP-SR-5")
+	itemID, _ := grItem(t, e, "SR-ZB-1", nil)
+
+	// Lot satu, dua saldo: lokasi A = 0 (sisa mutasi lama), lokasi B = 3.
+	lotID := uuid.NewString()
+	tx := runtimeTenantTx(t, e.ctx, e.pool, e.companyID, e.merchantID)
+	if _, err := tx.Exec(e.ctx, `
+		INSERT INTO inventory.lot (id, company_id, item_id, batch_no, expiry_date)
+		VALUES ($1, $2, $3, 'RP-ZB-1', now() + interval '300 days')`,
+		lotID, e.companyID, itemID); err != nil {
+		t.Fatalf("seed lot: %v", err)
+	}
+	// Lokasi kedua (selain warehouse default e.locationID) — kind 'room'.
+	var locB string
+	if err := tx.QueryRow(e.ctx, `
+		INSERT INTO core.location (company_id, merchant_id, kind, code, name)
+		VALUES ($1, $2, 'room', 'GDU-ZB', 'Gudang ZB') RETURNING id`,
+		e.companyID, e.merchantID).Scan(&locB); err != nil {
+		t.Fatalf("seed locB: %v", err)
+	}
+	if _, err := tx.Exec(e.ctx, `
+		INSERT INTO inventory.stock_balance
+			(company_id, merchant_id, location_id, item_id, lot_id, source, status, quantity)
+		VALUES ($1, $2, $3, $4, $5, 'purchase', 'available', 0)`,
+		e.companyID, e.merchantID, e.locationID, itemID, lotID); err != nil {
+		t.Fatalf("seed zero balance: %v", err)
+	}
+	if _, err := tx.Exec(e.ctx, `
+		INSERT INTO inventory.stock_balance
+			(company_id, merchant_id, location_id, item_id, lot_id, source, status, quantity)
+		VALUES ($1, $2, $3, $4, $5, 'purchase', 'available', 3)`,
+		e.companyID, e.merchantID, locB, itemID, lotID); err != nil {
+		t.Fatalf("seed real balance: %v", err)
+	}
+	if err := tx.Commit(e.ctx); err != nil {
+		t.Fatalf("commit seed: %v", err)
+	}
+
+	_, _, id := soCreateReturn(t, e, supplierID, itemID, lotID, "2", nil)
+	status, out := grRequest(t, e, http.MethodPost, "/api/v1/supplier-returns/"+id+"/post", nil)
+	if status != http.StatusOK || out["data"].(map[string]any)["status"] != "posted" {
+		t.Fatalf("post expected 200 posted, got %d: %v", status, out)
+	}
+	// HANYA SATU move (−2 dari lokasi B); tidak ada move 0-unit.
+	var moves int
+	if err := e.pool.QueryRow(e.ctx, `
+		SELECT COUNT(*) FROM inventory.stock_move
+		WHERE ref_type = 'supplier_return' AND ref_id = $1`, id).Scan(&moves); err != nil {
+		t.Fatalf("count moves: %v", err)
+	}
+	if moves != 1 {
+		t.Fatalf("moves = %d, want exactly 1 (no zero-qty move)", moves)
 	}
 }
 
