@@ -387,9 +387,24 @@ WHERE d.merchant_id = sqlc.arg('merchant_id')::uuid
         WHERE dl.destruction_id = d.id AND dl.source = sqlc.narg('source')));
 
 -- Paged inter-merchant transfers — legacy filters (company) plus status and
--- q (imt_no).
+-- q (imt_no). Kolom mockup V10b (2026-12-05-gudang-menu-review-shot-v12b):
+-- Asal → Tujuan (nama merchant), Pengirim/Waktu kirim/Diterima (nama user +
+-- sent_at), Item = line_count (cast ::numeric pada agregat).
 -- name: ListInterMerchantTransfersPaged :many
-SELECT t.* FROM inventory.inter_merchant_transfer t
+SELECT t.*,
+       fm.name AS from_merchant_name,
+       tm.name AS to_merchant_name,
+       COALESCE(ps.full_name, us.username, '')::text AS sent_by_name,
+       COALESCE(pr.full_name, ur.username, '')::text AS received_by_name,
+       (SELECT COUNT(*)::int FROM inventory.inter_merchant_transfer_line tl
+        WHERE tl.transfer_id = t.id) AS line_count
+FROM inventory.inter_merchant_transfer t
+JOIN core.merchant fm ON fm.id = t.from_merchant_id
+JOIN core.merchant tm ON tm.id = t.to_merchant_id
+LEFT JOIN core.app_user us ON us.id = t.sent_by
+LEFT JOIN core.person ps ON ps.id = us.person_id
+LEFT JOIN core.app_user ur ON ur.id = t.received_by
+LEFT JOIN core.person pr ON pr.id = ur.person_id
 WHERE t.company_id = sqlc.arg('company_id')::uuid
   AND (sqlc.narg('status')::text IS NULL OR t.status = sqlc.narg('status'))
   AND (sqlc.narg('q')::text IS NULL

@@ -2328,11 +2328,39 @@ func ListInterMerchantTransfersHandler(c *gin.Context) {
 	}
 	data := make([]gin.H, 0, len(rows))
 	for _, t := range rows {
-		data = append(data, interMerchantTransferJSON(t, nil))
+		data = append(data, imtListRowJSON(t))
 	}
 	c.JSON(http.StatusOK, gin.H{"data": data, "meta": gin.H{
 		"limit": limit, "offset": offset, "total": total,
 	}})
+}
+
+// imtListRowJSON renders the paged IMT row (mockup V10b kolom Asal→Tujuan/
+// Pengirim/Waktu kirim/Diterima: nama merchant & user + line_count).
+func imtListRowJSON(t sqlcgen.ListInterMerchantTransfersPagedRow) gin.H {
+	return gin.H{
+		"id":                 t.ID.String(),
+		"company_id":         t.CompanyID.String(),
+		"from_merchant_id":   t.FromMerchantID.String(),
+		"to_merchant_id":     t.ToMerchantID.String(),
+		"from_location_id":   t.FromLocationID.String(),
+		"to_location_id":     t.ToLocationID.String(),
+		"imt_no":             t.ImtNo,
+		"status":             t.Status,
+		"note":               textOrNil(t.Note),
+		"sent_at":            tsOrNil(t.SentAt),
+		"sent_by":            uuidOrNil(t.SentBy),
+		"received_at":        tsOrNil(t.ReceivedAt),
+		"received_by":        uuidOrNil(t.ReceivedBy),
+		"received_on":        dateOrNil(t.ReceivedOn),
+		"created_at":         tsOrNil(t.CreatedAt),
+		"row_version":        t.RowVersion,
+		"from_merchant_name": t.FromMerchantName,
+		"to_merchant_name":   t.ToMerchantName,
+		"sent_by_name":       t.SentByName,
+		"received_by_name":   t.ReceivedByName,
+		"line_count":         t.LineCount,
+	}
 }
 
 // GetInterMerchantTransferHandler godoc
