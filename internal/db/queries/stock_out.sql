@@ -397,7 +397,7 @@ SELECT t.*,
        COALESCE(ps.full_name, us.username, '')::text AS sent_by_name,
        COALESCE(pr.full_name, ur.username, '')::text AS received_by_name,
        (SELECT COUNT(*)::int FROM inventory.inter_merchant_transfer_line tl
-        WHERE tl.transfer_id = t.id) AS line_count
+        WHERE tl.inter_transfer_id = t.id) AS line_count
 FROM inventory.inter_merchant_transfer t
 JOIN core.merchant fm ON fm.id = t.from_merchant_id
 JOIN core.merchant tm ON tm.id = t.to_merchant_id

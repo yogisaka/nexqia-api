@@ -690,6 +690,36 @@ func TestInterMerchantTransferLifecycle(t *testing.T) {
 	if status != http.StatusOK || len(out["data"].([]any)) != 0 {
 		t.Fatalf("in-transit list = %d %v", status, out["data"])
 	}
+
+	// List paged (limit param) — mockup V10b kolom: nama merchant asal/tujuan,
+	// pengirim, line_count. Bug dev 2026-12-11: subquery line_count memakai
+	// kolom `transfer_id` yang tidak ada → 500; tak tertangkap test karena
+	// hanya jalur legacy yang diuji.
+	status, out = grRequest(t, e, http.MethodGet,
+		"/api/v1/merchants/"+e.merchantID+"/inter-merchant-transfers?limit=20&offset=0", nil)
+	if status != http.StatusOK {
+		t.Fatalf("paged list expected 200, got %d: %v", status, out)
+	}
+	rows, _ := out["data"].([]any)
+	var paged map[string]any
+	for _, r := range rows {
+		m := r.(map[string]any)
+		if m["id"] == id {
+			paged = m
+		}
+	}
+	if paged == nil {
+		t.Fatalf("document %s missing from paged list: %v", id, out)
+	}
+	if paged["from_merchant_name"] == "" || paged["to_merchant_name"] == "" {
+		t.Fatalf("paged row missing merchant names: %v", paged)
+	}
+	if paged["line_count"].(float64) != 1 {
+		t.Fatalf("line_count = %v, want 1", paged["line_count"])
+	}
+	if sent := paged["sent_by_name"]; sent == nil || sent == "" {
+		t.Fatalf("sent_by_name empty: %v", paged)
+	}
 }
 
 // TestInterMerchantTransferSerialCrossMerchant — IMT of a track_serial item
