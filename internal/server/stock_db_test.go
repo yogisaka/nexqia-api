@@ -591,10 +591,13 @@ func TestStockDB_Identity(t *testing.T) {
 	savepointExec(t, ctx, txA, "update consignment_usage as app_runtime", "permission denied",
 		"UPDATE inventory.consignment_usage SET base_qty = 99")
 
-	// (f) repack with identical out/in locations is rejected.
-	savepointExec(t, ctx, txA, "repack identical locations", "chk_repack_locations",
-		`INSERT INTO inventory.repack (company_id, merchant_id, out_location_id, in_location_id)
-			VALUES ($1,$2,$3,$3)`, companyID, merchantA, locationID)
+	// (f) repack with identical out/in locations is allowed — migration
+	// 000129 dropped chk_repack_locations (see migration129_db_test.go).
+	if _, err := txA.Exec(ctx, `
+		INSERT INTO inventory.repack (company_id, merchant_id, out_location_id, in_location_id)
+		VALUES ($1,$2,$3,$3)`, companyID, merchantA, locationID); err != nil {
+		t.Fatalf("insert same-location repack must pass: %v", err)
+	}
 
 	if err := txA.Commit(ctx); err != nil {
 		t.Fatalf("commit merchant A rows: %v", err)
