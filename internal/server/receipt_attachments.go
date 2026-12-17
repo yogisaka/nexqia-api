@@ -19,6 +19,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/yogisaka/nexqia-api/internal/db/sqlcgen"
 	"github.com/yogisaka/nexqia-api/internal/storage"
@@ -81,6 +82,103 @@ func receiptAttachmentJSON(m sqlcgen.ListGoodsReceiptAttachmentsRow) gin.H {
 	}
 }
 
+// storeUploadedAttachment is the shared upload core for attachment endpoints:
+// multipart "file" → sniff MIME (pdf/jpeg/png/webp), 5 MB cap, sha256 object
+// key `merchant/<id>/<checksum>`, dedup via checksum, core.media + core.media
+// link — urutan & aturan persis pola upload GR lama (persiapan lampiran
+// generik, plan inventory-dokumen-bukti Task 5). merchantID datang dari
+// PEMANGGIL (baris owner, pola `r.MerchantID`) — bukan auth context, karena
+// token impersonasi/company-only tidak punya klaim merchant sah.
+//
+// Respons ditulis langsung di sini (400 INVALID_FILE / 500 internal); hasil
+// (nil, nil) berarti sudah direspons — pemanggil berhenti tanpa menulis ulang.
+func storeUploadedAttachment(c *gin.Context, merchantID pgtype.UUID, ownerTable string, ownerID pgtype.UUID, purpose string, createdBy pgtype.UUID) (*sqlcgen.CoreMediaLink, error) {
+	store, err := goodsReceiptObjectStore()
+	if err != nil {
+		respondInternalError(c, err)
+		return nil, err
+	}
+	ctx := c.Request.Context()
+	fh, err := c.FormFile("file")
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "INVALID_FILE"})
+		return nil, nil
+	}
+	f, err := fh.Open()
+	if err != nil {
+		respondInternalError(c, err)
+		return nil, err
+	}
+	defer f.Close()
+	// Capped read: an over-limit upload never reaches storage.
+	buf, err := io.ReadAll(io.LimitReader(f, maxReceiptDocBytes+1))
+	if err != nil {
+		respondInternalError(c, err)
+		return nil, err
+	}
+	if int64(len(buf)) > maxReceiptDocBytes {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "INVALID_FILE"})
+		return nil, nil
+	}
+	mimeType := http.DetectContentType(buf)
+	if !receiptDocMimes[mimeType] {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "INVALID_FILE"})
+		return nil, nil
+	}
+	sum := sha256.Sum256(buf)
+	checksum := hex.EncodeToString(sum[:])
+	key := "merchant/" + merchantID.String() + "/" + checksum
+
+	// K12 step 4: drop the orphaned object when the tx rolls back.
+	putKey := ""
+	defer func() {
+		if putKey != "" && (c.IsAborted() || c.Writer.Status() >= http.StatusBadRequest) {
+			_ = store.Delete(context.WithoutCancel(ctx), putKey)
+		}
+	}()
+	q := sqlcgen.New(TxFromContext(c))
+	media, err := q.GetMediaByChecksum(ctx, sqlcgen.GetMediaByChecksumParams{
+		MerchantID: merchantID, ChecksumSha256: checksum,
+	})
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		if _, _, err := store.Put(ctx, key, bytes.NewReader(buf), mimeType); err != nil {
+			respondInternalError(c, err)
+			return nil, err
+		}
+		putKey = key
+		media, err = q.CreateMedia(ctx, sqlcgen.CreateMediaParams{
+			CompanyID: AuthCompanyID(c), MerchantID: merchantID,
+			StorageProvider: "s3_cdn", StorageKey: key,
+			OriginalFilename: fh.Filename, MimeType: mimeType,
+			SizeBytes: int64(len(buf)), ChecksumSha256: checksum,
+			UploadedBy: createdBy,
+		})
+		if err != nil {
+			respondInternalError(c, err)
+			return nil, err
+		}
+		if media, err = q.UpdateMediaStatus(ctx, sqlcgen.UpdateMediaStatusParams{
+			ID: media.ID, Status: "ready", VirusScanStatus: "pending",
+		}); err != nil {
+			respondInternalError(c, err)
+			return nil, err
+		}
+	case err != nil:
+		respondInternalError(c, err)
+		return nil, err
+	}
+	link, err := q.CreateMediaLink(ctx, sqlcgen.CreateMediaLinkParams{
+		MediaID: media.ID, OwnerTable: ownerTable, OwnerID: ownerID,
+		Purpose: purpose, CreatedBy: createdBy,
+	})
+	if err != nil {
+		respondInternalError(c, err)
+		return nil, err
+	}
+	return &link, nil
+}
+
 // UploadGoodsReceiptAttachmentHandler godoc
 // @Summary Upload a receipt document (multipart file, ≤5 MB, pdf/jpeg/png/webp)
 // @Tags inventory
@@ -99,100 +197,24 @@ func UploadGoodsReceiptAttachmentHandler(c *gin.Context) {
 	if !ok {
 		return
 	}
-	store, err := goodsReceiptObjectStore()
-	if err != nil {
-		respondInternalError(c, err)
-		return
-	}
-	ctx := c.Request.Context()
-	fh, err := c.FormFile("file")
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "INVALID_FILE"})
-		return
-	}
-	f, err := fh.Open()
-	if err != nil {
-		respondInternalError(c, err)
-		return
-	}
-	defer f.Close()
-	// Capped read: an over-limit upload never reaches storage.
-	buf, err := io.ReadAll(io.LimitReader(f, maxReceiptDocBytes+1))
-	if err != nil {
-		respondInternalError(c, err)
-		return
-	}
-	if int64(len(buf)) > maxReceiptDocBytes {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "INVALID_FILE"})
-		return
-	}
-	mimeType := http.DetectContentType(buf)
-	if !receiptDocMimes[mimeType] {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "INVALID_FILE"})
-		return
-	}
-	sum := sha256.Sum256(buf)
-	checksum := hex.EncodeToString(sum[:])
-	key := "merchant/" + r.MerchantID.String() + "/" + checksum
-
-	// K12 step 4: drop the orphaned object when the tx rolls back.
-	putKey := ""
-	defer func() {
-		if putKey != "" && (c.IsAborted() || c.Writer.Status() >= http.StatusBadRequest) {
-			_ = store.Delete(context.WithoutCancel(ctx), putKey)
-		}
-	}()
-	media, err := q.GetMediaByChecksum(ctx, sqlcgen.GetMediaByChecksumParams{
-		MerchantID: r.MerchantID, ChecksumSha256: checksum,
-	})
-	switch {
-	case errors.Is(err, pgx.ErrNoRows):
-		if _, _, err := store.Put(ctx, key, bytes.NewReader(buf), mimeType); err != nil {
-			respondInternalError(c, err)
-			return
-		}
-		putKey = key
-		media, err = q.CreateMedia(ctx, sqlcgen.CreateMediaParams{
-			CompanyID: AuthCompanyID(c), MerchantID: r.MerchantID,
-			StorageProvider: "s3_cdn", StorageKey: key,
-			OriginalFilename: fh.Filename, MimeType: mimeType,
-			SizeBytes: int64(len(buf)), ChecksumSha256: checksum,
-			UploadedBy: AuthUserID(c),
-		})
-		if err != nil {
-			respondInternalError(c, err)
-			return
-		}
-		if media, err = q.UpdateMediaStatus(ctx, sqlcgen.UpdateMediaStatusParams{
-			ID: media.ID, Status: "ready", VirusScanStatus: "pending",
-		}); err != nil {
-			respondInternalError(c, err)
-			return
-		}
-	case err != nil:
-		respondInternalError(c, err)
-		return
-	}
-	if _, err := q.CreateMediaLink(ctx, sqlcgen.CreateMediaLinkParams{
-		MediaID: media.ID, OwnerTable: "goods_receipt", OwnerID: r.ID,
-		Purpose: "receipt_doc", CreatedBy: AuthUserID(c),
-	}); err != nil {
-		respondInternalError(c, err)
+	link, err := storeUploadedAttachment(c, r.MerchantID, "goods_receipt", r.ID, "receipt_doc", AuthUserID(c))
+	if err != nil || link == nil {
 		return
 	}
 	// Re-read through the list query so the response uses the same shape.
+	ctx := c.Request.Context()
 	rows, err := q.ListGoodsReceiptAttachments(ctx, r.ID)
 	if err != nil {
 		respondInternalError(c, err)
 		return
 	}
 	for _, m := range rows {
-		if m.MediaID == media.ID {
+		if m.MediaID == link.MediaID {
 			c.JSON(http.StatusCreated, gin.H{"data": receiptAttachmentJSON(m), "meta": gin.H{}})
 			return
 		}
 	}
-	c.JSON(http.StatusCreated, gin.H{"data": gin.H{"media_id": media.ID.String()}, "meta": gin.H{}})
+	c.JSON(http.StatusCreated, gin.H{"data": gin.H{"media_id": link.MediaID.String()}, "meta": gin.H{}})
 }
 
 // ListGoodsReceiptAttachmentsHandler godoc
