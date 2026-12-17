@@ -1037,3 +1037,180 @@ func TestOutboundDailyNumbers(t *testing.T) {
 		t.Fatalf("imt numbers = %s, %s", no5, no6)
 	}
 }
+
+// TestInterMerchantTransferShippingFields @AC-1..7 — field pengiriman IMT
+// (000134, spec §T D-E/D-F): (a) create carrier_name/to_address; (b) default
+// alamat dari master merchant; (c) gate cold-chain dispatch_temp_c;
+// (d) PATCH shipping draft/sent; (e) PATCH setelah receive → 409;
+// (f) suhu 51 / "panas" → 400 INVALID_PARAM; (g) sent_by_name detail.
+func TestInterMerchantTransferShippingFields(t *testing.T) {
+	ctx := context.Background()
+	e, merchantB, locB, itemID, lotID, cookie := soIMTSeed(t, "shipf", "081234620120")
+	tokenB := soTokenFor(t, e, cookie, merchantB)
+	// Test ini menembak >20 request dalam satu menit — naikkan limit rate
+	// (pola daily_numbering_test dnNewEnv).
+	cfg := testConfig()
+	cfg.RateLimitAPITokensPerMinute = 6000
+	cfg.RateLimitAPIBurst = 1000
+	e.router = server.NewRouter(e.pool, newTestRedisClient(t, ctx), cfg)
+
+	createIMT := func(body map[string]any) (int, map[string]any) {
+		return grRequest(t, e, http.MethodPost,
+			"/api/v1/merchants/"+e.merchantID+"/inter-merchant-transfers", body)
+	}
+	imtBody := func(item, lot string, extra map[string]any) map[string]any {
+		b := map[string]any{
+			"to_merchant_id": merchantB, "from_location_id": e.locationID, "to_location_id": locB,
+			"lines": []map[string]any{{
+				"item_id": item, "lot_id": lot, "source": "purchase",
+				"status": "available", "base_qty": "1",
+			}},
+		}
+		for k, v := range extra {
+			b[k] = v
+		}
+		return b
+	}
+	getDetail := func(id string) map[string]any {
+		st, out := grRequest(t, e, http.MethodGet, "/api/v1/inter-merchant-transfers/"+id, nil)
+		if st != http.StatusOK {
+			t.Fatalf("get detail expected 200, got %d: %v", st, out)
+		}
+		return out["data"].(map[string]any)
+	}
+
+	// @AC-1 (a): create dengan carrier_name + to_address → detail memuat nilai itu.
+	status, out := createIMT(imtBody(itemID, lotID, map[string]any{
+		"carrier_name": "Kurir Jaya", "to_address": "Jl. Tujuan 1",
+	}))
+	if status != http.StatusCreated {
+		t.Fatalf("create with shipping fields expected 201, got %d: %v", status, out)
+	}
+	doc := out["data"].(map[string]any)
+	if doc["carrier_name"] != "Kurir Jaya" || doc["to_address"] != "Jl. Tujuan 1" {
+		t.Fatalf("shipping fields not echoed: %v", doc)
+	}
+
+	// @AC-2 (b): create tanpa alamat → from_/to_address dari master merchant
+	// asal & tujuan (seed alamat lewat core.merchant).
+	addrA, phoneA := "Jl. Asal 10", "081234620120"
+	addrB, phoneB := "Jl. Cabang 20", "081234620220"
+	tx := runtimeTenantTx(t, ctx, e.pool, e.companyID, e.merchantID)
+	if _, err := tx.Exec(ctx, `UPDATE core.merchant SET address = $1, phone = $2 WHERE id = $3`,
+		addrA, phoneA, mustParseUUID(t, e.merchantID)); err != nil {
+		t.Fatalf("seed merchant A address: %v", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("commit merchant A: %v", err)
+	}
+	tx = runtimeTenantTx(t, ctx, e.pool, e.companyID, merchantB)
+	if _, err := tx.Exec(ctx, `UPDATE core.merchant SET address = $1, phone = $2 WHERE id = $3`,
+		addrB, phoneB, mustParseUUID(t, merchantB)); err != nil {
+		t.Fatalf("seed merchant B address: %v", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("commit merchant B: %v", err)
+	}
+	status, out = createIMT(imtBody(itemID, lotID, nil))
+	if status != http.StatusCreated {
+		t.Fatalf("create without addresses expected 201, got %d: %v", status, out)
+	}
+	doc = out["data"].(map[string]any)
+	if doc["from_address"] != addrA || doc["from_phone"] != phoneA {
+		t.Fatalf("from address/phone = %v/%v, want %s/%s", doc["from_address"], doc["from_phone"], addrA, phoneA)
+	}
+	if doc["to_address"] != addrB || doc["to_phone"] != phoneB {
+		t.Fatalf("to address/phone = %v/%v, want %s/%s", doc["to_address"], doc["to_phone"], addrB, phoneB)
+	}
+
+	// Barang cold-chain + lot untuk (c)/(d)/(e).
+	coldItemID, coldUnit := grItem(t, e, "SR-IMT-COLD", map[string]any{"storage_temp": "cold"})
+	supplierID := grCreateSupplier(t, e, "SUP-IMT-COLD")
+	receipt := grPostAndAssert(t, e, grDraftBody(e, supplierID, coldItemID, coldUnit, nil))
+	coldLotID := receipt["lines"].([]any)[0].(map[string]any)["lot_id"].(string)
+
+	// @AC-3 (c) positif: cold item + dispatch_temp_c 4 → 201, detail 4 dan
+	// has_cold_chain true.
+	status, out = createIMT(imtBody(coldItemID, coldLotID, map[string]any{"dispatch_temp_c": 4}))
+	if status != http.StatusCreated {
+		t.Fatalf("cold create with dispatch_temp_c expected 201, got %d: %v", status, out)
+	}
+	doc = out["data"].(map[string]any)
+	if doc["dispatch_temp_c"] != float64(4) {
+		t.Fatalf("dispatch_temp_c = %v, want 4", doc["dispatch_temp_c"])
+	}
+	if doc["has_cold_chain"] != true {
+		t.Fatalf("has_cold_chain = %v, want true", doc["has_cold_chain"])
+	}
+	coldID := doc["id"].(string)
+
+	// @AC-3 (c) negatif: room item + dispatch_temp_c → 400 INVALID_PARAM.
+	status, out = createIMT(imtBody(itemID, lotID, map[string]any{"dispatch_temp_c": 4}))
+	if status != http.StatusBadRequest || grErr(out) != "INVALID_PARAM" {
+		t.Fatalf("room item with dispatch_temp_c expected 400 INVALID_PARAM, got %d: %v", status, out)
+	}
+
+	// @AC-6 (f): di luar rentang (51) dan bukan angka ("panas") → 400.
+	status, out = createIMT(imtBody(coldItemID, coldLotID, map[string]any{"dispatch_temp_c": 51}))
+	if status != http.StatusBadRequest || grErr(out) != "INVALID_PARAM" {
+		t.Fatalf("dispatch_temp_c 51 expected 400 INVALID_PARAM, got %d: %v", status, out)
+	}
+	status, out = createIMT(imtBody(coldItemID, coldLotID, map[string]any{"dispatch_temp_c": "panas"}))
+	if status != http.StatusBadRequest || grErr(out) != "INVALID_PARAM" {
+		t.Fatalf(`dispatch_temp_c "panas" expected 400 INVALID_PARAM, got %d: %v`, status, out)
+	}
+
+	// @AC-4 (d): PATCH shipping saat draft → 200 (termasuk dispatch_temp_c).
+	status, out = grRequest(t, e, http.MethodPatch,
+		"/api/v1/inter-merchant-transfers/"+coldID+"/shipping",
+		map[string]any{"dispatch_temp_c": 6, "carrier_name": "Kurir Dua"})
+	if status != http.StatusOK {
+		t.Fatalf("patch shipping draft expected 200, got %d: %v", status, out)
+	}
+	doc = getDetail(coldID)
+	if doc["dispatch_temp_c"] != float64(6) || doc["carrier_name"] != "Kurir Dua" {
+		t.Fatalf("draft patch not persisted: %v", doc)
+	}
+
+	// Kirim draf.
+	status, out = grRequest(t, e, http.MethodPost, "/api/v1/inter-merchant-transfers/"+coldID+"/send", nil)
+	if status != http.StatusOK {
+		t.Fatalf("send expected 200, got %d: %v", status, out)
+	}
+	// @AC-4 (d): PATCH saat sent → 200 + nilai baru di detail.
+	status, out = grRequest(t, e, http.MethodPatch,
+		"/api/v1/inter-merchant-transfers/"+coldID+"/shipping",
+		map[string]any{"dispatch_temp_c": 8, "to_phone": phoneB})
+	if status != http.StatusOK {
+		t.Fatalf("patch shipping sent expected 200, got %d: %v", status, out)
+	}
+	doc = getDetail(coldID)
+	if doc["dispatch_temp_c"] != float64(8) {
+		t.Fatalf("sent patch dispatch_temp_c = %v, want 8", doc["dispatch_temp_c"])
+	}
+
+	// @AC-5 (e): setelah receive → PATCH → 409 invalid_transition.
+	status, out = soRequestAs(t, e, tokenB, merchantB, http.MethodPost,
+		"/api/v1/inter-merchant-transfers/"+coldID+"/receive", nil)
+	if status != http.StatusOK {
+		t.Fatalf("receive expected 200, got %d: %v", status, out)
+	}
+	status, out = grRequest(t, e, http.MethodPatch,
+		"/api/v1/inter-merchant-transfers/"+coldID+"/shipping",
+		map[string]any{"carrier_name": "Kurir Telat"})
+	if status != http.StatusConflict || grErr(out) != "invalid_transition" {
+		t.Fatalf("patch after receive expected 409 invalid_transition, got %d: %v", status, out)
+	}
+
+	// @AC-7 (g): detail sent_by_name terisi nama lengkap pembuat kirim.
+	if doc["sent_by_name"] == nil || doc["sent_by_name"] == "" {
+		t.Fatalf("sent_by_name empty: %v", doc)
+	}
+	// Detail baris memuat kolom barang (D-F): item_name/batch_no/unit_name.
+	lines := doc["lines"].([]any)
+	line0 := lines[0].(map[string]any)
+	if line0["item_name"] == nil || line0["batch_no"] == nil || line0["unit_name"] == nil ||
+		line0["storage_temp"] != "cold" {
+		t.Fatalf("line detail incomplete: %v", line0)
+	}
+}

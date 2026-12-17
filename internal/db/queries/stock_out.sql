@@ -199,12 +199,21 @@ ORDER BY l.created_at, l.id;
 
 -- Draf IMT (000130): sent_by diisi saat kirim (MarkInterMerchantTransferSent),
 -- bukan saat create. to_location_id opsional (000133): penerima menentukan
--- lokasi masuk saat POST /receive.
+-- lokasi masuk saat POST /receive. Kolom kurir/resi/suhu/alamat (000134,
+-- spec §T D-D): handler mengirim narg — NULL = kosong.
 -- name: InsertInterMerchantTransfer :one
 INSERT INTO inventory.inter_merchant_transfer (
     company_id, from_merchant_id, to_merchant_id, from_location_id,
-    to_location_id, imt_no, note, created_by
-) VALUES ($1, $2, $3, $4, COALESCE(sqlc.narg('to_location_id')::uuid, NULL), $5, $6, $7)
+    to_location_id, imt_no, note, created_by,
+    carrier_name, carrier_ref, dispatch_temp_c,
+    from_address, from_phone, to_address, to_phone
+) VALUES (
+    $1, $2, $3, $4, COALESCE(sqlc.narg('to_location_id')::uuid, NULL), $5, $6, $7,
+    sqlc.narg('carrier_name')::text, sqlc.narg('carrier_ref')::text,
+    sqlc.narg('dispatch_temp_c')::numeric(4,1),
+    sqlc.narg('from_address')::text, sqlc.narg('from_phone')::text,
+    sqlc.narg('to_address')::text, sqlc.narg('to_phone')::text
+)
 RETURNING *;
 
 -- name: GetInterMerchantTransferByID :one
@@ -238,13 +247,79 @@ UPDATE inventory.inter_merchant_transfer SET
 WHERE id = sqlc.arg('transfer_id')::uuid AND status = 'sent'
 RETURNING *;
 
+-- Kolom pengiriman (000134): body send opsional — narg NULL = pertahankan
+-- nilai lama (COALESCE), terisi = timpa.
 -- name: MarkInterMerchantTransferSent :one
 UPDATE inventory.inter_merchant_transfer SET
     status = 'sent', sent_at = now(),
     sent_by = sqlc.arg('sent_by')::uuid,
-    updated_by = sqlc.arg('sent_by')::uuid
+    updated_by = sqlc.arg('sent_by')::uuid,
+    carrier_name   = COALESCE(sqlc.narg('carrier_name')::text, carrier_name),
+    carrier_ref    = COALESCE(sqlc.narg('carrier_ref')::text, carrier_ref),
+    dispatch_temp_c = COALESCE(sqlc.narg('dispatch_temp_c')::numeric(4,1), dispatch_temp_c),
+    from_address   = COALESCE(sqlc.narg('from_address')::text, from_address),
+    from_phone     = COALESCE(sqlc.narg('from_phone')::text, from_phone),
+    to_address     = COALESCE(sqlc.narg('to_address')::text, to_address),
+    to_phone       = COALESCE(sqlc.narg('to_phone')::text, to_phone)
 WHERE id = sqlc.arg('transfer_id')::uuid AND status = 'draft'
 RETURNING *;
+
+-- E2 PATCH /inter-merchant-transfers/:id/shipping (000134): field pengiriman
+-- diizinkan pada status draft ATAU sent (selain itu handler → 409). Nilai
+-- narg NULL = pertahankan.
+-- name: UpdateInterMerchantTransferShipping :one
+UPDATE inventory.inter_merchant_transfer SET
+    carrier_name   = COALESCE(sqlc.narg('carrier_name')::text, carrier_name),
+    carrier_ref    = COALESCE(sqlc.narg('carrier_ref')::text, carrier_ref),
+    dispatch_temp_c = COALESCE(sqlc.narg('dispatch_temp_c')::numeric(4,1), dispatch_temp_c),
+    from_address   = COALESCE(sqlc.narg('from_address')::text, from_address),
+    from_phone     = COALESCE(sqlc.narg('from_phone')::text, from_phone),
+    to_address     = COALESCE(sqlc.narg('to_address')::text, to_address),
+    to_phone       = COALESCE(sqlc.narg('to_phone')::text, to_phone),
+    updated_by = sqlc.arg('updated_by')::uuid
+WHERE id = sqlc.arg('transfer_id')::uuid AND status IN ('draft', 'sent')
+RETURNING *;
+
+-- dispatch_temp_c hanya sah bila ada baris cold-chain (storage_temp <> 'room',
+-- spec §T D-E E1): EXISTS di sisi SQL agar handler tidak query per baris.
+-- name: InterMerchantTransferHasColdChain :one
+SELECT EXISTS(
+    SELECT 1
+    FROM inventory.inter_merchant_transfer_line l
+    JOIN inventory.item i ON i.id = l.item_id
+    WHERE l.inter_transfer_id = sqlc.arg('transfer_id')::uuid
+      AND i.storage_temp <> 'room'
+)::bool AS has_cold_chain;
+
+-- Nama lengkap pembuat kirim (D-F): COALESCE(person.full_name, username),
+-- pola GetGoodsReceiptCompliance stock.sql.
+-- name: GetUserFullName :one
+SELECT COALESCE(p.full_name, u.username, '')::text AS full_name
+FROM core.app_user u
+LEFT JOIN core.person p ON p.id = u.person_id
+WHERE u.id = sqlc.arg('user_id')::uuid;
+
+-- Jumlah lampiran dokumen IMT (D-F; core.media_link — 0 sebelum plan-02 Task 6).
+-- name: CountInterMerchantTransferAttachments :one
+SELECT count(*)::bigint FROM core.media_link
+WHERE owner_table = 'inter_merchant_transfer'
+  AND owner_id = sqlc.arg('owner_id')::uuid
+  AND purpose = 'document'
+  AND deleted_at IS NULL;
+
+-- Detail per baris untuk DETAIL IMT (D-F): nama barang, bets, ED, satuan
+-- dasar, kelas & penyimpanan (join inventory.item/lot/unit).
+-- name: ListInterMerchantTransferLineDetails :many
+SELECT l.id, l.base_qty, l.serial_nos,
+       i.name AS item_name, i.drug_class, i.storage_temp,
+       lot.batch_no, lot.expiry_date,
+       u.name AS unit_name
+FROM inventory.inter_merchant_transfer_line l
+JOIN inventory.item i ON i.id = l.item_id
+JOIN inventory.lot lot ON lot.id = l.lot_id
+LEFT JOIN inventory.unit u ON u.id = i.base_unit_id
+WHERE l.inter_transfer_id = sqlc.arg('transfer_id')::uuid
+ORDER BY l.created_at, l.id;
 
 -- name: DeleteInterMerchantTransferDraft :execrows
 DELETE FROM inventory.inter_merchant_transfer

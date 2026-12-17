@@ -13,8 +13,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"math/big"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -55,6 +57,8 @@ func RegisterStockOutRoutes(rg *gin.RouterGroup) {
 	rg.GET("/merchants/:id/inter-merchant-transfers", ListInterMerchantTransfersHandler)
 	rg.GET("/inter-merchant-transfers/:id", GetInterMerchantTransferHandler)
 	rg.POST("/inter-merchant-transfers/:id/send", SendInterMerchantTransferHandler)
+	rg.PATCH("/inter-merchant-transfers/:id/shipping",
+		AccessLog("inter_merchant_transfer", "shipping-update", ":id"), UpdateInterMerchantTransferShippingHandler)
 	rg.POST("/inter-merchant-transfers/:id/receive", ReceiveInterMerchantTransferHandler)
 	rg.POST("/inter-merchant-transfers/:id/cancel", CancelInterMerchantTransferHandler)
 	rg.DELETE("/inter-merchant-transfers/:id",
@@ -1830,8 +1834,8 @@ func VoidDestructionHandler(c *gin.Context) {
 
 // §5.2 #4 inter-merchant transfers.
 
-func interMerchantTransferLineJSON(l sqlcgen.InventoryInterMerchantTransferLine) gin.H {
-	return gin.H{
+func interMerchantTransferLineJSON(l sqlcgen.InventoryInterMerchantTransferLine, enr *imtEnrichment) gin.H {
+	out := gin.H{
 		"id":        l.ID.String(),
 		"item_id":   l.ItemID.String(),
 		"lot_id":    l.LotID.String(),
@@ -1839,10 +1843,92 @@ func interMerchantTransferLineJSON(l sqlcgen.InventoryInterMerchantTransferLine)
 		"status":    l.Status,
 		"base_qty":  numericExact(l.BaseQty),
 		"unit_cost": numericExact(l.UnitCost),
+		"serial_ids": json.RawMessage([]byte(func() string {
+			if len(l.SerialNos) == 0 {
+				return "[]"
+			}
+			return string(l.SerialNos)
+		}())),
 	}
+	if enr != nil {
+		if d, ok := enr.lineDetails[l.ID.String()]; ok {
+			out["item_name"] = d.ItemName
+			out["batch_no"] = d.BatchNo
+			out["expiry_date"] = dateOrNil(d.ExpiryDate)
+			out["unit_name"] = textOrNil(d.UnitName)
+			out["drug_class"] = textOrNil(d.DrugClass)
+			out["storage_temp"] = d.StorageTemp
+		}
+	}
+	return out
 }
 
-func interMerchantTransferJSON(t sqlcgen.InventoryInterMerchantTransfer, lines []sqlcgen.InventoryInterMerchantTransferLine) gin.H {
+// imtEnrichment — data turunan DETAIL IMT (spec §T D-F): nama/lisensi
+// pengirim, jumlah lampiran, cold-chain dan detail per baris. Legacy list IMT
+// memakai enrichment yang sama (additive) tanpa detail baris.
+type imtEnrichment struct {
+	sentByName      any
+	sentByLicense   any
+	attachmentCount int64
+	hasColdChain    bool
+	lineDetails     map[string]sqlcgen.ListInterMerchantTransferLineDetailsRow
+}
+
+// loadIMTEnrichment queries the derived detail data of one transfer (N+1 pada
+// list disengaja — pola compliance GR). wantLineDetails=false melewatkan query
+// detail baris (legacy list tanpa lines[]).
+func loadIMTEnrichment(ctx context.Context, q *sqlcgen.Queries, t sqlcgen.InventoryInterMerchantTransfer, wantLineDetails bool) (*imtEnrichment, error) {
+	enr := &imtEnrichment{sentByName: nil, sentByLicense: nil}
+	if t.SentBy.Valid {
+		name, err := q.GetUserFullName(ctx, t.SentBy)
+		if err != nil {
+			return nil, err
+		}
+		enr.sentByName = name
+		sipa, err := q.GetActiveSipaByUser(ctx, t.SentBy)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return nil, err
+		}
+		if err == nil {
+			enr.sentByLicense = sipa.LicenseNumber
+		}
+	}
+	count, err := q.CountInterMerchantTransferAttachments(ctx, t.ID)
+	if err != nil {
+		return nil, err
+	}
+	enr.attachmentCount = count
+	cold, err := q.InterMerchantTransferHasColdChain(ctx, t.ID)
+	if err != nil {
+		return nil, err
+	}
+	enr.hasColdChain = cold
+	if wantLineDetails {
+		rows, err := q.ListInterMerchantTransferLineDetails(ctx, t.ID)
+		if err != nil {
+			return nil, err
+		}
+		enr.lineDetails = make(map[string]sqlcgen.ListInterMerchantTransferLineDetailsRow, len(rows))
+		for _, d := range rows {
+			enr.lineDetails[d.ID.String()] = d
+		}
+	}
+	return enr, nil
+}
+
+// numericTempRounded renders a numeric(4,1) temperature as JSON number|null.
+func numericTempRounded(n pgtype.Numeric) any {
+	if !n.Valid {
+		return nil
+	}
+	f, err := n.Float64Value()
+	if err != nil {
+		return nil
+	}
+	return f.Float64
+}
+
+func interMerchantTransferJSON(t sqlcgen.InventoryInterMerchantTransfer, lines []sqlcgen.InventoryInterMerchantTransferLine, enr *imtEnrichment) gin.H {
 	out := gin.H{
 		"id":               t.ID.String(),
 		"company_id":       t.CompanyID.String(),
@@ -1860,11 +1946,26 @@ func interMerchantTransferJSON(t sqlcgen.InventoryInterMerchantTransfer, lines [
 		"received_on":      dateOrNil(t.ReceivedOn),
 		"created_at":       tsOrNil(t.CreatedAt),
 		"row_version":      t.RowVersion,
+		// Kolom pengiriman (000134, spec §T D-F) — string|null / number|null.
+		"carrier_name":    textOrNil(t.CarrierName),
+		"carrier_ref":     textOrNil(t.CarrierRef),
+		"dispatch_temp_c": numericTempRounded(t.DispatchTempC),
+		"receive_temp_c":  numericTempRounded(t.ReceiveTempC),
+		"from_address":    textOrNil(t.FromAddress),
+		"from_phone":      textOrNil(t.FromPhone),
+		"to_address":      textOrNil(t.ToAddress),
+		"to_phone":        textOrNil(t.ToPhone),
+	}
+	if enr != nil {
+		out["sent_by_name"] = enr.sentByName
+		out["sent_by_license"] = enr.sentByLicense
+		out["attachment_count"] = enr.attachmentCount
+		out["has_cold_chain"] = enr.hasColdChain
 	}
 	if lines != nil {
 		rendered := make([]gin.H, 0, len(lines))
 		for _, l := range lines {
-			rendered = append(rendered, interMerchantTransferLineJSON(l))
+			rendered = append(rendered, interMerchantTransferLineJSON(l, enr))
 		}
 		out["lines"] = rendered
 	}
@@ -1882,6 +1983,75 @@ type interMerchantTransferLineRequest struct {
 	SerialIDs []string `json:"serial_ids"`
 }
 
+// errInvalidParam — kode kontrak R-06 (suhu bukan angka / di luar rentang)
+// dipetakan handler ke 400 {"error":"INVALID_PARAM"}.
+var errInvalidParam = errors.New("INVALID_PARAM")
+
+// parseTempC (spec §T D-E): raw kosong/null → nil (tidak diisi); bukan angka
+// JSON — termasuk JSON string seperti "panas" — → errInvalidParam (R-06).
+// Rentang −50…50 dicek pemanggil SETELAH parse sukses (CHECK kolom 000134).
+func parseTempC(raw json.RawMessage) (*float64, error) {
+	s := strings.TrimSpace(string(raw))
+	if s == "" || s == "null" {
+		return nil, nil
+	}
+	var n json.Number
+	if err := json.Unmarshal(raw, &n); err != nil {
+		return nil, errInvalidParam
+	}
+	v, err := strconv.ParseFloat(n.String(), 64)
+	if err != nil {
+		return nil, errInvalidParam
+	}
+	return &v, nil
+}
+
+// resolveDispatchTempC parses the body dispatch_temp_c and enforces the
+// cold-chain + range rules (400 INVALID_PARAM when violated, response written).
+func resolveDispatchTempC(c *gin.Context, raw json.RawMessage, hasColdChain bool) (*float64, bool) {
+	v, err := parseTempC(raw)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "INVALID_PARAM"})
+		return nil, false
+	}
+	if v == nil {
+		return nil, true
+	}
+	if !hasColdChain || *v < -50 || *v > 50 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "INVALID_PARAM"})
+		return nil, false
+	}
+	return v, true
+}
+
+// numericFromTempC packs a one-decimal temperature into numeric(4,1).
+func numericFromTempC(v float64) pgtype.Numeric {
+	return pgtype.Numeric{Int: big.NewInt(int64(math.Round(v * 10))), Valid: true, Exp: -1}
+}
+
+// imtAddressOrMerchantText: field body kosong (nil atau blank) → salin dari
+// master merchant (alamat/telepon 000134 §R R-00a).
+func imtAddressOrMerchantText(v *string, merchant pgtype.Text) pgtype.Text {
+	if v != nil && strings.TrimSpace(*v) != "" {
+		return pgText(*v)
+	}
+	return merchant
+}
+
+// imtShipmentFields — field pengiriman opsional (spec §T D-E E1/E2): nil =
+// pertahankan nilai lama (send/PATCH), terisi = timpa. DispatchTempC mentah —
+// diurai parseTempC. Constraint panjang: carrier_name 200, carrier_ref 120
+// (resi/awb — lebih ketat dari E1 200), alamat 200, telepon 40.
+type imtShipmentFields struct {
+	CarrierName   *string         `json:"carrier_name" binding:"omitempty,max=200"`
+	CarrierRef    *string         `json:"carrier_ref" binding:"omitempty,max=120"`
+	DispatchTempC json.RawMessage `json:"dispatch_temp_c"`
+	FromAddress   *string         `json:"from_address" binding:"omitempty,max=200"`
+	FromPhone     *string         `json:"from_phone" binding:"omitempty,max=40"`
+	ToAddress     *string         `json:"to_address" binding:"omitempty,max=200"`
+	ToPhone       *string         `json:"to_phone" binding:"omitempty,max=40"`
+}
+
 type interMerchantTransferRequest struct {
 	ToMerchantID   string `json:"to_merchant_id" binding:"required"`
 	FromLocationID string `json:"from_location_id" binding:"required"`
@@ -1889,6 +2059,8 @@ type interMerchantTransferRequest struct {
 	ToLocationID string                             `json:"to_location_id"`
 	Note         string                             `json:"note"`
 	Lines        []interMerchantTransferLineRequest `json:"lines" binding:"required,min=1,dive"`
+	// Field pengiriman opsional (000134, spec §T D-E E1).
+	imtShipmentFields
 }
 
 // parseIMTLines validates the send lines (source/status follow the migration
@@ -1998,6 +2170,13 @@ func CreateInterMerchantTransferHandler(c *gin.Context) {
 		respondInternalError(c, err)
 		return
 	}
+	// Master merchant asal (000134 R-00a): sumber default alamat/telepon
+	// from_ saat body create tidak membawanya.
+	fromMerchant, err := q.GetMerchantByID(c.Request.Context(), fromMerchantID)
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
 	fromLocationID, okFL := parseUUID(req.FromLocationID)
 	if !okFL {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid location_id"})
@@ -2041,12 +2220,16 @@ func CreateInterMerchantTransferHandler(c *gin.Context) {
 	// bentuknya, disimpan di baris draf, lalu dipindahkan saat kirim
 	// (SendInterMerchantTransferHandler).
 	serialNos := make([][]string, len(lines))
+	// Cache per item_id — jangan query ganda (kontrak Task 3 (2)(i)); cold
+	// chain = ada baris item dengan storage_temp <> 'room'.
+	itemCache := make(map[string]sqlcgen.InventoryItem, len(lines))
 	for i, l := range lines {
 		item, err := q.GetInventoryItemByID(c.Request.Context(), l.ItemID)
 		if err != nil {
 			respondInternalError(c, err)
 			return
 		}
+		itemCache[l.ItemID.String()] = item
 		if !item.TrackSerial {
 			continue
 		}
@@ -2060,6 +2243,23 @@ func CreateInterMerchantTransferHandler(c *gin.Context) {
 		}
 		serialNos[i] = sns
 	}
+	// dispatch_temp_c hanya sah bila ada baris cold-chain (spec §T D-E E1):
+	// baris masih di body — cek dari cache item di atas.
+	hasColdChain := false
+	for _, item := range itemCache {
+		if item.StorageTemp != "room" {
+			hasColdChain = true
+			break
+		}
+	}
+	var dispatchTemp *float64
+	if len(req.DispatchTempC) > 0 {
+		v, okT := resolveDispatchTempC(c, req.DispatchTempC, hasColdChain)
+		if !okT {
+			return
+		}
+		dispatchTemp = v
+	}
 	// Daily number per company (spec §9.7): lock the company-scoped
 	// "imt:" sequence on the sender's business day.
 	imtNo, errN := nextOutboundNo(c.Request.Context(), q, fromMerchantID, AuthCompanyID(c), "IMT-", "imt:",
@@ -2072,11 +2272,21 @@ func CreateInterMerchantTransferHandler(c *gin.Context) {
 		respondInternalError(c, errN)
 		return
 	}
-	t, err := q.InsertInterMerchantTransfer(c.Request.Context(), sqlcgen.InsertInterMerchantTransferParams{
+	insertParams := sqlcgen.InsertInterMerchantTransferParams{
 		CompanyID: AuthCompanyID(c), FromMerchantID: fromMerchantID, ToMerchantID: toMerchantID,
 		FromLocationID: fromLocationID, ToLocationID: toLocationID,
 		ImtNo: imtNo, Note: pgText(req.Note),
-	})
+		CarrierName: nargText(req.CarrierName), CarrierRef: nargText(req.CarrierRef),
+		// Alamat kosong → salin dari merchant asal (R-00a) / tujuan.
+		FromAddress: imtAddressOrMerchantText(req.FromAddress, fromMerchant.Address),
+		FromPhone:   imtAddressOrMerchantText(req.FromPhone, fromMerchant.Phone),
+		ToAddress:   imtAddressOrMerchantText(req.ToAddress, toMerchant.Address),
+		ToPhone:     imtAddressOrMerchantText(req.ToPhone, toMerchant.Phone),
+	}
+	if dispatchTemp != nil {
+		insertParams.DispatchTempC = numericFromTempC(*dispatchTemp)
+	}
+	t, err := q.InsertInterMerchantTransfer(c.Request.Context(), insertParams)
 	if err != nil {
 		respondInternalError(c, err)
 		return
@@ -2109,7 +2319,12 @@ func CreateInterMerchantTransferHandler(c *gin.Context) {
 		respondInternalError(c, err)
 		return
 	}
-	c.JSON(http.StatusCreated, gin.H{"data": interMerchantTransferJSON(t, saved), "meta": gin.H{}})
+	enr, err := loadIMTEnrichment(c.Request.Context(), q, t, true)
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	c.JSON(http.StatusCreated, gin.H{"data": interMerchantTransferJSON(t, saved, enr), "meta": gin.H{}})
 }
 
 // SendInterMerchantTransferHandler godoc
@@ -2135,10 +2350,32 @@ func SendInterMerchantTransferHandler(c *gin.Context) {
 		c.JSON(http.StatusConflict, gin.H{"error": "transfer is not draft"})
 		return
 	}
+	// Body opsional (000134 spec §T D-E E1): field pengiriman, nil =
+	// pertahankan nilai; pemanggil lama tanpa body tetap sah.
+	var req imtShipmentFields
+	if err := c.ShouldBindJSON(&req); err != nil && !errors.Is(err, io.EOF) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid body"})
+		return
+	}
 	lines, err := q.ListInterMerchantTransferLines(c.Request.Context(), t.ID)
 	if err != nil {
 		respondInternalError(c, err)
 		return
+	}
+	// dispatch_temp_c hanya sah bila ada baris cold-chain — baris di DB
+	// (kontrak Task 3 (2)(ii)).
+	hasCold, err := q.InterMerchantTransferHasColdChain(c.Request.Context(), t.ID)
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	var dispatchTemp *float64
+	if len(req.DispatchTempC) > 0 {
+		v, okT := resolveDispatchTempC(c, req.DispatchTempC, hasCold)
+		if !okT {
+			return
+		}
+		dispatchTemp = v
 	}
 	// Guard every line's sender balance before the first write.
 	locked := make([]int64, 0, len(lines))
@@ -2257,9 +2494,16 @@ func SendInterMerchantTransferHandler(c *gin.Context) {
 			return
 		}
 	}
-	sent, err := q.MarkInterMerchantTransferSent(c.Request.Context(), sqlcgen.MarkInterMerchantTransferSentParams{
+	sentParams := sqlcgen.MarkInterMerchantTransferSentParams{
 		SentBy: AuthUserID(c), TransferID: t.ID,
-	})
+		CarrierName: nargText(req.CarrierName), CarrierRef: nargText(req.CarrierRef),
+		FromAddress: nargText(req.FromAddress), FromPhone: nargText(req.FromPhone),
+		ToAddress: nargText(req.ToAddress), ToPhone: nargText(req.ToPhone),
+	}
+	if dispatchTemp != nil {
+		sentParams.DispatchTempC = numericFromTempC(*dispatchTemp)
+	}
+	sent, err := q.MarkInterMerchantTransferSent(c.Request.Context(), sentParams)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			c.JSON(http.StatusConflict, gin.H{"error": "transfer is not draft"})
@@ -2273,7 +2517,83 @@ func SendInterMerchantTransferHandler(c *gin.Context) {
 		respondInternalError(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"data": interMerchantTransferJSON(sent, saved), "meta": gin.H{}})
+	enr, err := loadIMTEnrichment(c.Request.Context(), q, sent, true)
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"data": interMerchantTransferJSON(sent, saved, enr), "meta": gin.H{}})
+}
+
+// UpdateInterMerchantTransferShippingHandler godoc
+// @Summary Update shipping fields of a draft or sent transfer (E2)
+// @Tags inventory
+// @Accept json
+// @Produce json
+// @Security BearerAuth
+// @Param id path string true "Transfer UUID"
+// @Success 200 {object} apiResponse
+// @Failure 403 {object} apiErrorResponse
+// @Failure 409 {object} apiErrorResponse
+// @Router /inter-merchant-transfers/{id}/shipping [patch]
+func UpdateInterMerchantTransferShippingHandler(c *gin.Context) {
+	q := sqlcgen.New(TxFromContext(c))
+	t, ok := loadInterMerchantTransfer(c, q, c.Param("id"))
+	if !ok {
+		return
+	}
+	// Izin merchant `from` (spec §T D-E E2 — idem E1, pola send).
+	if !RequirePermissionForMerchant(c, PermStockManage, t.FromMerchantID) {
+		return
+	}
+	var req imtShipmentFields
+	if err := c.ShouldBindJSON(&req); err != nil && !errors.Is(err, io.EOF) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid body"})
+		return
+	}
+	hasCold, err := q.InterMerchantTransferHasColdChain(c.Request.Context(), t.ID)
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	var dispatchTemp *float64
+	if len(req.DispatchTempC) > 0 {
+		v, okT := resolveDispatchTempC(c, req.DispatchTempC, hasCold)
+		if !okT {
+			return
+		}
+		dispatchTemp = v
+	}
+	params := sqlcgen.UpdateInterMerchantTransferShippingParams{
+		TransferID: t.ID, UpdatedBy: AuthUserID(c),
+		CarrierName: nargText(req.CarrierName), CarrierRef: nargText(req.CarrierRef),
+		FromAddress: nargText(req.FromAddress), FromPhone: nargText(req.FromPhone),
+		ToAddress: nargText(req.ToAddress), ToPhone: nargText(req.ToPhone),
+	}
+	if dispatchTemp != nil {
+		params.DispatchTempC = numericFromTempC(*dispatchTemp)
+	}
+	updated, err := q.UpdateInterMerchantTransferShipping(c.Request.Context(), params)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			// Bukan draft/sent (id sudah lolos 404 di loadInterMerchantTransfer).
+			c.JSON(http.StatusConflict, gin.H{"error": "invalid_transition"})
+			return
+		}
+		respondInternalError(c, err)
+		return
+	}
+	saved, err := q.ListInterMerchantTransferLines(c.Request.Context(), t.ID)
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	enr, err := loadIMTEnrichment(c.Request.Context(), q, updated, true)
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"data": interMerchantTransferJSON(updated, saved, enr), "meta": gin.H{}})
 }
 
 // DeleteInterMerchantTransferHandler godoc
@@ -2372,7 +2692,12 @@ func ListInterMerchantTransfersHandler(c *gin.Context) {
 		}
 		data := make([]gin.H, 0, len(rows))
 		for _, t := range rows {
-			data = append(data, interMerchantTransferJSON(t, nil))
+			enr, err := loadIMTEnrichment(c.Request.Context(), q, t, false)
+			if err != nil {
+				respondInternalError(c, err)
+				return
+			}
+			data = append(data, interMerchantTransferJSON(t, nil, enr))
 		}
 		c.JSON(http.StatusOK, gin.H{"data": data, "meta": gin.H{}})
 		return
@@ -2398,7 +2723,12 @@ func ListInterMerchantTransfersHandler(c *gin.Context) {
 	}
 	data := make([]gin.H, 0, len(rows))
 	for _, t := range rows {
-		data = append(data, imtListRowJSON(t))
+		attachments, err := q.CountInterMerchantTransferAttachments(c.Request.Context(), t.ID)
+		if err != nil {
+			respondInternalError(c, err)
+			return
+		}
+		data = append(data, imtListRowJSON(t, attachments))
 	}
 	c.JSON(http.StatusOK, gin.H{"data": data, "meta": gin.H{
 		"limit": limit, "offset": offset, "total": total,
@@ -2407,7 +2737,8 @@ func ListInterMerchantTransfersHandler(c *gin.Context) {
 
 // imtListRowJSON renders the paged IMT row (mockup V10b kolom Asal→Tujuan/
 // Pengirim/Waktu kirim/Diterima: nama merchant & user + line_count).
-func imtListRowJSON(t sqlcgen.ListInterMerchantTransfersPagedRow) gin.H {
+// attachment_count (D-F) ditambah pada LIST — N+1 disengaja, pola compliance GR.
+func imtListRowJSON(t sqlcgen.ListInterMerchantTransfersPagedRow, attachmentCount int64) gin.H {
 	return gin.H{
 		"id":                 t.ID.String(),
 		"company_id":         t.CompanyID.String(),
@@ -2430,6 +2761,7 @@ func imtListRowJSON(t sqlcgen.ListInterMerchantTransfersPagedRow) gin.H {
 		"sent_by_name":       t.SentByName,
 		"received_by_name":   t.ReceivedByName,
 		"line_count":         t.LineCount,
+		"attachment_count":   attachmentCount,
 	}
 }
 
@@ -2459,7 +2791,12 @@ func GetInterMerchantTransferHandler(c *gin.Context) {
 		respondInternalError(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"data": interMerchantTransferJSON(t, lines), "meta": gin.H{}})
+	enr, err := loadIMTEnrichment(c.Request.Context(), q, t, true)
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"data": interMerchantTransferJSON(t, lines, enr), "meta": gin.H{}})
 }
 
 // ReceiveInterMerchantTransferHandler godoc
@@ -2582,7 +2919,12 @@ func ReceiveInterMerchantTransferHandler(c *gin.Context) {
 		respondInternalError(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"data": interMerchantTransferJSON(received, saved), "meta": gin.H{}})
+	enr, err := loadIMTEnrichment(c.Request.Context(), q, received, true)
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"data": interMerchantTransferJSON(received, saved, enr), "meta": gin.H{}})
 }
 
 // CancelInterMerchantTransferHandler godoc
@@ -2690,5 +3032,10 @@ func CancelInterMerchantTransferHandler(c *gin.Context) {
 		respondInternalError(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"data": interMerchantTransferJSON(cancelled, saved), "meta": gin.H{}})
+	enr, err := loadIMTEnrichment(c.Request.Context(), q, cancelled, true)
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"data": interMerchantTransferJSON(cancelled, saved, enr), "meta": gin.H{}})
 }
