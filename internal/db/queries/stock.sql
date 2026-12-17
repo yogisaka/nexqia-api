@@ -1108,3 +1108,42 @@ WHERE ml.owner_table = 'goods_receipt'
 DELETE FROM core.media_link
 WHERE owner_table = 'goods_receipt' AND owner_id = sqlc.arg('owner_id')::uuid
   AND purpose = 'receipt_doc' AND media_id = sqlc.arg('media_id')::uuid;
+
+-- Lampiran dokumen generik (plan 2026-12-10-inventory-dokumen-bukti Task 6,
+-- spec §T D-B/E6–E8): owner_table = tabel dokumen, purpose 'document'.
+-- name: ListDocumentAttachments :many
+SELECT ml.media_id, m.original_filename AS file_name, m.mime_type AS mime,
+       m.size_bytes AS size,
+       COALESCE(p.full_name, u.username, '')::text AS uploaded_by_name,
+       ml.created_at
+FROM core.media_link ml
+JOIN core.media m ON m.id = ml.media_id
+LEFT JOIN core.app_user u ON u.id = m.uploaded_by
+LEFT JOIN core.person p ON p.id = u.person_id
+WHERE ml.owner_table = sqlc.arg('owner_table')::text
+  AND ml.owner_id = sqlc.arg('owner_id')::uuid
+  AND ml.purpose = 'document'
+  AND ml.deleted_at IS NULL AND m.deleted_at IS NULL
+ORDER BY ml.created_at, ml.media_id;
+
+-- Satu lampiran dokumen generik (izin hapus: pengunggah ATAU draft + izin
+-- unggah kind — pola GetGoodsReceiptAttachment).
+-- name: GetDocumentAttachmentLink :one
+SELECT ml.id, ml.media_id, m.uploaded_by
+FROM core.media_link ml
+JOIN core.media m ON m.id = ml.media_id
+WHERE ml.owner_table = sqlc.arg('owner_table')::text
+  AND ml.owner_id = sqlc.arg('owner_id')::uuid
+  AND ml.purpose = 'document'
+  AND ml.media_id = sqlc.arg('media_id')::uuid
+  AND ml.deleted_at IS NULL;
+
+-- Hapus lampiran dokumen generik — pola DeleteGoodsReceiptAttachment dengan
+-- owner_table bebas: UNIQUE(media_id, owner_table, owner_id, purpose) penuh
+-- (000013:52, tanpa deleted_at) memaksa hard delete agar unggah ulang file
+-- sama (dedup checksum) tidak bentrok; objek core.media dibiarkan.
+-- name: SoftDeleteDocumentAttachment :exec
+DELETE FROM core.media_link
+WHERE owner_table = sqlc.arg('owner_table')::text
+  AND owner_id = sqlc.arg('owner_id')::uuid
+  AND purpose = 'document' AND media_id = sqlc.arg('media_id')::uuid;

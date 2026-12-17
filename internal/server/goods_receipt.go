@@ -81,6 +81,24 @@ func RegisterStockRoutes(rg *gin.RouterGroup) {
 	// PermStockView + guard milik di dalam handler.
 	rg.GET("/merchants/:id/handovers/:ownerType/:ownerId",
 		AccessLog("handover_proof", "read", ":ownerId"), GetHandoverProofHandler)
+
+	// Lampiran dokumen generik (plan 2026-12-10-inventory-dokumen-bukti
+	// plan-02 Task 6, E6–E8): whitelist per kind — satu grup route per
+	// ownerType agar AccessLog mencatat ownerType sebagai resource literal;
+	// ownerType di luar whitelist tidak punya route → 404.
+	for _, ownerType := range documentAttachmentOwnerTypes {
+		base := "/merchants/:id/document-attachments/" + ownerType
+		rg.POST(base+"/:ownerId",
+			AccessLog(ownerType, "attachment-upload", ":ownerId"),
+			func(c *gin.Context) { UploadDocumentAttachmentHandler(c, ownerType) })
+		rg.GET(base+"/:ownerId", func(c *gin.Context) { ListDocumentAttachmentsHandler(c, ownerType) })
+		rg.GET(base+"/:ownerId/:mediaId/content",
+			AccessLog(ownerType, "attachment-download", ":ownerId"),
+			func(c *gin.Context) { DownloadDocumentAttachmentHandler(c, ownerType) })
+		rg.DELETE(base+"/:ownerId/:mediaId",
+			AccessLog(ownerType, "attachment-delete", ":ownerId"),
+			func(c *gin.Context) { DeleteDocumentAttachmentHandler(c, ownerType) })
+	}
 	rg.GET("/merchants/:id/stock-counts", ListStockCountsHandler)
 	rg.GET("/merchants/:id/stock-counts/last", StockCountsLastHandler)
 	rg.GET("/stock-counts/:id", GetStockCountDetailHandler)
