@@ -346,6 +346,10 @@ type stockTransferRequest struct {
 	ToLocationID   string                     `json:"to_location_id" binding:"required"`
 	TransferDate   string                     `json:"transfer_date"`
 	Lines          []stockTransferLineRequest `json:"lines" binding:"required,min=1,dive"`
+	// Bukti serah terima (R-08, plan-02 Task 2): wajib divalidasi manual
+	// setelah bind (bukan tag binding) agar error = kode kontrak.
+	ReceiverName string          `json:"receiver_name"`
+	Signature    json.RawMessage `json:"signature"`
 }
 
 // StockTransferHandler godoc
@@ -372,6 +376,16 @@ func StockTransferHandler(c *gin.Context) {
 	var req stockTransferRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	// Bukti serah terima (R-08): nama + tanda tangan divalidasi SEBELUM
+	// tulis apa pun — stok tidak berubah saat 400.
+	if err := validateReceiverName(req.ReceiverName); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "receiver_name_required"})
+		return
+	}
+	if _, errSig := parseHandoverSignature(req.Signature); errSig != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "signature_required"})
 		return
 	}
 	fromID, okF := parseUUID(req.FromLocationID)
@@ -517,7 +531,43 @@ func StockTransferHandler(c *gin.Context) {
 			}
 		}
 	}
-	c.JSON(http.StatusCreated, gin.H{"data": gin.H{"transfer_id": refID.String(), "moves": moves}, "meta": gin.H{}})
+	// Nomor SBBK harian (R-08): lock harian per merchant lalu
+	// SBBK-YYYYMMDD-0001 — hari dari txDayStart zona merchant (pola Task 1).
+	docNo, _, errNo := nextProcurementNo(c.Request.Context(), q, merchantID, "SBBK-", "sbbk:",
+		func(dayStart time.Time) (int64, error) {
+			return q.CountHandoverProofsSince(c.Request.Context(), sqlcgen.CountHandoverProofsSinceParams{
+				MerchantID: merchantID, CreatedAt: pgtype.Timestamptz{Time: dayStart, Valid: true},
+			})
+		})
+	if errNo != nil {
+		respondInternalError(c, errNo)
+		return
+	}
+	// Bukti serah terima bertanda tangan dalam transaksi transfer yang sama,
+	// SETELAH kedua move (pasangan transfer_out/transfer_in ber-refID) (R-08).
+	proof, errP := q.InsertHandoverProof(c.Request.Context(), sqlcgen.InsertHandoverProofParams{
+		CompanyID:      AuthCompanyID(c),
+		MerchantID:     merchantID,
+		OwnerType:      "stock_transfer",
+		OwnerID:        refID,
+		DocNo:          docNo,
+		ReceiverName:   strings.TrimSpace(req.ReceiverName),
+		ReceiverUserID: pgtype.UUID{},
+		Signature:      req.Signature,
+		CreatedBy:      AuthUserID(c),
+	})
+	if errP != nil {
+		respondInternalError(c, errP)
+		return
+	}
+	c.JSON(http.StatusCreated, gin.H{"data": gin.H{
+		"transfer_id": refID.String(), "moves": moves,
+		"handover": gin.H{
+			"doc_no":        proof.DocNo,
+			"receiver_name": proof.ReceiverName,
+			"signed_at":     tsOrNil(proof.SignedAt),
+		},
+	}, "meta": gin.H{}})
 }
 
 // §4.5 adjustments.

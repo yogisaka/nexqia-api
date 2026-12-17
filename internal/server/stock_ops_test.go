@@ -254,6 +254,7 @@ func TestStockOps_Transfer(t *testing.T) {
 	path := "/api/v1/merchants/" + e.w.merchantStr + "/stock/transfers"
 	status, out := opsRequest(t, e, http.MethodPost, path, map[string]any{
 		"from_location_id": e.w.location.String(), "to_location_id": e.w.location.String(),
+		"receiver_name": "Sari Wulandari", "signature": json.RawMessage(mreqSigJSON),
 		"lines": []map[string]any{{"item_id": e.w.item.String(), "lot_id": lot.String(),
 			"source": "purchase", "quantity": "1"}},
 	})
@@ -265,6 +266,7 @@ func TestStockOps_Transfer(t *testing.T) {
 	status, out = opsRequest(t, e, http.MethodPost, path, map[string]any{
 		"from_location_id": e.w.location.String(), "to_location_id": e.loc2.String(),
 		"transfer_date": transferDate,
+		"receiver_name": "Sari Wulandari", "signature": json.RawMessage(mreqSigJSON),
 		"lines": []map[string]any{{"item_id": e.w.item.String(), "lot_id": lot.String(),
 			"source": "purchase", "quantity": "6"}},
 	})
@@ -275,6 +277,14 @@ func TestStockOps_Transfer(t *testing.T) {
 	transferID, _ := data["transfer_id"].(string)
 	if transferID == "" {
 		t.Fatalf("missing transfer_id: %v", data)
+	}
+	// Bukti serah terima (plan-02 Task 2, R-08): nomor SBBK dalam respons.
+	handover, _ := data["handover"].(map[string]any)
+	if handover == nil {
+		t.Fatalf("handover = %v, want object", data)
+	}
+	if docNo, _ := handover["doc_no"].(string); !strings.HasPrefix(docNo, "SBBK-") {
+		t.Fatalf("doc_no = %q, want prefix SBBK-", docNo)
 	}
 	moves := data["moves"].([]any)
 	if len(moves) != 2 {
@@ -291,6 +301,90 @@ func TestStockOps_Transfer(t *testing.T) {
 		SELECT count(*) FROM inventory.stock_move
 		WHERE ref_type = 'transfer' AND ref_id = $1`, pgtypeUUID(transferID)).Scan(&n); err != nil || n != 2 {
 		t.Fatalf("moves sharing ref_id = %d (err %v), want 2", n, err)
+	}
+}
+
+// TestStockOps_TransferRequiresReceiverSignature @AC-1 (plan-02 Task 2,
+// R-08): transfer tanpa receiver_name / tanpa signature → 400 dan
+// ops-history tanpa baris gerak baru; lengkap → 201 dengan
+// handover.doc_no berawalan SBBK-; nama 2 karakter ditolak.
+func TestStockOps_TransferRequiresReceiverSignature(t *testing.T) {
+	ctx := context.Background()
+	e := opsSetup(t, "transfersig", "081234573012")
+	lot := opsSeedLot(t, ctx, e, "T-SIG", opsED(120))
+	opsSeedBalanceAt(t, ctx, e, e.w.location, lot, "purchase", 10_000)
+
+	path := "/api/v1/merchants/" + e.w.merchantStr + "/stock/transfers"
+	histPath := "/api/v1/merchants/" + e.w.merchantStr + "/stock/ops-history"
+	opsCount := func() int {
+		t.Helper()
+		status, out := opsRequest(t, e, http.MethodGet, histPath, nil)
+		if status != http.StatusOK {
+			t.Fatalf("GET ops-history: %d %v", status, out)
+		}
+		rows, _ := out["data"].([]any)
+		return len(rows)
+	}
+	baseOps := opsCount()
+	base := func() map[string]any {
+		return map[string]any{
+			"from_location_id": e.w.location.String(), "to_location_id": e.loc2.String(),
+			"lines": []map[string]any{{"item_id": e.w.item.String(), "lot_id": lot.String(),
+				"source": "purchase", "quantity": "1"}},
+		}
+	}
+
+	// (1) tanpa receiver_name → 400; ops-history tanpa gerak baru.
+	status, out := opsRequest(t, e, http.MethodPost, path, base())
+	if status != http.StatusBadRequest || opsErr(out) != "receiver_name_required" {
+		t.Fatalf("transfer without receiver_name expected 400, got %d: %v", status, out)
+	}
+	if got := opsCount(); got != baseOps {
+		t.Fatalf("ops-history rows = %d, want %d (no move after 400)", got, baseOps)
+	}
+
+	// (2) receiver_name tanpa signature → 400 signature_required.
+	body := base()
+	body["receiver_name"] = "Sari Wulandari"
+	status, out = opsRequest(t, e, http.MethodPost, path, body)
+	if status != http.StatusBadRequest || opsErr(out) != "signature_required" {
+		t.Fatalf("transfer without signature expected 400, got %d: %v", status, out)
+	}
+	if got := opsCount(); got != baseOps {
+		t.Fatalf("ops-history rows = %d, want %d (no move after 400)", got, baseOps)
+	}
+
+	// (3) receiver_name 2 karakter → 400 receiver_name_required.
+	body = base()
+	body["receiver_name"] = "Ab"
+	body["signature"] = json.RawMessage(mreqSigJSON)
+	status, out = opsRequest(t, e, http.MethodPost, path, body)
+	if status != http.StatusBadRequest || opsErr(out) != "receiver_name_required" {
+		t.Fatalf("2-char receiver_name expected 400, got %d: %v", status, out)
+	}
+
+	// (4) lengkap → 201 dengan handover.doc_no berawalan SBBK-.
+	body = base()
+	body["receiver_name"] = "Sari Wulandari"
+	body["signature"] = json.RawMessage(mreqSigJSON)
+	status, out = opsRequest(t, e, http.MethodPost, path, body)
+	if status != http.StatusCreated {
+		t.Fatalf("complete transfer expected 201, got %d: %v", status, out)
+	}
+	data, _ := out["data"].(map[string]any)
+	handover, _ := data["handover"].(map[string]any)
+	if handover == nil {
+		t.Fatalf("handover = %v, want object", data)
+	}
+	docNo, _ := handover["doc_no"].(string)
+	if !strings.HasPrefix(docNo, "SBBK-") {
+		t.Fatalf("doc_no = %q, want prefix SBBK-", docNo)
+	}
+	if handover["receiver_name"] != "Sari Wulandari" {
+		t.Fatalf("receiver_name = %v, want Sari Wulandari", handover["receiver_name"])
+	}
+	if handover["signed_at"] == nil {
+		t.Fatalf("signed_at = %v, want terisi", handover["signed_at"])
 	}
 }
 
