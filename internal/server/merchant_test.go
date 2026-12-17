@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"strings"
 	"testing"
 	"time"
 
@@ -170,5 +171,172 @@ func TestCreateMerchantHandler_PinNudgeOnNextLogin(t *testing.T) {
 	}
 	if nudge, ok := data["pin_nudge"].(bool); !ok || !nudge {
 		t.Fatalf("expected pin_nudge: true for PIN-less user on pin-locked merchant, got %+v", data)
+	}
+}
+
+// TestMerchantAddressPhoneAndMe — plan 2026-12-10-inventory-dokumen-bukti
+// Task 2 @AC: master merchant menyimpan address + phone (aturan nil/""/trim/
+// max-len) dan GET /auth/me membawa objek merchant dari X-Merchant-ID.
+func TestMerchantAddressPhoneAndMe(t *testing.T) {
+	ctx := context.Background()
+	pool := newTestPostgresPool(t, ctx)
+	redisClient := newTestRedisClient(t, ctx)
+	router := server.NewRouter(pool, redisClient, testConfig())
+
+	companyID, _, token, ownerCookie := registerTenantMFAOwner(t, router, "alamat.owner", "081234520003")
+
+	// (a) POST dengan address + phone → respons create membawa PascalCase
+	// Address/Phone (struct sqlcgen tanpa json-tag).
+	body, _ := json.Marshal(map[string]string{
+		"company_id": companyID, "code": "alam", "name": "RS Uji Alamat",
+		"timezone": "Asia/Jakarta", "address": "Jl. Uji No. 1", "phone": "(022) 123",
+	})
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/merchants", bytes.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("X-Company-ID", companyID)
+	req.Header.Set("Content-Type", "application/json")
+	req.AddCookie(ownerCookie)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create merchant expected 201, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var createResp struct {
+		Data struct {
+			Merchant struct {
+				ID      string  `json:"ID"`
+				Address *string `json:"Address"`
+				Phone   *string `json:"Phone"`
+			} `json:"merchant"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &createResp); err != nil {
+		t.Fatalf("decode create response: %v", err)
+	}
+	merchantID := createResp.Data.Merchant.ID
+	if merchantID == "" {
+		t.Fatalf("expected merchant.ID in create response")
+	}
+	if a := createResp.Data.Merchant.Address; a == nil || *a != "Jl. Uji No. 1" {
+		t.Fatalf("create: merchant.Address = %v, want \"Jl. Uji No. 1\"", createResp.Data.Merchant.Address)
+	}
+	if p := createResp.Data.Merchant.Phone; p == nil || *p != "(022) 123" {
+		t.Fatalf("create: merchant.Phone = %v, want \"(022) 123\"", createResp.Data.Merchant.Phone)
+	}
+
+	patchMerchant := func(t *testing.T, extra map[string]any) *httptest.ResponseRecorder {
+		t.Helper()
+		payload := map[string]any{"name": "RS Uji Alamat", "timezone": "Asia/Jakarta", "is_active": true}
+		for k, v := range extra {
+			payload[k] = v
+		}
+		pb, _ := json.Marshal(payload)
+		preq := httptest.NewRequest(http.MethodPatch, "/api/v1/merchants/"+merchantID, bytes.NewReader(pb))
+		preq.Header.Set("Authorization", "Bearer "+token)
+		preq.Header.Set("X-Company-ID", companyID)
+		preq.Header.Set("Content-Type", "application/json")
+		preq.AddCookie(ownerCookie)
+		prec := httptest.NewRecorder()
+		router.ServeHTTP(prec, preq)
+		return prec
+	}
+	var patchResp struct {
+		Data struct {
+			Address *string `json:"Address"`
+			Phone   *string `json:"Phone"`
+		} `json:"data"`
+	}
+	decodePatch := func(t *testing.T, prec *httptest.ResponseRecorder) {
+		t.Helper()
+		if err := json.Unmarshal(prec.Body.Bytes(), &patchResp); err != nil {
+			t.Fatalf("decode patch response: %v", err)
+		}
+	}
+
+	// (b1) PATCH tanpa address/phone → nilai lama tetap (nil = tidak diisi).
+	prec1 := patchMerchant(t, nil)
+	if prec1.Code != http.StatusOK {
+		t.Fatalf("patch (tanpa address/phone) expected 200, got %d: %s", prec1.Code, prec1.Body.String())
+	}
+	decodePatch(t, prec1)
+	if a := patchResp.Data.Address; a == nil || *a != "Jl. Uji No. 1" {
+		t.Fatalf("patch keep: data.Address = %v, want \"Jl. Uji No. 1\"", patchResp.Data.Address)
+	}
+	if p := patchResp.Data.Phone; p == nil || *p != "(022) 123" {
+		t.Fatalf("patch keep: data.Phone = %v, want \"(022) 123\"", patchResp.Data.Phone)
+	}
+
+	// (b2) PATCH address "" → NULL (data.Address == nil), phone tetap.
+	prec2 := patchMerchant(t, map[string]any{"address": ""})
+	if prec2.Code != http.StatusOK {
+		t.Fatalf("patch (address \"\") expected 200, got %d: %s", prec2.Code, prec2.Body.String())
+	}
+	decodePatch(t, prec2)
+	if patchResp.Data.Address != nil {
+		t.Fatalf("patch clear: data.Address = %q, want null", *patchResp.Data.Address)
+	}
+	if p := patchResp.Data.Phone; p == nil || *p != "(022) 123" {
+		t.Fatalf("patch clear: data.Phone = %v, want tetap \"(022) 123\"", patchResp.Data.Phone)
+	}
+
+	// (b3) PATCH phone 41 karakter → 400.
+	longPhone := strings.Repeat("1", 41)
+	if prec := patchMerchant(t, map[string]any{"phone": longPhone}); prec.Code != http.StatusBadRequest {
+		t.Fatalf("patch (phone 41 char) expected 400, got %d: %s", prec.Code, prec.Body.String())
+	}
+
+	// Set ulang address sebelum (c) — b2 sengaja mengosongkannya; juga membuktikan
+	// nilai bisa diisi kembali setelah NULL.
+	prec3 := patchMerchant(t, map[string]any{"address": "Jl. Uji No. 1"})
+	if prec3.Code != http.StatusOK {
+		t.Fatalf("patch (set address ulang) expected 200, got %d: %s", prec3.Code, prec3.Body.String())
+	}
+
+	// (c) GET /auth/me dengan X-Merchant-ID merchant itu → objek merchant.
+	meRec := accountRequest(router, http.MethodGet, "/api/v1/auth/me", token, companyID, merchantID, nil)
+	if meRec.Code != http.StatusOK {
+		t.Fatalf("GET /auth/me expected 200, got %d: %s", meRec.Code, meRec.Body.String())
+	}
+	var meResp struct {
+		Data map[string]any `json:"data"`
+	}
+	if err := json.Unmarshal(meRec.Body.Bytes(), &meResp); err != nil {
+		t.Fatalf("decode me response: %v", err)
+	}
+	m, ok := meResp.Data["merchant"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected data.merchant object, got %v", meResp.Data["merchant"])
+	}
+	if m["name"] != "RS Uji Alamat" {
+		t.Errorf("merchant.name = %v, want RS Uji Alamat", m["name"])
+	}
+	if m["address"] != "Jl. Uji No. 1" {
+		t.Errorf("merchant.address = %v, want Jl. Uji No. 1", m["address"])
+	}
+	if m["phone"] != "(022) 123" {
+		t.Errorf("merchant.phone = %v, want (022) 123", m["phone"])
+	}
+
+	// (d) merchant tanpa alamat → merchant.address null.
+	merchantID2 := createTenantMerchant(t, ctx, pool, router, token, ownerCookie, companyID, "RS Uji Tanpa Alamat")
+	meRec2 := accountRequest(router, http.MethodGet, "/api/v1/auth/me", token, companyID, merchantID2, nil)
+	if meRec2.Code != http.StatusOK {
+		t.Fatalf("GET /auth/me (merchant 2) expected 200, got %d: %s", meRec2.Code, meRec2.Body.String())
+	}
+	var meResp2 struct {
+		Data map[string]any `json:"data"`
+	}
+	if err := json.Unmarshal(meRec2.Body.Bytes(), &meResp2); err != nil {
+		t.Fatalf("decode me response (merchant 2): %v", err)
+	}
+	m2, ok := meResp2.Data["merchant"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected data.merchant object for merchant 2, got %v", meResp2.Data["merchant"])
+	}
+	if addr, exists := m2["address"]; !exists || addr != nil {
+		t.Errorf("merchant.address = %v (exists=%v), want null", addr, exists)
+	}
+	if phone, exists := m2["phone"]; !exists || phone != nil {
+		t.Errorf("merchant.phone = %v (exists=%v), want null", phone, exists)
 	}
 }

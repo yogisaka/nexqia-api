@@ -33,8 +33,8 @@ SET deleted_at = now(), deleted_by = $2
 WHERE id = $1 AND deleted_at IS NULL;
 
 -- name: CreateMerchant :one
-INSERT INTO core.merchant (company_id, code, name, kemkes_facility_code, bpjs_ppk_code, timezone, created_by, updated_by)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $7)
+INSERT INTO core.merchant (company_id, code, name, kemkes_facility_code, bpjs_ppk_code, timezone, address, phone, created_by, updated_by)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9)
 RETURNING *;
 
 -- name: GetMerchantByID :one
@@ -48,7 +48,7 @@ LIMIT $2 OFFSET $3;
 
 -- name: UpdateMerchant :one
 UPDATE core.merchant
-SET name = $2, kemkes_facility_code = $3, bpjs_ppk_code = $4, timezone = $5, is_active = $6, updated_by = $7
+SET name = $2, kemkes_facility_code = $3, bpjs_ppk_code = $4, timezone = $5, is_active = $6, updated_by = $7, address = $8, phone = $9
 WHERE id = $1 AND deleted_at IS NULL
 RETURNING *;
 

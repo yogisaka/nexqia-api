@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 	"regexp"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 	"github.com/jackc/pgx/v5"
@@ -202,11 +203,27 @@ func DeleteCompanyHandler(c *gin.Context) {
 }
 
 type createMerchantRequest struct {
-	CompanyID          string `json:"company_id" binding:"required"`
-	Name               string `json:"name" binding:"required"`
-	KemkesFacilityCode string `json:"kemkes_facility_code"`
-	BpjsPpkCode        string `json:"bpjs_ppk_code"`
-	Timezone           string `json:"timezone" binding:"required"`
+	CompanyID          string  `json:"company_id" binding:"required"`
+	Name               string  `json:"name" binding:"required"`
+	KemkesFacilityCode string  `json:"kemkes_facility_code"`
+	BpjsPpkCode        string  `json:"bpjs_ppk_code"`
+	Timezone           string  `json:"timezone" binding:"required"`
+	Address            *string `json:"address"`
+	Phone              *string `json:"phone"`
+}
+
+// optionalTextField normalizes optional merchant text input (address/phone):
+// nil = not provided (create → NULL), "" = clears to NULL, otherwise TrimSpace
+// with a max length (false = too long).
+func optionalTextField(p *string, maxLen int) (pgtype.Text, bool) {
+	if p == nil || *p == "" {
+		return pgtype.Text{}, true
+	}
+	s := strings.TrimSpace(*p)
+	if len(s) > maxLen {
+		return pgtype.Text{}, false
+	}
+	return pgtype.Text{String: s, Valid: true}, true
 }
 
 // CreateMerchantHandler godoc
@@ -233,6 +250,16 @@ func CreateMerchantHandler(cfg config.Config) gin.HandlerFunc {
 			})
 			return
 		}
+		address, okAddr := optionalTextField(req.Address, 200)
+		if !okAddr {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "address maks 200 karakter"})
+			return
+		}
+		phone, okPhone := optionalTextField(req.Phone, 40)
+		if !okPhone {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "phone maks 40 karakter"})
+			return
+		}
 		companyID, ok := parseUUID(req.CompanyID)
 		if !ok {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid company_id"})
@@ -254,6 +281,8 @@ func CreateMerchantHandler(cfg config.Config) gin.HandlerFunc {
 				KemkesFacilityCode: pgtype.Text{String: req.KemkesFacilityCode, Valid: req.KemkesFacilityCode != ""},
 				BpjsPpkCode:        pgtype.Text{String: req.BpjsPpkCode, Valid: req.BpjsPpkCode != ""},
 				Timezone:           req.Timezone,
+				Address:            address,
+				Phone:              phone,
 				CreatedBy:          AuthUserID(c),
 			})
 		})
@@ -404,11 +433,13 @@ func GetMerchantHandler(c *gin.Context) {
 }
 
 type updateMerchantRequest struct {
-	Name               string `json:"name" binding:"required"`
-	KemkesFacilityCode string `json:"kemkes_facility_code"`
-	BpjsPpkCode        string `json:"bpjs_ppk_code"`
-	Timezone           string `json:"timezone" binding:"required"`
-	IsActive           bool   `json:"is_active"`
+	Name               string  `json:"name" binding:"required"`
+	KemkesFacilityCode string  `json:"kemkes_facility_code"`
+	BpjsPpkCode        string  `json:"bpjs_ppk_code"`
+	Timezone           string  `json:"timezone" binding:"required"`
+	IsActive           bool    `json:"is_active"`
+	Address            *string `json:"address"`
+	Phone              *string `json:"phone"`
 }
 
 // UpdateMerchantHandler godoc
@@ -457,6 +488,24 @@ func UpdateMerchantHandler(c *gin.Context) {
 		})
 		return
 	}
+	address := existing.Address
+	if req.Address != nil {
+		t, ok := optionalTextField(req.Address, 200)
+		if !ok {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "address maks 200 karakter"})
+			return
+		}
+		address = t
+	}
+	phone := existing.Phone
+	if req.Phone != nil {
+		t, ok := optionalTextField(req.Phone, 40)
+		if !ok {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "phone maks 40 karakter"})
+			return
+		}
+		phone = t
+	}
 	merchant, err := q.UpdateMerchant(c.Request.Context(), sqlcgen.UpdateMerchantParams{
 		ID:                 id,
 		Name:               req.Name,
@@ -464,6 +513,8 @@ func UpdateMerchantHandler(c *gin.Context) {
 		BpjsPpkCode:        pgtype.Text{String: req.BpjsPpkCode, Valid: req.BpjsPpkCode != ""},
 		Timezone:           req.Timezone,
 		IsActive:           req.IsActive,
+		Address:            address,
+		Phone:              phone,
 		UpdatedBy:          AuthUserID(c),
 	})
 	if errors.Is(err, pgx.ErrNoRows) {

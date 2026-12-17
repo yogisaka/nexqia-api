@@ -60,6 +60,19 @@ func meData(c *gin.Context, q *sqlcgen.Queries, user sqlcgen.CoreAppUser, cfg co
 	} else {
 		data["pin_lock_idle_minutes"] = nil
 	}
+	// Plan 2026-12-10 Task 2: carry the current merchant's master data so
+	// documents (delivery addresses) can prefill from it. Absent header or
+	// unknown merchant → no "merchant" key at all.
+	if merchantID.Valid {
+		if m, err := q.GetMerchantByID(c.Request.Context(), merchantID); err == nil {
+			data["merchant"] = gin.H{
+				"id":      m.ID.String(),
+				"name":    m.Name,
+				"address": textOrNil(m.Address),
+				"phone":   textOrNil(m.Phone),
+			}
+		}
+	}
 	return data
 }
 
