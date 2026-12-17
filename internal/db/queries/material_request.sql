@@ -182,6 +182,21 @@ WHERE r.merchant_id = sqlc.arg(merchant_id)
        OR p.medical_record_no ILIKE '%' || sqlc.narg(q)::text || '%'
        OR si.name ILIKE '%' || sqlc.narg(q)::text || '%');
 
+-- ListIssuedLotsByRef — lot yang diserahkan saat issue (plan-02 Task 1, D-E
+-- E4): baris stock_move transfer_out beraf material_request, join lot + item
+-- + satuan dasar item (inventory.item hanya menyimpan base_unit_id; nama
+-- satuan = inventory.unit.code, migrasi 000067:60/68).
+-- name: ListIssuedLotsByRef :many
+SELECT sm.item_id, i.name AS item_name, l.batch_no, l.expiry_date,
+       u.code AS unit_name, sm.quantity, i.drug_class
+FROM inventory.stock_move sm
+JOIN inventory.lot l ON l.id = sm.lot_id
+JOIN inventory.item i ON i.id = sm.item_id
+LEFT JOIN inventory.unit u ON u.id = i.base_unit_id
+WHERE sm.merchant_id = $1 AND sm.ref_type = 'material_request'
+  AND sm.ref_id = $2 AND sm.move_type = 'transfer_out'
+ORDER BY sm.created_at, sm.id;
+
 -- MarkNotificationReadByReference — mark the gudang notification(s) of one
 -- business reference as read.
 -- name: MarkNotificationReadByReference :execrows

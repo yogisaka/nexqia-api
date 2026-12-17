@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"testing"
 	"time"
 
@@ -534,6 +535,19 @@ func mreqFirstID(t *testing.T, out map[string]any) string {
 	return id
 }
 
+// mreqSigJSON — fixture tanda tangan digital (literal plan-01 Task 4, bentuk
+// PERSIS SignatureValue komponen CPPT).
+const mreqSigJSON = `{"strokes":[{"points":[{"x":0.12,"y":0.40},{"x":0.13,"y":0.41}],"color":"#1769aa","width":2,"label":null}],"name":"Penerima Uji","at":"2026-12-16T10:00:00+07:00"}`
+
+// mreqIssueBody — body issue wajib (plan-02 Task 1, R-08): nama penerima +
+// tanda tangan digital penerima.
+func mreqIssueBody() map[string]any {
+	return map[string]any{
+		"receiver_name": "Sari Wulandari",
+		"signature":     json.RawMessage(mreqSigJSON),
+	}
+}
+
 // mreqAction POSTs one lifecycle action on a request.
 func mreqAction(t *testing.T, e *mreqEnv, token, id, action string, body map[string]any) (int, map[string]any) {
 	t.Helper()
@@ -602,7 +616,7 @@ func TestMaterialRequest_Lifecycle(t *testing.T) {
 	}
 
 	// issue: qty_base = 2 × 10 = 20 → FEFO near lot 15 lalu far lot 5.
-	code, out = mreqAction(t, e, e.token, reqID, "issue", nil)
+	code, out = mreqAction(t, e, e.token, reqID, "issue", mreqIssueBody())
 	if code != http.StatusOK {
 		t.Fatalf("issue expected 200, got %d: %v", code, out)
 	}
@@ -647,7 +661,7 @@ func TestMaterialRequest_IssueInsufficient(t *testing.T) {
 	reqID := mreqFirstID(t, out)
 	mreqToReady(t, ctx, e, reqID)
 
-	code, out = mreqAction(t, e, e.token, reqID, "issue", nil)
+	code, out = mreqAction(t, e, e.token, reqID, "issue", mreqIssueBody())
 	if code != http.StatusConflict {
 		t.Fatalf("issue expected 409, got %d: %v", code, out)
 	}
@@ -689,7 +703,7 @@ func TestMaterialRequest_ReceiveThenReturn(t *testing.T) {
 	}
 	reqID := mreqFirstID(t, out)
 	mreqToReady(t, ctx, e, reqID)
-	code, out = mreqAction(t, e, e.token, reqID, "issue", nil)
+	code, out = mreqAction(t, e, e.token, reqID, "issue", mreqIssueBody())
 	if code != http.StatusOK {
 		t.Fatalf("issue expected 200, got %d: %v", code, out)
 	}
@@ -788,7 +802,7 @@ func TestMaterialRequest_CancelAndReturn(t *testing.T) {
 		t.Fatalf("cancelled_reason = %v, want stok habis", reason)
 	}
 	// issue dari cancelled → 409; saldo tak berubah.
-	code, _ = mreqAction(t, e, e.token, reqID, "issue", nil)
+	code, _ = mreqAction(t, e, e.token, reqID, "issue", mreqIssueBody())
 	if code != http.StatusConflict {
 		t.Fatalf("issue from cancelled expected 409, got %d", code)
 	}
@@ -806,7 +820,7 @@ func TestMaterialRequest_CancelAndReturn(t *testing.T) {
 	}
 	req2 := mreqFirstID(t, out)
 	mreqToReady(t, ctx, e, req2)
-	code, out = mreqAction(t, e, e.token, req2, "issue", nil)
+	code, out = mreqAction(t, e, e.token, req2, "issue", mreqIssueBody())
 	if code != http.StatusOK {
 		t.Fatalf("issue 2 expected 200, got %d: %v", code, out)
 	}
@@ -838,7 +852,7 @@ func TestMaterialRequest_InvalidTransitions(t *testing.T) {
 		t.Fatalf("error = %v, want invalid_transition", out)
 	}
 	// issue dari requested juga 409.
-	code, _ = mreqAction(t, e, e.token, reqID, "issue", nil)
+	code, _ = mreqAction(t, e, e.token, reqID, "issue", mreqIssueBody())
 	if code != http.StatusConflict {
 		t.Fatalf("issue from requested expected 409, got %d", code)
 	}
@@ -870,7 +884,7 @@ func TestMaterialRequest_RoutesRequirePermission(t *testing.T) {
 	}{
 		{"prepare", nil},
 		{"ready", nil},
-		{"issue", nil},
+		{"issue", mreqIssueBody()},
 		{"cancel", map[string]any{"reason": "x"}},
 		{"return", map[string]any{"reason": "x"}},
 	}
@@ -879,5 +893,114 @@ func TestMaterialRequest_RoutesRequirePermission(t *testing.T) {
 		if code != http.StatusForbidden {
 			t.Fatalf("%s without .prepare expected 403, got %d: %v", tc.action, code, out)
 		}
+	}
+}
+
+// TestMaterialRequest_IssueRequiresReceiverSignature @AC-1 (plan-02 Task 1,
+// R-08): issue tanpa body / tanpa signature → 400, status tetap ready dan
+// ops-history tanpa gerak baru; issue lengkap → 200 dengan handover.doc_no
+// SBBK-<hari merchant>, receiver_name tercatat, issued_by_name terisi dan
+// issued_lots ≥ 1; issue kedua → 409 (perilaku lama).
+func TestMaterialRequest_IssueRequiresReceiverSignature(t *testing.T) {
+	ctx := context.Background()
+	e := mreqEnvSeed(t, ctx, "sig")
+	si, itemDrug, _, unitDrug, _ := mreqSeedKit(t, ctx, e, "drug", "material")
+	_, procID := mreqSeedProcedure(t, ctx, e, si, "MRQ-S1")
+	lot := mreqSeedLot(t, ctx, e, itemDrug, "L-SIG", opsED(60))
+	mreqSeedBalance(t, ctx, e, itemDrug, lot, 5_000)
+
+	code, out := mreqCreateRequest(t, e, procID, itemDrug, unitDrug, "1")
+	if code != http.StatusCreated {
+		t.Fatalf("create expected 201, got %d: %v", code, out)
+	}
+	reqID := mreqFirstID(t, out)
+	mreqToReady(t, ctx, e, reqID)
+
+	// ops-history: jumlah baris sebelum percobaan issue gagal.
+	opsPath := "/api/v1/merchants/" + e.merchantID + "/stock/ops-history"
+	opsCount := func() int {
+		t.Helper()
+		rec, outH := mreqDo(t, e.router, http.MethodGet, opsPath, e.token, e.companyID, e.merchantID, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET ops-history: %d %v", rec.Code, outH)
+		}
+		rows, _ := outH["data"].([]any)
+		return len(rows)
+	}
+	baseOps := opsCount()
+
+	// (1) tanpa body → 400 receiver_name_required; status tetap ready.
+	code, out = mreqAction(t, e, e.token, reqID, "issue", nil)
+	if code != http.StatusBadRequest {
+		t.Fatalf("issue without body expected 400, got %d: %v", code, out)
+	}
+	if errCode, _ := out["error"].(string); errCode != "receiver_name_required" {
+		t.Fatalf("error = %v, want receiver_name_required", out)
+	}
+	if s := mreqRequestStatus(t, ctx, e, reqID); s != "ready" {
+		t.Fatalf("status = %s, want ready", s)
+	}
+
+	// (2) receiver_name tanpa signature → 400 signature_required; status
+	// tetap ready; ops-history tanpa gerak baru.
+	code, out = mreqAction(t, e, e.token, reqID, "issue", map[string]any{"receiver_name": "Sari Wulandari"})
+	if code != http.StatusBadRequest {
+		t.Fatalf("issue without signature expected 400, got %d: %v", code, out)
+	}
+	if errCode, _ := out["error"].(string); errCode != "signature_required" {
+		t.Fatalf("error = %v, want signature_required", out)
+	}
+	if s := mreqRequestStatus(t, ctx, e, reqID); s != "ready" {
+		t.Fatalf("status = %s, want ready", s)
+	}
+	if got := opsCount(); got != baseOps {
+		t.Fatalf("ops-history rows = %d, want %d (no move after 400)", got, baseOps)
+	}
+	if got := mreqBalanceQty(t, ctx, e, e.pharmacyID, lot); got != "5.000" {
+		t.Fatalf("balance changed after failed issue: %s", got)
+	}
+
+	// (3) lengkap → 200; handover.doc_no = SBBK-<YYYYMMDD hari merchant>.
+	code, out = mreqAction(t, e, e.token, reqID, "issue", mreqIssueBody())
+	if code != http.StatusOK {
+		t.Fatalf("issue expected 200, got %d: %v", code, out)
+	}
+	data, _ := out["data"].(map[string]any)
+	handover, _ := data["handover"].(map[string]any)
+	if handover == nil {
+		t.Fatalf("handover = %v, want object", data)
+	}
+	docNo, _ := handover["doc_no"].(string)
+	// Hari = txDayStart zona merchant (pola consignment_settlement_test).
+	var tz *string
+	if err := e.pool.QueryRow(ctx,
+		"SELECT timezone FROM core.merchant WHERE id = $1::uuid", e.merchantID).Scan(&tz); err != nil {
+		t.Fatalf("read merchant timezone: %v", err)
+	}
+	loc := time.UTC
+	if tz != nil && *tz != "" {
+		if l, errL := time.LoadLocation(*tz); errL == nil {
+			loc = l
+		}
+	}
+	wantDay := time.Now().In(loc).Format("20060102")
+	if !regexp.MustCompile(`^SBBK-` + wantDay + `-\d{4}$`).MatchString(docNo) {
+		t.Fatalf("doc_no = %s, want SBBK-%s-NNNN", docNo, wantDay)
+	}
+	if handover["receiver_name"] != "Sari Wulandari" {
+		t.Fatalf("receiver_name = %v, want Sari Wulandari", handover["receiver_name"])
+	}
+	if name, _ := data["issued_by_name"].(string); name == "" {
+		t.Fatalf("issued_by_name = %v, want terisi", data["issued_by_name"])
+	}
+	lots, _ := data["issued_lots"].([]any)
+	if len(lots) < 1 {
+		t.Fatalf("issued_lots = %v, want >= 1 element", data["issued_lots"])
+	}
+
+	// (4) issue kedua → 409 (perilaku lama).
+	code, _ = mreqAction(t, e, e.token, reqID, "issue", mreqIssueBody())
+	if code != http.StatusConflict {
+		t.Fatalf("re-issue expected 409, got %d", code)
 	}
 }

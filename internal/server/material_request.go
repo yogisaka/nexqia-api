@@ -12,6 +12,7 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"math/big"
 	"net/http"
@@ -467,6 +468,9 @@ func CreateMaterialRequestHandler(c *gin.Context) {
 		body := materialRequestBaseJSON(r)
 		body["line_count"] = len(linesOut)
 		body["lines"] = linesOut
+		if !appendMaterialRequestHandover(c, q, r, body) {
+			return
+		}
 		out = append(out, body)
 	}
 	c.JSON(http.StatusCreated, gin.H{"data": out, "meta": gin.H{}})
@@ -538,7 +542,84 @@ func respondMaterialRequest(c *gin.Context, q *sqlcgen.Queries, r sqlcgen.Invent
 	body := materialRequestBaseJSON(r)
 	body["line_count"] = len(lines)
 	body["lines"] = lines
+	if !appendMaterialRequestHandover(c, q, r, body) {
+		return
+	}
 	c.JSON(http.StatusOK, gin.H{"data": body, "meta": gin.H{}})
+}
+
+// appendMaterialRequestHandover overlays the SBBK print keys (plan-02 Task 1,
+// spec §T D-E E4 / R-08): issued_by_name (nama lengkap — COALESCE
+// person.full_name, username), issued_by_license (SIPA aktif petugas,
+// string|null), handover (bukti serah terima `inventory.handover_proof`
+// owner 'material_request' — objek|null) and issued_lots (lot transfer_out
+// beraf request — HANYA baris issued). Returns false after writing a 500.
+func appendMaterialRequestHandover(c *gin.Context, q *sqlcgen.Queries, r sqlcgen.InventoryMaterialRequest, body gin.H) bool {
+	ctx := c.Request.Context()
+	if r.IssuedBy.Valid {
+		name, err := q.GetUserFullName(ctx, r.IssuedBy)
+		if err != nil {
+			respondInternalError(c, err)
+			return false
+		}
+		body["issued_by_name"] = name
+		// SIPA AKTIF petugas (pola appendPurchaseOrderCompliance); tanpa
+		// kredensial aktif → null.
+		if sipa, errS := q.GetActiveSipaByUser(ctx, r.IssuedBy); errS == nil {
+			body["issued_by_license"] = sipa.LicenseNumber
+		} else if !errors.Is(errS, pgx.ErrNoRows) {
+			respondInternalError(c, errS)
+			return false
+		} else {
+			body["issued_by_license"] = nil
+		}
+	} else {
+		body["issued_by_name"] = nil
+		body["issued_by_license"] = nil
+	}
+	// Bukti serah terima (R-08): objek|null — null sebelum issue.
+	p, errH := q.GetHandoverProofByOwner(ctx, sqlcgen.GetHandoverProofByOwnerParams{
+		OwnerType: materialRequestMoveRefType, OwnerID: r.ID,
+	})
+	if errors.Is(errH, pgx.ErrNoRows) {
+		body["handover"] = nil
+	} else if errH != nil {
+		respondInternalError(c, errH)
+		return false
+	} else {
+		body["handover"] = gin.H{
+			"doc_no":        p.DocNo,
+			"receiver_name": p.ReceiverName,
+			"signed_at":     tsOrNil(p.SignedAt),
+			"signature":     json.RawMessage(p.Signature),
+		}
+	}
+	// Lot diserahkan (D-E E4): HANYA untuk baris issued.
+	if r.Status.String == "issued" {
+		rows, errL := q.ListIssuedLotsByRef(ctx, sqlcgen.ListIssuedLotsByRefParams{
+			MerchantID: r.MerchantID, RefID: r.ID,
+		})
+		if errL != nil {
+			respondInternalError(c, errL)
+			return false
+		}
+		lots := make([]gin.H, 0, len(rows))
+		for _, l := range rows {
+			lots = append(lots, gin.H{
+				"item_id":     l.ItemID.String(),
+				"item_name":   l.ItemName,
+				"batch_no":    l.BatchNo,
+				"expiry_date": dateText(l.ExpiryDate),
+				"unit_name":   textOrNil(l.UnitName),
+				"quantity":    numericExact(l.Quantity),
+				"drug_class":  textOrNil(l.DrugClass),
+			})
+		}
+		body["issued_lots"] = lots
+	} else {
+		body["issued_lots"] = nil
+	}
+	return true
 }
 
 // mreqTransitionHandler builds a POST lifecycle handler for a guarded
@@ -804,6 +885,7 @@ func issueReturnMaterialRequest(c *gin.Context, r sqlcgen.InventoryMaterialReque
 // @Param id path string true "Merchant UUID"
 // @Success 200 {object} apiResponse
 // @Failure 403 {object} apiErrorResponse
+// @Failure 400 {object} apiErrorResponse
 // @Failure 404 {object} apiErrorResponse
 // @Failure 409 {object} apiErrorResponse
 // @Router /merchants/{id}/material-requests/{id}/issue [post]
@@ -821,11 +903,60 @@ func IssueMaterialRequestHandler(c *gin.Context) {
 	if !RequirePermissionForMerchant(c, PermInventoryStockPrepare, r.MerchantID) {
 		return
 	}
+	// R-08: nama penerima + tanda tangan digital WAJIB; divalidasi SEBELUM
+	// tulis apa pun (stok/status tidak bergerak saat 400 — RunRequestTx
+	// rollback menyeluruh).
+	var req struct {
+		ReceiverName string          `json:"receiver_name"`
+		Signature    json.RawMessage `json:"signature"`
+	}
+	if c.Request.Body != nil && c.Request.ContentLength != 0 {
+		if err := c.ShouldBindJSON(&req); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body"})
+			return
+		}
+	}
+	if err := validateReceiverName(req.ReceiverName); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "receiver_name_required"})
+		return
+	}
+	if _, errSig := parseHandoverSignature(req.Signature); errSig != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "signature_required"})
+		return
+	}
 	if r.Status.String != "ready" {
 		c.JSON(http.StatusConflict, gin.H{"error": "invalid_transition", "message": "request tidak ber-status ready"})
 		return
 	}
 	if !issueReturnMaterialRequest(c, r, "Serah terima bahan tindakan") {
+		return
+	}
+	// Nomor SBBK harian (R-08): lock harian per merchant lalu
+	// SBBK-YYYYMMDD-0001 — hari dari txDayStart zona merchant (pola GR).
+	docNo, _, errNo := nextProcurementNo(c.Request.Context(), q, r.MerchantID, "SBBK-", "sbbk:",
+		func(dayStart time.Time) (int64, error) {
+			return q.CountHandoverProofsSince(c.Request.Context(), sqlcgen.CountHandoverProofsSinceParams{
+				MerchantID: r.MerchantID, CreatedAt: pgtype.Timestamptz{Time: dayStart, Valid: true},
+			})
+		})
+	if errNo != nil {
+		respondInternalError(c, errNo)
+		return
+	}
+	// Bukti serah terima bertanda tangan dalam transaksi issue yang sama,
+	// SETELAH FEFO transfer dan SEBELUM transisi status ke issued (R-08).
+	if _, err := q.InsertHandoverProof(c.Request.Context(), sqlcgen.InsertHandoverProofParams{
+		CompanyID:      r.CompanyID,
+		MerchantID:     r.MerchantID,
+		OwnerType:      materialRequestMoveRefType,
+		OwnerID:        r.ID,
+		DocNo:          docNo,
+		ReceiverName:   strings.TrimSpace(req.ReceiverName),
+		ReceiverUserID: pgtype.UUID{},
+		Signature:      req.Signature,
+		CreatedBy:      AuthUserID(c),
+	}); err != nil {
+		respondInternalError(c, err)
 		return
 	}
 	updated, okT := transitionMaterialRequest(c, q, r, "issued", sqlcgen.UpdateMaterialRequestStatusParams{
