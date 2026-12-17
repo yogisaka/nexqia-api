@@ -8,8 +8,10 @@
 
 -- name: InsertSupplierReturn :one
 INSERT INTO inventory.supplier_return (
-    company_id, merchant_id, supplier_id, return_no, reason, note, created_by
-) VALUES ($1, $2, $3, $4, $5, $6, $7)
+    company_id, merchant_id, supplier_id, return_no, reason, note, created_by,
+    ref_invoice_no, ref_invoice_date
+) VALUES ($1, $2, $3, $4, $5, $6, $7,
+    sqlc.narg('ref_invoice_no')::text, sqlc.narg('ref_invoice_date')::date)
 RETURNING *;
 
 -- name: GetSupplierReturnByID :one
@@ -25,6 +27,11 @@ UPDATE inventory.supplier_return SET
     supplier_id = sqlc.arg('supplier_id')::uuid,
     reason = sqlc.arg('reason')::text,
     note = CASE WHEN sqlc.arg(note_set)::bool THEN sqlc.narg(note)::text ELSE note END,
+    -- R-04a: acuan faktur asal — diubah hanya bila flag set (Merge Patch).
+    ref_invoice_no = CASE WHEN sqlc.arg(ref_no_set)::bool
+        THEN sqlc.narg(ref_invoice_no)::text ELSE ref_invoice_no END,
+    ref_invoice_date = CASE WHEN sqlc.arg(ref_date_set)::bool
+        THEN sqlc.narg(ref_invoice_date)::date ELSE ref_invoice_date END,
     updated_by = sqlc.arg('updated_by')::uuid
 WHERE id = sqlc.arg('return_id')::uuid
   AND status = 'draft'
@@ -42,9 +49,29 @@ INSERT INTO inventory.supplier_return_line (
 RETURNING *;
 
 -- name: ListSupplierReturnLines :many
-SELECT * FROM inventory.supplier_return_line
-WHERE return_id = $1
-ORDER BY created_at, id;
+-- Kolom cetak Surat Jalan Retur (R-04a, plan-02 Task 7): nama barang, bets,
+-- ED, satuan dasar (u.code) dan golongan — pola ListDestructionComplianceLines.
+SELECT l.*, i.name AS item_name, lot.batch_no, lot.expiry_date,
+       u.code AS unit_name, i.drug_class
+FROM inventory.supplier_return_line l
+JOIN inventory.item i ON i.id = l.item_id
+JOIN inventory.lot lot ON lot.id = l.lot_id
+LEFT JOIN inventory.unit u ON u.id = i.base_unit_id
+WHERE l.return_id = $1
+ORDER BY l.created_at, l.id;
+
+-- R-04a: kop Surat Jalan Retur — supplier tujuan + alamat dan petugas
+-- pembuat (nama lengkap). SIPA aktif diambil handler lewat
+-- GetActiveSipaByUser (pola issued_by_license material_request.go).
+-- name: GetSupplierReturnDetail :one
+SELECT s.name AS supplier_name,
+       s.address AS supplier_address,
+       COALESCE(p.full_name, u.username, '')::text AS created_by_name
+FROM inventory.supplier_return r
+JOIN core.supplier s ON s.id = r.supplier_id
+LEFT JOIN core.app_user u ON u.id = r.created_by
+LEFT JOIN core.person p ON p.id = u.person_id
+WHERE r.id = sqlc.arg('id')::uuid;
 
 -- name: MarkSupplierReturnPosted :one
 UPDATE inventory.supplier_return SET

@@ -165,7 +165,7 @@ func loadPostedMoves(c *gin.Context, moveType string, refID pgtype.UUID) ([]post
 
 // §5.2 #1 supplier returns.
 
-func supplierReturnLineJSON(l sqlcgen.InventorySupplierReturnLine) gin.H {
+func supplierReturnLineJSON(l sqlcgen.ListSupplierReturnLinesRow) gin.H {
 	return gin.H{
 		"id":        l.ID.String(),
 		"item_id":   l.ItemID.String(),
@@ -173,23 +173,31 @@ func supplierReturnLineJSON(l sqlcgen.InventorySupplierReturnLine) gin.H {
 		"source":    l.Source,
 		"base_qty":  numericExact(l.BaseQty),
 		"unit_cost": numericExact(l.UnitCost),
+		// Kolom cetak Surat Jalan Retur (R-04a, plan-02 Task 7).
+		"item_name":   l.ItemName,
+		"batch_no":    l.BatchNo,
+		"expiry_date": dateOrNil(l.ExpiryDate),
+		"unit_name":   textOrNil(l.UnitName),
+		"drug_class":  textOrNil(l.DrugClass),
 	}
 }
 
-func supplierReturnJSON(r sqlcgen.InventorySupplierReturn, lines []sqlcgen.InventorySupplierReturnLine) gin.H {
+func supplierReturnJSON(r sqlcgen.InventorySupplierReturn, lines []sqlcgen.ListSupplierReturnLinesRow) gin.H {
 	out := gin.H{
-		"id":          r.ID.String(),
-		"merchant_id": r.MerchantID.String(),
-		"supplier_id": r.SupplierID.String(),
-		"return_no":   r.ReturnNo,
-		"status":      r.Status,
-		"reason":      r.Reason,
-		"note":        textOrNil(r.Note),
-		"posted_at":   tsOrNil(r.PostedAt),
-		"posted_by":   uuidOrNil(r.PostedBy),
-		"void_reason": textOrNil(r.VoidReason),
-		"created_at":  tsOrNil(r.CreatedAt),
-		"row_version": r.RowVersion,
+		"id":               r.ID.String(),
+		"merchant_id":      r.MerchantID.String(),
+		"supplier_id":      r.SupplierID.String(),
+		"return_no":        r.ReturnNo,
+		"status":           r.Status,
+		"reason":           r.Reason,
+		"note":             textOrNil(r.Note),
+		"ref_invoice_no":   textOrNil(r.RefInvoiceNo),
+		"ref_invoice_date": dateOrNil(r.RefInvoiceDate),
+		"posted_at":        tsOrNil(r.PostedAt),
+		"posted_by":        uuidOrNil(r.PostedBy),
+		"void_reason":      textOrNil(r.VoidReason),
+		"created_at":       tsOrNil(r.CreatedAt),
+		"row_version":      r.RowVersion,
 	}
 	if lines != nil {
 		rendered := make([]gin.H, 0, len(lines))
@@ -212,11 +220,82 @@ type supplierReturnLineRequest struct {
 }
 
 type supplierReturnRequest struct {
-	SupplierID string                      `json:"supplier_id" binding:"required"`
-	Reason     string                      `json:"reason" binding:"required"`
-	Note       string                      `json:"note"`
-	Lines      []supplierReturnLineRequest `json:"lines" binding:"required,min=1,dive"`
-	RowVersion int64                       `json:"row_version"`
+	SupplierID string `json:"supplier_id" binding:"required"`
+	Reason     string `json:"reason" binding:"required"`
+	Note       string `json:"note"`
+	// R-04a: acuan faktur asal (opsional, draft saja). "" = NULL.
+	RefInvoiceNo   *string                     `json:"ref_invoice_no"`
+	RefInvoiceDate *string                     `json:"ref_invoice_date"`
+	Lines          []supplierReturnLineRequest `json:"lines" binding:"required,min=1,dive"`
+	RowVersion     int64                       `json:"row_version"`
+}
+
+// parseRefInvoice validates the optional ref_invoice_* draft fields
+// (spec R-04a): "" = NULL, ref_invoice_no maks 60 karakter, ref_invoice_date
+// harus YYYY-MM-DD. ok=false when the response is already written.
+func parseRefInvoice(c *gin.Context, reqNo, reqDate *string) (pgtype.Text, pgtype.Date, bool) {
+	var no pgtype.Text
+	var date pgtype.Date
+	if reqNo != nil {
+		trimmed := strings.TrimSpace(*reqNo)
+		if trimmed == "" {
+			no = pgtype.Text{}
+		} else {
+			if len(trimmed) > 60 {
+				c.JSON(http.StatusBadRequest, gin.H{"error": "ref_invoice_no maksimal 60 karakter"})
+				return no, date, false
+			}
+			no = pgtype.Text{String: trimmed, Valid: true}
+		}
+	}
+	if reqDate != nil {
+		trimmed := strings.TrimSpace(*reqDate)
+		if trimmed == "" {
+			date = pgtype.Date{}
+		} else {
+			t, err := time.Parse("2006-01-02", trimmed)
+			if err != nil {
+				c.JSON(http.StatusBadRequest, gin.H{"error": "ref_invoice_date harus YYYY-MM-DD"})
+				return no, date, false
+			}
+			date = pgtype.Date{Time: t, Valid: true}
+		}
+	}
+	return no, date, true
+}
+
+// appendSupplierReturnCompliance overlays the Surat Jalan Retur print keys
+// (spec R-04a, plan-02 Task 7, pola appendDestructionCompliance):
+// supplier_name + supplier_address (join supplier) and created_by_name (nama
+// lengkap) + created_by_license (SIPA aktif petugas pembuat, string|null —
+// bentuk sama dengan issued_by_license, GetActiveSipaByUser). Writes the
+// response on failure.
+func appendSupplierReturnCompliance(c *gin.Context, q *sqlcgen.Queries, r sqlcgen.InventorySupplierReturn, out gin.H) bool {
+	ctx := c.Request.Context()
+	det, err := q.GetSupplierReturnDetail(ctx, r.ID)
+	if err != nil {
+		respondInternalError(c, err)
+		return false
+	}
+	out["supplier_name"] = det.SupplierName
+	out["supplier_address"] = textOrNil(det.SupplierAddress)
+	// SIPA AKTIF petugas pembuat (null bila tidak ada — pola
+	// issued_by_license material_request.go).
+	if r.CreatedBy.Valid {
+		out["created_by_name"] = det.CreatedByName
+		if sipa, errS := q.GetActiveSipaByUser(ctx, r.CreatedBy); errS == nil {
+			out["created_by_license"] = sipa.LicenseNumber
+		} else if !errors.Is(errS, pgx.ErrNoRows) {
+			respondInternalError(c, errS)
+			return false
+		} else {
+			out["created_by_license"] = nil
+		}
+	} else {
+		out["created_by_name"] = nil
+		out["created_by_license"] = nil
+	}
+	return true
 }
 
 // parseSupplierReturnLines validates the draft lines and prefills each
@@ -358,6 +437,11 @@ func CreateSupplierReturnHandler(c *gin.Context) {
 	if !okP {
 		return
 	}
+	// R-04a: validasi acuan faktur sebelum tulis apa pun (constraint global 2).
+	refNo, refDate, okRef := parseRefInvoice(c, req.RefInvoiceNo, req.RefInvoiceDate)
+	if !okRef {
+		return
+	}
 	returnNo, errN := nextOutboundNo(c.Request.Context(), q, merchantID, merchantID, "SRET-", "sret:",
 		func(day time.Time) (int64, error) {
 			return q.CountSupplierReturnsSince(c.Request.Context(), sqlcgen.CountSupplierReturnsSinceParams{
@@ -372,6 +456,7 @@ func CreateSupplierReturnHandler(c *gin.Context) {
 		CompanyID: AuthCompanyID(c), MerchantID: merchantID,
 		SupplierID: supplierID, ReturnNo: returnNo,
 		Reason: req.Reason, Note: pgText(req.Note), CreatedBy: AuthUserID(c),
+		RefInvoiceNo: refNo, RefInvoiceDate: refDate,
 	})
 	if err != nil {
 		respondInternalError(c, err)
@@ -392,7 +477,11 @@ func CreateSupplierReturnHandler(c *gin.Context) {
 		respondInternalError(c, err)
 		return
 	}
-	c.JSON(http.StatusCreated, gin.H{"data": supplierReturnJSON(r, saved), "meta": gin.H{}})
+	body := gin.H{"data": supplierReturnJSON(r, saved), "meta": gin.H{}}
+	if !appendSupplierReturnCompliance(c, q, r, body["data"].(gin.H)) {
+		return
+	}
+	c.JSON(http.StatusCreated, body)
 }
 
 // ListSupplierReturnsHandler godoc
@@ -501,7 +590,11 @@ func GetSupplierReturnHandler(c *gin.Context) {
 		respondInternalError(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"data": supplierReturnJSON(r, lines), "meta": gin.H{}})
+	out := gin.H{"data": supplierReturnJSON(r, lines), "meta": gin.H{}}
+	if !appendSupplierReturnCompliance(c, q, r, out["data"].(gin.H)) {
+		return
+	}
+	c.JSON(http.StatusOK, out)
 }
 
 // UpdateSupplierReturnHandler godoc
@@ -527,8 +620,9 @@ func UpdateSupplierReturnHandler(c *gin.Context) {
 	}
 	// Merge Patch (RFC 7396, plan P3b kontrak (d)): decode the body twice —
 	// into the full draft request and the raw key set — so omitted keys keep
-	// the stored value and JSON null clears the field. Only note is clearable;
-	// null on any other registered field → 400 fields.<f>.
+	// the stored value and JSON null clears the field. note + ref_invoice_*
+	// (R-04a) are clearable; null on any other registered field → 400
+	// fields.<f>.
 	raw, errR := c.GetRawData()
 	if errR != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": errR.Error()})
@@ -544,7 +638,9 @@ func UpdateSupplierReturnHandler(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	clearable := map[string]bool{"note": true}
+	// R-04a (plan-02 Task 7): acuan faktur asal boleh dikosongkan — null ATAU
+	// "" = NULL; omit → pertahankan (Merge Patch, pola note).
+	clearable := map[string]bool{"note": true, "ref_invoice_no": true, "ref_invoice_date": true}
 	badFields := map[string]string{}
 	for k, v := range rawFields {
 		if string(v) == "null" && !clearable[k] {
@@ -592,8 +688,28 @@ func UpdateSupplierReturnHandler(c *gin.Context) {
 	if !okP {
 		return
 	}
+	// R-04a: acuan faktur — omit → pertahankan; null ATAU "" → NULL; nilai
+	// divalidasi (tanggal YYYY-MM-DD, no maks 60) SEBELUM tulis apa pun.
+	refNo, refNoSet := pgtype.Text{}, false
+	refDate, refDateSet := pgtype.Date{}, false
+	if _, present := rawFields["ref_invoice_no"]; present {
+		vNo, _, okV := parseRefInvoice(c, req.RefInvoiceNo, nil)
+		if !okV {
+			return
+		}
+		refNo, refNoSet = vNo, true
+	}
+	if _, present := rawFields["ref_invoice_date"]; present {
+		_, vDate, okV := parseRefInvoice(c, nil, req.RefInvoiceDate)
+		if !okV {
+			return
+		}
+		refDate, refDateSet = vDate, true
+	}
 	updated, err := q.UpdateSupplierReturnDraft(c.Request.Context(), sqlcgen.UpdateSupplierReturnDraftParams{
 		SupplierID: supplierID, Reason: req.Reason, Note: noteVal, NoteSet: noteSet,
+		RefInvoiceNo: refNo, RefNoSet: refNoSet,
+		RefInvoiceDate: refDate, RefDateSet: refDateSet,
 		UpdatedBy: AuthUserID(c), ReturnID: r.ID, ExpectedRowVersion: r.RowVersion,
 	})
 	if err != nil {
@@ -612,7 +728,11 @@ func UpdateSupplierReturnHandler(c *gin.Context) {
 		respondInternalError(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"data": supplierReturnJSON(updated, saved), "meta": gin.H{}})
+	body := gin.H{"data": supplierReturnJSON(updated, saved), "meta": gin.H{}}
+	if !appendSupplierReturnCompliance(c, q, updated, body["data"].(gin.H)) {
+		return
+	}
+	c.JSON(http.StatusOK, body)
 }
 
 // allocation is one locked draw from a balance row.
@@ -691,7 +811,7 @@ func PostSupplierReturnHandler(c *gin.Context) {
 	}
 	// Guard every line first: allocate across the locked available balances.
 	type returnPlan struct {
-		Line      sqlcgen.InventorySupplierReturnLine
+		Line      sqlcgen.ListSupplierReturnLinesRow
 		Allocs    []allocation
 		NeedMilli int64
 	}
@@ -778,7 +898,11 @@ func PostSupplierReturnHandler(c *gin.Context) {
 		respondInternalError(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"data": supplierReturnJSON(posted, saved), "meta": gin.H{}})
+	body := gin.H{"data": supplierReturnJSON(posted, saved), "meta": gin.H{}}
+	if !appendSupplierReturnCompliance(c, q, posted, body["data"].(gin.H)) {
+		return
+	}
+	c.JSON(http.StatusOK, body)
 }
 
 type voidOutboundRequest struct {
@@ -940,7 +1064,11 @@ func VoidSupplierReturnHandler(c *gin.Context) {
 		respondInternalError(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"data": supplierReturnJSON(voided, saved), "meta": gin.H{}})
+	body := gin.H{"data": supplierReturnJSON(voided, saved), "meta": gin.H{}}
+	if !appendSupplierReturnCompliance(c, q, voided, body["data"].(gin.H)) {
+		return
+	}
+	c.JSON(http.StatusOK, body)
 }
 
 // §5.2 #2 destructions.

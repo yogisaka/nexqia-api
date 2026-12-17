@@ -1313,3 +1313,87 @@ func TestInterMerchantTransferShippingFields(t *testing.T) {
 		t.Fatalf("line detail incomplete: %v", line0)
 	}
 }
+
+// TestSupplierReturnRefInvoice — R-04a (plan-02 Task 7): acuan faktur asal
+// (no + tanggal YYYY-MM-DD) bisa diisi saat create draf dan diubah lewat
+// PATCH; tanggal tak valid → 400; detail memuat nama supplier, petugas dan
+// SIPA aktif (null untuk user tanpa SIPA) serta kolom cetak per baris.
+func TestSupplierReturnRefInvoice(t *testing.T) {
+	e := grSetup(t, "sretref", "081234620118")
+	supplierID := grCreateSupplier(t, e, "SUP-SR-REF")
+	itemID, unitRowID := grItem(t, e, "SR-REF-1", nil)
+	lotID := cmpReceiptLot(t, e, supplierID, itemID, unitRowID)
+
+	// @AC-1 (a): create dengan ref_invoice_no + ref_invoice_date → detail
+	// memuat keduanya.
+	status, out, id := soCreateReturn(t, e, supplierID, itemID, lotID, "2", map[string]any{
+		"ref_invoice_no":   "FK-20261108-0231",
+		"ref_invoice_date": "2026-11-08",
+	})
+	if status != http.StatusCreated || id == "" {
+		t.Fatalf("create expected 201, got %d: %v", status, out)
+	}
+	data := out["data"].(map[string]any)
+	if data["ref_invoice_no"] != "FK-20261108-0231" || data["ref_invoice_date"] != "2026-11-08" {
+		t.Fatalf("create ref = %v/%v, want FK-20261108-0231/2026-11-08",
+			data["ref_invoice_no"], data["ref_invoice_date"])
+	}
+
+	// @AC-4 (d): detail memuat supplier_name + created_by_name terisi dan
+	// created_by_license null (user uji tanpa SIPA aktif).
+	status, out = grRequest(t, e, http.MethodGet, "/api/v1/supplier-returns/"+id, nil)
+	if status != http.StatusOK {
+		t.Fatalf("detail expected 200, got %d: %v", status, out)
+	}
+	data = out["data"].(map[string]any)
+	if data["supplier_name"] == nil || data["supplier_name"] == "" {
+		t.Fatalf("supplier_name empty: %v", data)
+	}
+	if data["created_by_name"] == nil || data["created_by_name"] == "" {
+		t.Fatalf("created_by_name empty: %v", data)
+	}
+	if data["created_by_license"] != nil {
+		t.Fatalf("created_by_license = %v, want null (tanpa SIPA)", data["created_by_license"])
+	}
+	// Kolom cetak per baris (R-04a): item_name/batch_no/expiry_date/unit_name.
+	line0 := data["lines"].([]any)[0].(map[string]any)
+	if line0["item_name"] == nil || line0["batch_no"] == nil || line0["unit_name"] == nil {
+		t.Fatalf("line print keys missing: %v", line0)
+	}
+
+	// @AC-2 (b): PATCH mengubah ref_invoice_no → detail memuat nilai baru;
+	// field lain (tanggal) tak diubah karena omit.
+	rv := data["row_version"].(float64)
+	patch := map[string]any{
+		"supplier_id": supplierID, "reason": "barang rusak dikirim supplier",
+		"ref_invoice_no": "FK-20261108-0232", "row_version": rv,
+		"lines": []map[string]any{{
+			"item_id": itemID, "lot_id": lotID, "source": "purchase", "base_qty": "2",
+		}},
+	}
+	status, out = grRequest(t, e, http.MethodPatch, "/api/v1/supplier-returns/"+id, patch)
+	if status != http.StatusOK {
+		t.Fatalf("patch expected 200, got %d: %v", status, out)
+	}
+	data = out["data"].(map[string]any)
+	if data["ref_invoice_no"] != "FK-20261108-0232" {
+		t.Fatalf("ref after patch = %v, want FK-20261108-0232", data["ref_invoice_no"])
+	}
+	if data["ref_invoice_date"] != "2026-11-08" {
+		t.Fatalf("ref date after omit = %v, want 2026-11-08 (pertahankan)", data["ref_invoice_date"])
+	}
+
+	// @AC-3 (c): ref_invoice_date bukan YYYY-MM-DD → 400 kontrak.
+	rv = data["row_version"].(float64)
+	bad := map[string]any{
+		"supplier_id": supplierID, "reason": "barang rusak dikirim supplier",
+		"ref_invoice_date": "8/11/2026", "row_version": rv,
+		"lines": []map[string]any{{
+			"item_id": itemID, "lot_id": lotID, "source": "purchase", "base_qty": "2",
+		}},
+	}
+	status, out = grRequest(t, e, http.MethodPatch, "/api/v1/supplier-returns/"+id, bad)
+	if status != http.StatusBadRequest || grErr(out) != "ref_invoice_date harus YYYY-MM-DD" {
+		t.Fatalf("bad date expected 400 ref_invoice_date harus YYYY-MM-DD, got %d: %v", status, out)
+	}
+}
