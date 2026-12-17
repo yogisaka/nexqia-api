@@ -14,6 +14,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -1445,6 +1446,125 @@ func TestInventoryListOpsHistory(t *testing.T) {
 			t.Fatalf("q tanpa hasil total: %v", meta["total"])
 		}
 	})
+}
+
+// ilstHandoverSigJSON — fixture tanda tangan digital, literal PERSIS
+// mreqSigJSON (material_request_test.go, package server; plan-01 Task 4).
+const ilstHandoverSigJSON = `{"strokes":[{"points":[{"x":0.12,"y":0.40},{"x":0.13,"y":0.41}],"color":"#1769aa","width":2,"label":null}],"name":"Penerima Uji","at":"2026-12-16T10:00:00+07:00"}`
+
+// ilstSeedHandoverProof plants one handover_proof row (owner pool bypasses
+// RLS; policy handover_proof_isolation is company-level, migration 000134).
+func ilstSeedHandoverProof(t *testing.T, ctx context.Context, e *ilstEnv, merchantID, ownerType, ownerID, docNo, receiver string) {
+	t.Helper()
+	if _, err := e.pool.Exec(ctx, `
+		INSERT INTO inventory.handover_proof
+			(company_id, merchant_id, owner_type, owner_id, doc_no, receiver_name, signature, created_by)
+		VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8)`,
+		e.companyID, merchantID, ownerType, ownerID, docNo, receiver, ilstHandoverSigJSON, e.userID); err != nil {
+		t.Fatalf("insert handover_proof %s: %v", docNo, err)
+	}
+}
+
+// TestHandoverProofEndpoint — E10 (plan 2026-12-10-inventory-dokumen-bukti
+// plan-02 Task 3, R-08): baca satu bukti serah terima per dokumen.
+// Whitelist ownerType (lainnya 404); guard milik eksplisit karena RLS
+// handover_proof company-level: IMT dibaca pengirim ATAU penerima, owner
+// lain hanya merchant pemilik baris; 403 tanpa inventory.stock.view.
+func TestHandoverProofEndpoint(t *testing.T) {
+	e := ilstSetup(t, "handover", "+62811100333")
+	ctx := context.Background()
+	handoverPath := func(ownerType, ownerID, merchant string) string {
+		return "/api/v1/merchants/" + merchant + "/handovers/" + ownerType + "/" + ownerID
+	}
+
+	// Transfer lengkap (pola Task 2): item + lot + saldo purchase, POST
+	// /stock/transfers dengan receiver_name + signature → bukti SBBK.
+	itemID := ilstSeedItem(t, ctx, e, "ITM-IL-SBBK", "Obat Mutasi Uji", false)
+	lot := ilstSeedLot(t, ctx, e, itemID, "IL-SBBK", time.Now().UTC().AddDate(0, 0, 100).Format("2006-01-02"))
+	ilstSeedBalance(t, ctx, e, e.warehouse, itemID, lot, "purchase", "available", "10000")
+	raw, _ := json.Marshal(map[string]any{
+		"from_location_id": e.warehouse, "to_location_id": e.otherLoc,
+		"receiver_name": "Sari Wulandari", "signature": json.RawMessage(ilstHandoverSigJSON),
+		"lines": []map[string]any{{"item_id": itemID, "lot_id": lot,
+			"source": "purchase", "quantity": "1"}},
+	})
+	rec := accountRequest(e.router, http.MethodPost,
+		"/api/v1/merchants/"+e.merchantID+"/stock/transfers", e.token, e.companyID, e.merchantID, raw)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("transfer expected 201, got %d: %s", rec.Code, rec.Body.String())
+	}
+	created := map[string]any{}
+	_ = json.Unmarshal(rec.Body.Bytes(), &created)
+	createdData, _ := created["data"].(map[string]any)
+	transferID, _ := createdData["transfer_id"].(string)
+	if transferID == "" {
+		t.Fatalf("missing transfer_id: %v", createdData)
+	}
+
+	// (1) stock_transfer → 200: receiver_name terisi + doc_no SBBK-.
+	status, out := ilstGetPath(t, e, handoverPath("stock_transfer", transferID, e.merchantID), "")
+	if status != http.StatusOK {
+		t.Fatalf("GET handover stock_transfer: %d %v", status, out)
+	}
+	proof, _ := out["data"].(map[string]any)
+	if proof["receiver_name"] != "Sari Wulandari" {
+		t.Fatalf("receiver_name = %v, want Sari Wulandari", proof["receiver_name"])
+	}
+	docNo, _ := proof["doc_no"].(string)
+	if !strings.HasPrefix(docNo, "SBBK-") {
+		t.Fatalf("doc_no = %q, want prefix SBBK-", docNo)
+	}
+	if _, ok := proof["signature"]; !ok {
+		t.Fatalf("signature hilang: %v", proof)
+	}
+	if proof["signed_at"] == nil {
+		t.Fatalf("signed_at = %v, want terisi", proof["signed_at"])
+	}
+
+	// (2) material_request dengan uuid acak (belum ada bukti) → 404.
+	status, out = ilstGetPath(t, e, handoverPath("material_request",
+		"11111111-1111-4111-8111-111111111111", e.merchantID), "")
+	if status != http.StatusNotFound || out["error"] != "not_found" {
+		t.Fatalf("material_request acak expected 404 not_found, got %d: %v", status, out)
+	}
+
+	// (3) ownerType di luar whitelist → 404.
+	status, out = ilstGetPath(t, e, handoverPath("tidak_ada", transferID, e.merchantID), "")
+	if status != http.StatusNotFound || out["error"] != "not_found" {
+		t.Fatalf("ownerType tidak_ada expected 404 not_found, got %d: %v", status, out)
+	}
+
+	// (4) staf tanpa inventory.stock.view → 403.
+	noPerm := ilstStaffToken(t, ctx, e, "noperm")
+	rec = accountRequest(e.router, http.MethodGet,
+		handoverPath("stock_transfer", transferID, e.merchantID), noPerm, e.companyID, e.merchantID, nil)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("GET tanpa izin expected 403, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// (5) IMT: bukti milik merchant PENERIMA (second), dibaca PENGIRIM
+	// (merchant from) → 200 — RLS handover_proof company-level, guard
+	// from/to mengizinkan kedua pihak.
+	secondMerchant, secondLoc := ilstSeedSecondMerchant(t, ctx, e, "HO")
+	imtID := ilstSeedIMT(t, ctx, e, secondMerchant, secondLoc, "IMT-SBBK-1")
+	ilstSeedHandoverProof(t, ctx, e, secondMerchant, "inter_merchant_transfer", imtID, "IMT-SBBK-1", "Penerima Cabang")
+	status, out = ilstGetPath(t, e, handoverPath("inter_merchant_transfer", imtID, e.merchantID), "")
+	if status != http.StatusOK {
+		t.Fatalf("GET handover IMT sebagai pengirim: %d %v", status, out)
+	}
+	if proof, _ = out["data"].(map[string]any); proof["receiver_name"] != "Penerima Cabang" {
+		t.Fatalf("IMT receiver_name = %v, want Penerima Cabang", proof["receiver_name"])
+	}
+
+	// (6) material_request milik merchant LAIN (company sama) → 404
+	// (guard milik, bukan RLS).
+	ilstSeedHandoverProof(t, ctx, e, secondMerchant, "material_request",
+		"22222222-2222-4222-8222-222222222222", "SBBK-LAIN-1", "Penerima Merchant Lain")
+	status, out = ilstGetPath(t, e, handoverPath("material_request",
+		"22222222-2222-4222-8222-222222222222", e.merchantID), "")
+	if status != http.StatusNotFound || out["error"] != "not_found" {
+		t.Fatalf("material_request merchant lain expected 404 not_found, got %d: %v", status, out)
+	}
 }
 
 // TestInventoryListStockCounts — envelope opname list (Task 3 b): kunci

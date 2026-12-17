@@ -76,6 +76,11 @@ func RegisterStockRoutes(rg *gin.RouterGroup) {
 	// Task 6 (b)): read-only, PermStockView di dalam handler.
 	rg.GET("/merchants/:id/stock-levels", GetStockLevelsHandler)
 	rg.GET("/merchants/:id/stock/ops-history", StockOpsHistoryHandler)
+	// Bukti serah terima (plan 2026-12-10-inventory-dokumen-bukti plan-02
+	// Task 3, E10): read one signed handover proof per owner document,
+	// PermStockView + guard milik di dalam handler.
+	rg.GET("/merchants/:id/handovers/:ownerType/:ownerId",
+		AccessLog("handover_proof", "read", ":ownerId"), GetHandoverProofHandler)
 	rg.GET("/merchants/:id/stock-counts", ListStockCountsHandler)
 	rg.GET("/merchants/:id/stock-counts/last", StockCountsLastHandler)
 	rg.GET("/stock-counts/:id", GetStockCountDetailHandler)
