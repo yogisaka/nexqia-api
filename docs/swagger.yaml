@@ -733,6 +733,8 @@ definitions:
     type: object
   server.createMerchantRequest:
     properties:
+      address:
+        type: string
       bpjs_ppk_code:
         type: string
       company_id:
@@ -740,6 +742,8 @@ definitions:
       kemkes_facility_code:
         type: string
       name:
+        type: string
+      phone:
         type: string
       timezone:
         type: string
@@ -1453,25 +1457,6 @@ definitions:
     - status
     type: object
   server.interMerchantTransferRequest:
-    properties:
-      from_location_id:
-        type: string
-      lines:
-        items:
-          $ref: '#/definitions/server.interMerchantTransferLineRequest'
-        minItems: 1
-        type: array
-      note:
-        type: string
-      to_location_id:
-        type: string
-      to_merchant_id:
-        type: string
-    required:
-    - from_location_id
-    - lines
-    - to_location_id
-    - to_merchant_id
     type: object
   server.itemIngredientInput:
     properties:
@@ -2695,22 +2680,6 @@ definitions:
     - source
     type: object
   server.stockTransferRequest:
-    properties:
-      from_location_id:
-        type: string
-      lines:
-        items:
-          $ref: '#/definitions/server.stockTransferLineRequest'
-        minItems: 1
-        type: array
-      to_location_id:
-        type: string
-      transfer_date:
-        type: string
-    required:
-    - from_location_id
-    - lines
-    - to_location_id
     type: object
   server.stockUsageRequest:
     properties:
@@ -2781,6 +2750,11 @@ definitions:
       note:
         type: string
       reason:
+        type: string
+      ref_invoice_date:
+        type: string
+      ref_invoice_no:
+        description: 'R-04a: acuan faktur asal (opsional, draft saja). "" = NULL.'
         type: string
       row_version:
         type: integer
@@ -3065,6 +3039,8 @@ definitions:
     type: object
   server.updateMerchantRequest:
     properties:
+      address:
+        type: string
       bpjs_ppk_code:
         type: string
       is_active:
@@ -3072,6 +3048,8 @@ definitions:
       kemkes_facility_code:
         type: string
       name:
+        type: string
+      phone:
         type: string
       timezone:
         type: string
@@ -8647,6 +8625,29 @@ paths:
       tags:
       - department
   /destructions/{id}:
+    delete:
+      parameters:
+      - description: Destruction UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "409":
+          description: Conflict
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Delete a draft destruction
+      tags:
+      - inventory
     get:
       parameters:
       - description: Destruction UUID
@@ -9974,6 +9975,47 @@ paths:
       summary: Delete one attached receipt document
       tags:
       - inventory
+  /goods-receipts/{id}/attachments/{mediaId}/content:
+    get:
+      description: |-
+        Streams the object from storage; anyone who can open the
+        receipt (list access) can download its documents.
+      parameters:
+      - description: Active merchant UUID
+        in: header
+        name: X-Merchant-ID
+        required: true
+        type: string
+      - description: Receipt UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Media UUID
+        in: path
+        name: mediaId
+        required: true
+        type: string
+      produces:
+      - application/octet-stream
+      responses:
+        "200":
+          description: OK
+          schema:
+            type: string
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "503":
+          description: Service Unavailable
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Download one attached receipt document (streams the stored object)
+      tags:
+      - inventory
   /goods-receipts/{id}/post:
     post:
       parameters:
@@ -10294,6 +10336,29 @@ paths:
       tags:
       - integration
   /inter-merchant-transfers/{id}:
+    delete:
+      parameters:
+      - description: Transfer UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "409":
+          description: Conflict
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Delete a draft inter-merchant transfer
+      tags:
+      - inventory
     get:
       parameters:
       - description: Transfer UUID
@@ -10369,6 +10434,64 @@ paths:
       security:
       - BearerAuth: []
       summary: Receive an in-transit transfer (transfer_in moves + HPP at receiver)
+      tags:
+      - inventory
+  /inter-merchant-transfers/{id}/send:
+    post:
+      parameters:
+      - description: Transfer UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "409":
+          description: Conflict
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Send a draft transfer (lock balances, transfer_out moves, serials)
+      tags:
+      - inventory
+  /inter-merchant-transfers/{id}/shipping:
+    patch:
+      consumes:
+      - application/json
+      parameters:
+      - description: Transfer UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "409":
+          description: Conflict
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Update shipping fields of a draft or sent transfer (E2)
       tags:
       - inventory
   /inventory/categories:
@@ -12061,6 +12184,173 @@ paths:
       summary: List a merchant's display boards
       tags:
       - display-board
+  /merchants/{id}/document-attachments/{ownerType}/{ownerId}:
+    get:
+      parameters:
+      - description: Active merchant UUID
+        in: header
+        name: X-Merchant-ID
+        required: true
+        type: string
+      - description: inter_merchant_transfer|supplier_return|consignment_settlement|destruction
+        in: path
+        name: ownerType
+        required: true
+        type: string
+      - description: Owner document UUID
+        in: path
+        name: ownerId
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+      security:
+      - BearerAuth: []
+      summary: List documents attached to one owner document
+      tags:
+      - inventory
+    post:
+      consumes:
+      - multipart/form-data
+      parameters:
+      - description: Active merchant UUID
+        in: header
+        name: X-Merchant-ID
+        required: true
+        type: string
+      - description: inter_merchant_transfer|supplier_return|consignment_settlement|destruction
+        in: path
+        name: ownerType
+        required: true
+        type: string
+      - description: Owner document UUID
+        in: path
+        name: ownerId
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "201":
+          description: Created
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Upload a document attachment (multipart file, ≤5 MB, pdf/jpeg/png/webp)
+      tags:
+      - inventory
+  /merchants/{id}/document-attachments/{ownerType}/{ownerId}/{mediaId}:
+    delete:
+      parameters:
+      - description: Active merchant UUID
+        in: header
+        name: X-Merchant-ID
+        required: true
+        type: string
+      - description: inter_merchant_transfer|supplier_return|consignment_settlement|destruction
+        in: path
+        name: ownerType
+        required: true
+        type: string
+      - description: Owner document UUID
+        in: path
+        name: ownerId
+        required: true
+        type: string
+      - description: Media UUID
+        in: path
+        name: mediaId
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "409":
+          description: Conflict
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Delete one attached document
+      tags:
+      - inventory
+  /merchants/{id}/document-attachments/{ownerType}/{ownerId}/{mediaId}/content:
+    get:
+      parameters:
+      - description: Active merchant UUID
+        in: header
+        name: X-Merchant-ID
+        required: true
+        type: string
+      - description: inter_merchant_transfer|supplier_return|consignment_settlement|destruction
+        in: path
+        name: ownerType
+        required: true
+        type: string
+      - description: Owner document UUID
+        in: path
+        name: ownerId
+        required: true
+        type: string
+      - description: Media UUID
+        in: path
+        name: mediaId
+        required: true
+        type: string
+      produces:
+      - application/octet-stream
+      responses:
+        "200":
+          description: OK
+          schema:
+            type: string
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "503":
+          description: Service Unavailable
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Download one attached document (streams the stored object)
+      tags:
+      - inventory
   /merchants/{id}/emergency-kits:
     get:
       parameters:
@@ -12775,6 +13065,44 @@ paths:
       summary: Export goods receipts as CSV
       tags:
       - inventory
+  /merchants/{id}/handovers/{ownerType}/{ownerId}:
+    get:
+      parameters:
+      - description: Merchant UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: inter_merchant_transfer|material_request|stock_transfer
+        in: path
+        name: ownerType
+        required: true
+        type: string
+      - description: Owner document UUID
+        in: path
+        name: ownerId
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Read one signed handover proof (SBBK)
+      tags:
+      - inventory
   /merchants/{id}/integration/satusehat:
     get:
       description: Returns the configuration shape (configured/base_url/config/is_active/credential_set)
@@ -12944,7 +13272,7 @@ paths:
             $ref: '#/definitions/server.apiErrorResponse'
       security:
       - BearerAuth: []
-      summary: Send an inter-merchant transfer (status sent, transfer_out moves)
+      summary: Create a draft inter-merchant transfer (no stock movement yet)
       tags:
       - inventory
   /merchants/{id}/inter-merchant-transfers/export.csv:
@@ -13446,6 +13774,10 @@ paths:
           description: OK
           schema:
             $ref: '#/definitions/server.apiResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
         "403":
           description: Forbidden
           schema:
@@ -14112,6 +14444,35 @@ paths:
       security:
       - BearerAuth: []
       summary: Create a purchase-request draft with lines
+      tags:
+      - inventory
+  /merchants/{id}/purchase-requests/{requestId}:
+    get:
+      parameters:
+      - description: Merchant UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Purchase request UUID
+        in: path
+        name: requestId
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Fetch one purchase request with lines and print names
       tags:
       - inventory
   /merchants/{id}/purchase-requests/export.csv:
@@ -15167,7 +15528,7 @@ paths:
             $ref: '#/definitions/server.apiErrorResponse'
       security:
       - BearerAuth: []
-      summary: Replace the min/max set for each location sent
+      summary: Upsert min/max rows sent (per item×location); other rows untouched
       tags:
       - inventory
   /merchants/{id}/stock-levels/export.csv:
@@ -15468,6 +15829,10 @@ paths:
       - description: Search item name, lot batch no, or reason (ILIKE)
         in: query
         name: q
+        type: string
+      - description: Filter by ref UUID (e.g. transfer_id)
+        in: query
+        name: ref_id
         type: string
       - description: Page size (fallback default 20)
         in: query
