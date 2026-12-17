@@ -482,6 +482,21 @@ func GetConsignmentSettlementHandler(c *gin.Context) {
 		"created_by_name": createdByName.CreatedByName,
 		"lines":           lines,
 	}
+	// created_by_license (plan-02 Task 8, spec R-05): SIPA AKTIF milik
+	// created_by sebagai string|null — bentuk issued_by_license Task 1
+	// (material_request.go), BUKAN objek receiver_license GR.
+	if header.CreatedBy.Valid {
+		if sipa, errS := q.GetActiveSipaByUser(c.Request.Context(), header.CreatedBy); errS == nil {
+			data["created_by_license"] = sipa.LicenseNumber
+		} else if !errors.Is(errS, pgx.ErrNoRows) {
+			respondInternalError(c, errS)
+			return
+		} else {
+			data["created_by_license"] = nil
+		}
+	} else {
+		data["created_by_license"] = nil
+	}
 	c.JSON(http.StatusOK, gin.H{"data": data, "meta": gin.H{}})
 }
 

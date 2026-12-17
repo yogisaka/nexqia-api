@@ -37,6 +37,8 @@ const (
 func RegisterProcurementRoutes(rg *gin.RouterGroup) {
 	rg.POST("/merchants/:id/purchase-requests", CreatePurchaseRequestHandler)
 	rg.GET("/merchants/:id/purchase-requests", ListPurchaseRequestsHandler)
+	rg.GET("/merchants/:id/purchase-requests/:requestId",
+		AccessLog("purchase_request", "read", "requestId"), GetPurchaseRequestHandler)
 	rg.PATCH("/purchase-requests/:id", PatchPurchaseRequestHandler)
 	rg.POST("/purchase-requests/:id/submit", SubmitPurchaseRequestHandler)
 	rg.POST("/purchase-requests/:id/approve", ApprovePurchaseRequestHandler)
@@ -386,6 +388,10 @@ func ListPurchaseRequestsHandler(c *gin.Context) {
 		for _, r := range rows {
 			data = append(data, purchaseRequestJSON(r, grouped[r.ID]))
 		}
+		if err := applyPurchaseRequestListCompliance(ctx, q, rows, data); err != nil {
+			respondInternalError(c, err)
+			return
+		}
 		c.JSON(http.StatusOK, gin.H{"data": data, "meta": gin.H{}})
 		return
 	}
@@ -421,7 +427,24 @@ func ListPurchaseRequestsHandler(c *gin.Context) {
 	for _, r := range rows {
 		data = append(data, purchaseRequestJSON(r, grouped[r.ID]))
 	}
+	if err := applyPurchaseRequestListCompliance(ctx, q, rows, data); err != nil {
+		respondInternalError(c, err)
+		return
+	}
 	c.JSON(http.StatusOK, gin.H{"data": data, "meta": gin.H{"limit": limit, "offset": offset, "total": total}})
+}
+
+// applyPurchaseRequestListCompliance overlays the print keys onto a rendered
+// PR list (pola applyPurchaseRequestCompliance, satu query per batch).
+func applyPurchaseRequestListCompliance(ctx context.Context, q *sqlcgen.Queries, rows []sqlcgen.InventoryPurchaseRequest, data []gin.H) error {
+	if len(rows) == 0 {
+		return nil
+	}
+	ids := make([]pgtype.UUID, 0, len(rows))
+	for _, r := range rows {
+		ids = append(ids, r.ID)
+	}
+	return applyPurchaseRequestCompliance(ctx, q, ids, data)
 }
 
 // listPurchaseRequestLinesGrouped fetches all lines for the given PR rows in
@@ -444,6 +467,121 @@ func listPurchaseRequestLinesGrouped(ctx context.Context, q *sqlcgen.Queries, ro
 		grouped[l.RequestID] = append(grouped[l.RequestID], l)
 	}
 	return grouped, nil
+}
+
+// appendPurchaseRequestCompliance overlays the document-print keys (plan
+// 2026-12-10-inventory-dokumen-bukti Task 8, spec R-10) onto a rendered PR
+// map: created_by_name, submitted_by_name (string|null), decided_by_name
+// (string|null), location_name and the per-line item_name/unit_name. Writes
+// the response and returns false on failure.
+func appendPurchaseRequestCompliance(c *gin.Context, q *sqlcgen.Queries, r sqlcgen.InventoryPurchaseRequest, out gin.H) bool {
+	data := []gin.H{out}
+	if err := applyPurchaseRequestCompliance(c.Request.Context(), q, []pgtype.UUID{r.ID}, data); err != nil {
+		respondInternalError(c, err)
+		return false
+	}
+	return true
+}
+
+// applyPurchaseRequestCompliance fetches the PR print columns and line names
+// in two batched queries and overlays them onto the rendered rows (index-
+// aligned with ids). Shared by the detail handler and both list shapes.
+func applyPurchaseRequestCompliance(ctx context.Context, q *sqlcgen.Queries, ids []pgtype.UUID, data []gin.H) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	comp, err := q.ListPurchaseRequestComplianceByIDs(ctx, ids)
+	if err != nil {
+		return err
+	}
+	byID := make(map[pgtype.UUID]sqlcgen.ListPurchaseRequestComplianceByIDsRow, len(comp))
+	for _, cr := range comp {
+		byID[cr.ID] = cr
+	}
+	for i, r := range ids {
+		cr, ok := byID[r]
+		if !ok {
+			continue
+		}
+		data[i]["created_by_name"] = cr.CreatedByName
+		// sqlc renders the (SQL-nullable) decision names as string; empty
+		// string = NULL user → JSON null (string|null, kontrak Task 8).
+		data[i]["submitted_by_name"] = textOrNil(pgtype.Text{String: cr.SubmittedByName, Valid: cr.SubmittedByName != ""})
+		data[i]["decided_by_name"] = textOrNil(pgtype.Text{String: cr.DecidedByName, Valid: cr.DecidedByName != ""})
+		data[i]["location_name"] = cr.LocationName
+	}
+	lines, err := q.ListPurchaseRequestComplianceLinesByIDs(ctx, ids)
+	if err != nil {
+		return err
+	}
+	for _, cl := range lines {
+		// ids and data are index-aligned; find the owning rendered row.
+		rowIdx := -1
+		for i, r := range ids {
+			if r == cl.RequestID {
+				rowIdx = i
+				break
+			}
+		}
+		if rowIdx < 0 {
+			continue
+		}
+		rendered, _ := data[rowIdx]["lines"].([]gin.H)
+		for _, rl := range rendered {
+			if rl["id"] == cl.ID.String() {
+				rl["item_name"] = cl.ItemName
+				rl["unit_name"] = cl.UnitName
+			}
+		}
+	}
+	return nil
+}
+
+// GetPurchaseRequestHandler godoc
+// @Summary Fetch one purchase request with lines and print names
+// @Tags inventory
+// @Produce json
+// @Security BearerAuth
+// @Param id path string true "Merchant UUID"
+// @Param requestId path string true "Purchase request UUID"
+// @Success 200 {object} apiResponse
+// @Failure 404 {object} apiErrorResponse
+// @Router /merchants/{id}/purchase-requests/{requestId} [get]
+func GetPurchaseRequestHandler(c *gin.Context) {
+	merchantID, ok := parseUUID(c.Param("id"))
+	if !ok {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid id"})
+		return
+	}
+	if !RequirePermissionForMerchant(c, PermPurchaseRequest, merchantID) {
+		return
+	}
+	prID, okP := parseUUID(c.Param("requestId"))
+	if !okP {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid id"})
+		return
+	}
+	q := sqlcgen.New(TxFromContext(c))
+	// RLS hides other merchants' rows → 404 not_found (kontrak Task 8).
+	pr, err := q.GetPurchaseRequestByID(c.Request.Context(), prID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		c.JSON(http.StatusNotFound, gin.H{"error": "not_found"})
+		return
+	}
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	lines, err := q.ListPurchaseRequestLines(c.Request.Context(), pr.ID)
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	out := purchaseRequestJSON(pr, lines)
+	if !appendPurchaseRequestCompliance(c, q, pr, out) {
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"data": out, "meta": gin.H{}})
 }
 
 // PatchPurchaseRequestHandler godoc

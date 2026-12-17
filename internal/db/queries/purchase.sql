@@ -112,6 +112,37 @@ SELECT * FROM inventory.purchase_request_line
 WHERE request_id = ANY($1::uuid[])
 ORDER BY request_id, created_at, id;
 
+-- Plan 2026-12-10-inventory-dokumen-bukti Task 8 (spec R-10): kolom cetak
+-- PR — nama lokasi + nama petugas (pemohon/submit/keputusan, COALESCE
+-- person.full_name, username; NULL tetap NULL → string|null di JSON).
+-- name: ListPurchaseRequestComplianceByIDs :many
+SELECT pr.id,
+       loc.name AS location_name,
+       COALESCE(pc.full_name, uc.username, '')::text AS created_by_name,
+       COALESCE(ps.full_name, us.username, '')::text AS submitted_by_name,
+       COALESCE(pd.full_name, ud.username, '')::text AS decided_by_name
+FROM inventory.purchase_request pr
+JOIN core.location loc ON loc.id = pr.location_id
+LEFT JOIN core.app_user uc ON uc.id = pr.created_by
+LEFT JOIN core.person pc ON pc.id = uc.person_id
+LEFT JOIN core.app_user us ON us.id = pr.submitted_by
+LEFT JOIN core.person ps ON ps.id = us.person_id
+LEFT JOIN core.app_user ud ON ud.id = pr.decided_by
+LEFT JOIN core.person pd ON pd.id = ud.person_id
+WHERE pr.id = ANY($1::uuid[]);
+
+-- Plan-02 Task 8 (spec R-10): nama barang + satuan per baris PR.
+-- name: ListPurchaseRequestComplianceLinesByIDs :many
+SELECT l.request_id, l.id,
+       i.name AS item_name,
+       un.name AS unit_name
+FROM inventory.purchase_request_line l
+JOIN inventory.item i ON i.id = l.item_id
+JOIN inventory.item_unit iu ON iu.id = l.item_unit_id
+JOIN inventory.unit un ON un.id = iu.unit_id
+WHERE l.request_id = ANY($1::uuid[])
+ORDER BY l.request_id, l.created_at, l.id;
+
 -- name: MarkPurchaseRequestSubmitted :one
 UPDATE inventory.purchase_request SET
     status = 'submitted', submitted_at = now(), submitted_by = $2, updated_by = $2

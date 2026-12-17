@@ -978,3 +978,86 @@ func TestPurchaseListCarriesLines(t *testing.T) {
 		}
 	}
 }
+
+// TestPurchaseRequestDetailAndNames — detail endpoint + print names (plan
+// 2026-12-10-inventory-dokumen-bukti Task 8, spec R-10): created_by_name,
+// location_name and per-line item_name/unit_name on a fresh draft; after
+// submit + approve submitted_by_name and decided_by_name fill in; an unknown
+// id is 404 {"error":"not_found"}.
+func TestPurchaseRequestDetailAndNames(t *testing.T) {
+	e := grSetup(t, "prdetail", "081234630016")
+	itemID, unitID := grItem(t, e, "PR-DETAIL-1", nil)
+
+	// PR draft with two lines.
+	status, out := grRequest(t, e, http.MethodPost,
+		"/api/v1/merchants/"+e.merchantID+"/purchase-requests", map[string]any{
+			"location_id": e.locationID, "needed_on": grToday(7),
+			"lines": []map[string]any{
+				{"item_id": itemID, "item_unit_id": unitID, "pack_qty": "3"},
+				{"item_id": itemID, "item_unit_id": unitID, "pack_qty": "5"},
+			},
+		})
+	if status != http.StatusCreated {
+		t.Fatalf("create PR expected 201, got %d: %v", status, out)
+	}
+	prID := out["data"].(map[string]any)["id"].(string)
+
+	getDetail := func() map[string]any {
+		t.Helper()
+		st, body := grRequest(t, e, http.MethodGet,
+			"/api/v1/merchants/"+e.merchantID+"/purchase-requests/"+prID, nil)
+		if st != http.StatusOK {
+			t.Fatalf("get PR detail expected 200, got %d: %v", st, body)
+		}
+		return body["data"].(map[string]any)
+	}
+
+	// Fresh draft: created_by_name, location_name, line names filled.
+	data := getDetail()
+	if v, _ := data["created_by_name"].(string); v == "" {
+		t.Fatalf("created_by_name empty: %v", data)
+	}
+	if v, _ := data["location_name"].(string); v == "" {
+		t.Fatalf("location_name empty: %v", data)
+	}
+	prLines, _ := data["lines"].([]any)
+	if len(prLines) != 2 {
+		t.Fatalf("detail lines = %d, want 2: %v", len(prLines), data["lines"])
+	}
+	first := prLines[0].(map[string]any)
+	if v, _ := first["item_name"].(string); v == "" {
+		t.Fatalf("line item_name empty: %v", first)
+	}
+	if v, _ := first["unit_name"].(string); v == "" {
+		t.Fatalf("line unit_name empty: %v", first)
+	}
+
+	// Draft decision names stay null before submit.
+	if data["submitted_by_name"] != nil || data["decided_by_name"] != nil {
+		t.Fatalf("draft decision names = %v/%v, want null",
+			data["submitted_by_name"], data["decided_by_name"])
+	}
+
+	// Submit + approve then re-read: decision names fill in.
+	for _, action := range []string{"submit", "approve"} {
+		st, body := grRequest(t, e, http.MethodPost,
+			"/api/v1/purchase-requests/"+prID+"/"+action, nil)
+		if st != http.StatusOK {
+			t.Fatalf("PR %s expected 200, got %d: %v", action, st, body)
+		}
+	}
+	data = getDetail()
+	if v, _ := data["submitted_by_name"].(string); v == "" {
+		t.Fatalf("submitted_by_name empty after submit: %v", data)
+	}
+	if v, _ := data["decided_by_name"].(string); v == "" {
+		t.Fatalf("decided_by_name empty after approve: %v", data)
+	}
+
+	// Unknown id → 404 {"error":"not_found"} (UUID literal valid).
+	st, body := grRequest(t, e, http.MethodGet,
+		"/api/v1/merchants/"+e.merchantID+"/purchase-requests/00000000-0000-0000-0000-000000000001", nil)
+	if st != http.StatusNotFound || body["error"] != "not_found" {
+		t.Fatalf("unknown id expected 404 not_found, got %d: %v", st, body)
+	}
+}
