@@ -799,6 +799,7 @@ WHERE (sqlc.narg('q')::text IS NULL OR i.name ILIKE '%' || sqlc.narg('q') || '%'
 -- name: ListStockOpsHistoryPaged :many
 SELECT m.id, m.move_type AS kind, m.item_id, i.code AS item_code,
        i.name AS item_name, m.location_id, loc.name AS location_name,
+       l.expiry_date, un.code AS unit_name,
        m.lot_id, l.batch_no, m.quantity AS qty_delta, m.source, m.reason,
        m.ref_id, m.created_at,
        COALESCE(m.effective_date::timestamptz, m.created_at) AS effective_at,
@@ -809,11 +810,13 @@ JOIN core.location loc ON loc.id = m.location_id
 JOIN inventory.lot l ON l.id = m.lot_id
 LEFT JOIN core.app_user u ON u.id = m.created_by
 LEFT JOIN core.person p ON p.id = u.person_id
+LEFT JOIN inventory.unit un ON un.id = i.base_unit_id
 WHERE m.merchant_id = $1
   AND (sqlc.narg('kinds')::text[] IS NULL OR m.move_type = ANY (sqlc.narg('kinds')))
   AND (sqlc.narg('item_id')::uuid IS NULL OR m.item_id = sqlc.narg('item_id'))
   AND (sqlc.narg('location_id')::uuid IS NULL OR m.location_id = sqlc.narg('location_id'))
   AND (sqlc.narg('source')::text IS NULL OR m.source = sqlc.narg('source'))
+  AND (sqlc.narg('ref_id')::uuid IS NULL OR m.ref_id = sqlc.narg('ref_id'))
   AND (sqlc.narg('from_date')::date IS NULL OR m.move_date >= sqlc.narg('from_date'))
   AND (sqlc.narg('to_date')::date IS NULL OR m.move_date <= sqlc.narg('to_date'))
   AND (sqlc.narg('q')::text IS NULL OR i.name ILIKE '%' || sqlc.narg('q') || '%'
@@ -833,6 +836,7 @@ WHERE m.merchant_id = $1
   AND (sqlc.narg('item_id')::uuid IS NULL OR m.item_id = sqlc.narg('item_id'))
   AND (sqlc.narg('location_id')::uuid IS NULL OR m.location_id = sqlc.narg('location_id'))
   AND (sqlc.narg('source')::text IS NULL OR m.source = sqlc.narg('source'))
+  AND (sqlc.narg('ref_id')::uuid IS NULL OR m.ref_id = sqlc.narg('ref_id'))
   AND (sqlc.narg('from_date')::date IS NULL OR m.move_date >= sqlc.narg('from_date'))
   AND (sqlc.narg('to_date')::date IS NULL OR m.move_date <= sqlc.narg('to_date'))
   AND (sqlc.narg('q')::text IS NULL OR i.name ILIKE '%' || sqlc.narg('q') || '%'

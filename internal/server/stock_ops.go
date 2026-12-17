@@ -1769,6 +1769,7 @@ func validOpsHistoryKind(k string) bool {
 // @Param date_from query string false "YYYY-MM-DD inclusive"
 // @Param date_to query string false "YYYY-MM-DD inclusive"
 // @Param q query string false "Search item name, lot batch no, or reason (ILIKE)"
+// @Param ref_id query string false "Filter by ref UUID (e.g. transfer_id)"
 // @Param limit query int false "Page size (fallback default 20)"
 // @Param offset query int false "Page offset"
 // @Success 200 {object} apiResponse
@@ -1810,6 +1811,18 @@ func StockOpsHistoryHandler(c *gin.Context) {
 	if !okT {
 		return
 	}
+	// E11 (plan 2026-12-10-inventory-dokumen-bukti plan-02 Task 4): filter
+	// opsional ref_id — bukan uuid → 400 INVALID_PARAM (kontrak literal);
+	// kosong = filter mati = perilaku lama.
+	var refID pgtype.UUID
+	if raw := c.Query("ref_id"); raw != "" {
+		id, okR := parseUUID(raw)
+		if !okR {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "INVALID_PARAM"})
+			return
+		}
+		refID = id
+	}
 	limit, offset := paginationParamsDefault(c, 20)
 	q := sqlcgen.New(TxFromContext(c))
 	filters := sqlcgen.CountStockOpsHistoryParams{
@@ -1820,6 +1833,7 @@ func StockOpsHistoryHandler(c *gin.Context) {
 		Source:     nargQueryText(c, "source"),
 		FromDate:   fromDate,
 		ToDate:     toDate,
+		RefID:      refID,
 		Q:          nargQueryText(c, "q"),
 	}
 	rows, err := q.ListStockOpsHistoryPaged(c.Request.Context(), sqlcgen.ListStockOpsHistoryPagedParams{
@@ -1830,6 +1844,7 @@ func StockOpsHistoryHandler(c *gin.Context) {
 		Source:     filters.Source,
 		FromDate:   filters.FromDate,
 		ToDate:     filters.ToDate,
+		RefID:      filters.RefID,
 		Q:          filters.Q,
 		Limit:      pgtype.Int4{Int32: limit, Valid: true},
 		Offset:     pgtype.Int4{Int32: offset, Valid: true},
@@ -1862,6 +1877,8 @@ func StockOpsHistoryHandler(c *gin.Context) {
 			"qty_delta":       numericExact(r.QtyDelta),
 			"source":          r.Source,
 			"reason":          textOrNil(r.Reason),
+			"expiry_date":     dateOrNil(r.ExpiryDate),
+			"unit_name":       textOrNil(r.UnitName),
 			"ref_id":          uuidOrNil(r.RefID),
 			"effective_date":  tsOrNil(r.EffectiveAt),
 			"created_at":      tsOrNil(r.CreatedAt),

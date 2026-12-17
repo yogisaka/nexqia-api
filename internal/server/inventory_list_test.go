@@ -1448,6 +1448,78 @@ func TestInventoryListOpsHistory(t *testing.T) {
 	})
 }
 
+// TestInventoryListOpsHistoryByRefId — E11 (plan 2026-12-10-inventory-dokumen-bukti
+// plan-02 Task 4): param query ref_id memfilter move ber-ref itu; baris list
+// memuat expiry_date + unit_name; tanpa ref_id = perilaku lama; ref_id bukan
+// uuid → 400 INVALID_PARAM.
+func TestInventoryListOpsHistoryByRefId(t *testing.T) {
+	e := ilstSetup(t, "opsref", "+62811100334")
+	ctx := context.Background()
+
+	// Transfer lengkap (pola Task 3): item + lot + saldo purchase, POST
+	// /stock/transfers dengan receiver_name + signature.
+	itemID := ilstSeedItem(t, ctx, e, "ITM-IL-REF", "Obat Mutasi Ref", false)
+	lot := ilstSeedLot(t, ctx, e, itemID, "IL-REF", time.Now().UTC().AddDate(0, 0, 100).Format("2006-01-02"))
+	ilstSeedBalance(t, ctx, e, e.warehouse, itemID, lot, "purchase", "available", "10000")
+	raw, _ := json.Marshal(map[string]any{
+		"from_location_id": e.warehouse, "to_location_id": e.otherLoc,
+		"receiver_name": "Sari Wulandari", "signature": json.RawMessage(ilstHandoverSigJSON),
+		"lines": []map[string]any{{"item_id": itemID, "lot_id": lot,
+			"source": "purchase", "quantity": "1"}},
+	})
+	rec := accountRequest(e.router, http.MethodPost,
+		"/api/v1/merchants/"+e.merchantID+"/stock/transfers", e.token, e.companyID, e.merchantID, raw)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("transfer expected 201, got %d: %s", rec.Code, rec.Body.String())
+	}
+	created := map[string]any{}
+	_ = json.Unmarshal(rec.Body.Bytes(), &created)
+	createdData, _ := created["data"].(map[string]any)
+	transferID, _ := createdData["transfer_id"].(string)
+	if transferID == "" {
+		t.Fatalf("missing transfer_id: %v", createdData)
+	}
+
+	// ref_id=<transfer_id> → tepat 2 baris (transfer_out + transfer_in),
+	// keduanya memuat expiry_date (string|null) dan unit_name terisi.
+	// @AC-30: filter ref_id mengembalikan pasangan move transfer itu saja.
+	status, out := ilstGetPath(t, e, ilstOpsHistoryPath(e),
+		"?kind=transfer_out,transfer_in&ref_id="+transferID)
+	if status != http.StatusOK {
+		t.Fatalf("GET ref_id: %d %v", status, out)
+	}
+	rows := ilstRows(t, out)
+	if len(rows) != 2 {
+		t.Fatalf("ref_id rows: %d (%v)", len(rows), out)
+	}
+	for _, r := range rows {
+		if _, ok := r["expiry_date"]; !ok {
+			t.Fatalf("expiry_date hilang: %v", r)
+		}
+		if r["unit_name"] == nil || r["unit_name"] == "" {
+			t.Fatalf("unit_name harus terisi: %v", r)
+		}
+		if r["ref_id"] != transferID {
+			t.Fatalf("ref_id baris = %v, want %s", r["ref_id"], transferID)
+		}
+	}
+
+	// Tanpa ref_id → jumlah baris seperti lama (2 move transfer).
+	status, out = ilstGetPath(t, e, ilstOpsHistoryPath(e), "?limit=10&offset=0")
+	if status != http.StatusOK {
+		t.Fatalf("GET tanpa ref_id: %d %v", status, out)
+	}
+	if rows = ilstRows(t, out); len(rows) != 2 {
+		t.Fatalf("tanpa ref_id rows: %d (%v)", len(rows), out)
+	}
+
+	// ref_id bukan uuid → 400 INVALID_PARAM.
+	status, out = ilstGetPath(t, e, ilstOpsHistoryPath(e), "?ref_id=bukan-uuid")
+	if status != http.StatusBadRequest || out["error"] != "INVALID_PARAM" {
+		t.Fatalf("ref_id invalid expected 400 INVALID_PARAM, got %d: %v", status, out)
+	}
+}
+
 // ilstHandoverSigJSON — fixture tanda tangan digital, literal PERSIS
 // mreqSigJSON (material_request_test.go, package server; plan-01 Task 4).
 const ilstHandoverSigJSON = `{"strokes":[{"points":[{"x":0.12,"y":0.40},{"x":0.13,"y":0.41}],"color":"#1769aa","width":2,"label":null}],"name":"Penerima Uji","at":"2026-12-16T10:00:00+07:00"}`
