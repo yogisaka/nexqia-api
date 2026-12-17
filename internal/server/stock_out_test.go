@@ -18,6 +18,10 @@ import (
 	"github.com/yogisaka/nexqia-api/internal/server"
 )
 
+// sigJSON — fixture tanda tangan digital (spec §T D-A, bentuk SignatureValue
+// CPPT): strokes >= 1, name, at RFC3339. Taxed ke semua POST /receive lama.
+const sigJSON = `{"strokes":[{"points":[{"x":0.12,"y":0.40},{"x":0.13,"y":0.41}],"color":"#1769aa","width":2,"label":null}],"name":"Penerima Uji","at":"2026-12-16T10:00:00+07:00"}`
+
 // TestStockOut_* covers the P2 outbound value flows (plan
 // 2026-10-20-inventory-17b-p2 Task 2, spec §5): supplier returns reverse the
 // moving-average HPP exactly (consignment never touches it) and voids restore
@@ -669,13 +673,21 @@ func TestInterMerchantTransferLifecycle(t *testing.T) {
 		t.Fatalf("get as receiver expected 200, got %d: %v", status, out)
 	}
 	// Receive under merchant B.
-	status, out = soRequestAs(t, e, tokenB, merchantB, http.MethodPost, "/api/v1/inter-merchant-transfers/"+id+"/receive", nil)
+	status, out = soRequestAs(t, e, tokenB, merchantB, http.MethodPost, "/api/v1/inter-merchant-transfers/"+id+"/receive", map[string]any{"signature": json.RawMessage(sigJSON)})
 	if status != http.StatusOK {
 		t.Fatalf("receive expected 200, got %d: %v", status, out)
 	}
 	received := out["data"].(map[string]any)
 	if received["status"] != "received" || received["received_on"] == nil || received["received_at"] == nil {
 		t.Fatalf("received doc = %v", received)
+	}
+	// R-02: bukti serah terima muncul di response receive.
+	hv := received["handover"].(map[string]any)
+	if hv["doc_no"] != received["imt_no"] || hv["receiver_name"] == nil || hv["receiver_name"] == "" {
+		t.Fatalf("handover = %v, want doc_no=%v + receiver_name", hv, received["imt_no"])
+	}
+	if sig, okSig := hv["signature"].(map[string]any); !okSig || sig["name"] != "Penerima Uji" {
+		t.Fatalf("handover.signature = %v, want name Penerima Uji", hv["signature"])
 	}
 	if got := soBalanceQty(t, e, merchantB, itemID, "purchase"); got != "5.000" {
 		t.Fatalf("receiver balance = %q, want 5.000", got)
@@ -862,9 +874,96 @@ func TestInterMerchantTransferReceiverGuard(t *testing.T) {
 	if status != http.StatusOK {
 		t.Fatalf("send expected 200, got %d: %v", status, out)
 	}
-	status, out = soRequestAs(t, e, tokenC, merchantC, http.MethodPost, "/api/v1/inter-merchant-transfers/"+id+"/receive", nil)
+	status, out = soRequestAs(t, e, tokenC, merchantC, http.MethodPost, "/api/v1/inter-merchant-transfers/"+id+"/receive", map[string]any{"signature": json.RawMessage(sigJSON)})
 	if status != http.StatusForbidden || grErr(out) != "wrong receiving merchant" {
 		t.Fatalf("receive as C expected 403 wrong receiving merchant, got %d: %v", status, out)
+	}
+}
+
+// TestInterMerchantTransferReceiveRequiresSignature — @AC-E3 (spec R-02):
+// receive TANPA signature → 400 signature_required dan status tetap `sent`
+// (tidak ada tulis apa pun); dengan signature → 200 + handover (doc_no =
+// imt_no, receiver_name, signature mentah); receive kedua → 409;
+// receive_temp_c pada kiriman non-rantai-dingin / bukan angka → 400
+// INVALID_PARAM; detail dibaca PENGIRIM (merchant from) tetap membawa
+// handover (RLS company-level — salinan "Rangkap" pengirim).
+func TestInterMerchantTransferReceiveRequiresSignature(t *testing.T) {
+	e, merchantB, locB, itemID, lotID, cookie := soIMTSeed(t, "sigimt", "081234620118")
+	tokenB := soTokenFor(t, e, cookie, merchantB)
+
+	status, out, id := soSendIMT(t, e, merchantB, locB, itemID, lotID, "5")
+	if status != http.StatusOK || id == "" {
+		t.Fatalf("send expected 200, got %d: %v", status, out)
+	}
+
+	// (1) Tanpa signature → 400 signature_required; dokumen tetap sent.
+	status, out = soRequestAs(t, e, tokenB, merchantB, http.MethodPost, "/api/v1/inter-merchant-transfers/"+id+"/receive", nil)
+	if status != http.StatusBadRequest || grErr(out) != "signature_required" {
+		t.Fatalf("receive without signature expected 400 signature_required, got %d: %v", status, out)
+	}
+	status, out = soRequestAs(t, e, tokenB, merchantB, http.MethodGet, "/api/v1/inter-merchant-transfers/"+id, nil)
+	if status != http.StatusOK {
+		t.Fatalf("get after rejected receive expected 200, got %d: %v", status, out)
+	}
+	if doc := out["data"].(map[string]any); doc["status"] != "sent" {
+		t.Fatalf("status after rejected receive = %v, want sent", doc["status"])
+	}
+
+	// (2) Dengan signature → 200; handover.doc_no == imt_no, receiver_name
+	// terisi, signature mentah memuat name fixture.
+	status, out = soRequestAs(t, e, tokenB, merchantB, http.MethodPost,
+		"/api/v1/inter-merchant-transfers/"+id+"/receive", map[string]any{"signature": json.RawMessage(sigJSON)})
+	if status != http.StatusOK {
+		t.Fatalf("receive with signature expected 200, got %d: %v", status, out)
+	}
+	rec := out["data"].(map[string]any)
+	hv, okHv := rec["handover"].(map[string]any)
+	if !okHv || hv["doc_no"] != rec["imt_no"] || hv["receiver_name"] == nil || hv["receiver_name"] == "" {
+		t.Fatalf("handover = %v, want doc_no=%v + receiver_name", rec["handover"], rec["imt_no"])
+	}
+	if sig, okSig := hv["signature"].(map[string]any); !okSig || sig["name"] != "Penerima Uji" {
+		t.Fatalf("handover.signature = %v, want name Penerima Uji", hv["signature"])
+	}
+
+	// (3) Receive kedua → 409 (pola lama "transfer is not sent").
+	status, out = soRequestAs(t, e, tokenB, merchantB, http.MethodPost,
+		"/api/v1/inter-merchant-transfers/"+id+"/receive", map[string]any{"signature": json.RawMessage(sigJSON)})
+	if status != http.StatusConflict {
+		t.Fatalf("second receive expected 409, got %d: %v", status, out)
+	}
+
+	// Kirim kedua (sisa stok seed) untuk uji receive_temp_c.
+	status, out, id2 := soSendIMT(t, e, merchantB, locB, itemID, lotID, "1")
+	if status != http.StatusOK || id2 == "" {
+		t.Fatalf("send #2 expected 200, got %d: %v", status, out)
+	}
+
+	// (4) receive_temp_c pada kiriman non-rantai-dingin → 400 INVALID_PARAM.
+	status, out = soRequestAs(t, e, tokenB, merchantB, http.MethodPost,
+		"/api/v1/inter-merchant-transfers/"+id2+"/receive",
+		map[string]any{"signature": json.RawMessage(sigJSON), "receive_temp_c": 4})
+	if status != http.StatusBadRequest || grErr(out) != "INVALID_PARAM" {
+		t.Fatalf("receive_temp_c on non-cold expected 400 INVALID_PARAM, got %d: %v", status, out)
+	}
+
+	// (5) receive_temp_c "panas" (bukan angka) → 400 INVALID_PARAM.
+	status, out = soRequestAs(t, e, tokenB, merchantB, http.MethodPost,
+		"/api/v1/inter-merchant-transfers/"+id2+"/receive",
+		map[string]any{"signature": json.RawMessage(sigJSON), "receive_temp_c": "panas"})
+	if status != http.StatusBadRequest || grErr(out) != "INVALID_PARAM" {
+		t.Fatalf(`receive_temp_c "panas" expected 400 INVALID_PARAM, got %d: %v`, status, out)
+	}
+
+	// (6) Detail dibaca sebagai PENGIRIM (sesi merchant A) → handover TERISI
+	// bukan null (RLS company-level; pengirim mencetak salinan).
+	status, out = grRequest(t, e, http.MethodGet, "/api/v1/inter-merchant-transfers/"+id, nil)
+	if status != http.StatusOK {
+		t.Fatalf("detail as sender expected 200, got %d: %v", status, out)
+	}
+	doc := out["data"].(map[string]any)
+	hv2, okHv2 := doc["handover"].(map[string]any)
+	if !okHv2 || hv2["doc_no"] == nil || hv2["doc_no"] == "" {
+		t.Fatalf("sender detail handover = %v, want populated", doc["handover"])
 	}
 }
 
@@ -1191,7 +1290,7 @@ func TestInterMerchantTransferShippingFields(t *testing.T) {
 
 	// @AC-5 (e): setelah receive → PATCH → 409 invalid_transition.
 	status, out = soRequestAs(t, e, tokenB, merchantB, http.MethodPost,
-		"/api/v1/inter-merchant-transfers/"+coldID+"/receive", nil)
+		"/api/v1/inter-merchant-transfers/"+coldID+"/receive", map[string]any{"signature": json.RawMessage(sigJSON)})
 	if status != http.StatusOK {
 		t.Fatalf("receive expected 200, got %d: %v", status, out)
 	}

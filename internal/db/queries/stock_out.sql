@@ -242,6 +242,7 @@ UPDATE inventory.inter_merchant_transfer SET
     status = 'received', received_at = now(),
     received_by = sqlc.arg('received_by')::uuid,
     received_on = sqlc.arg('received_on')::date,
+    receive_temp_c = COALESCE(sqlc.narg('receive_temp_c')::numeric, receive_temp_c),
     to_location_id = COALESCE(sqlc.narg('to_location_id')::uuid, to_location_id),
     updated_by = sqlc.arg('received_by')::uuid
 WHERE id = sqlc.arg('transfer_id')::uuid AND status = 'sent'

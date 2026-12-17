@@ -1928,7 +1928,7 @@ func numericTempRounded(n pgtype.Numeric) any {
 	return f.Float64
 }
 
-func interMerchantTransferJSON(t sqlcgen.InventoryInterMerchantTransfer, lines []sqlcgen.InventoryInterMerchantTransferLine, enr *imtEnrichment) gin.H {
+func interMerchantTransferJSON(t sqlcgen.InventoryInterMerchantTransfer, lines []sqlcgen.InventoryInterMerchantTransferLine, enr *imtEnrichment, handover gin.H) gin.H {
 	out := gin.H{
 		"id":               t.ID.String(),
 		"company_id":       t.CompanyID.String(),
@@ -1955,6 +1955,8 @@ func interMerchantTransferJSON(t sqlcgen.InventoryInterMerchantTransfer, lines [
 		"from_phone":      textOrNil(t.FromPhone),
 		"to_address":      textOrNil(t.ToAddress),
 		"to_phone":        textOrNil(t.ToPhone),
+		// Bukti serah terima (R-02): objek|null — null sebelum diterima.
+		"handover": handover,
 	}
 	if enr != nil {
 		out["sent_by_name"] = enr.sentByName
@@ -2126,6 +2128,28 @@ func loadInterMerchantTransfer(c *gin.Context, q *sqlcgen.Queries, rawID string)
 		return sqlcgen.InventoryInterMerchantTransfer{}, false
 	}
 	return t, true
+}
+
+// loadIMTHandoverProof — bukti serah terima IMT (spec R-02, field "handover"):
+// pgx.ErrNoRows → null (pola loadInterMerchantTransfer). Signature dirender
+// sebagai jsonb mentah.
+func loadIMTHandoverProof(c *gin.Context, q *sqlcgen.Queries, transferID pgtype.UUID) (gin.H, bool) {
+	p, err := q.GetHandoverProofByOwner(c.Request.Context(), sqlcgen.GetHandoverProofByOwnerParams{
+		OwnerType: "inter_merchant_transfer", OwnerID: transferID,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, true
+	}
+	if err != nil {
+		respondInternalError(c, err)
+		return nil, false
+	}
+	return gin.H{
+		"doc_no":        p.DocNo,
+		"receiver_name": p.ReceiverName,
+		"signed_at":     tsOrNil(p.SignedAt),
+		"signature":     json.RawMessage(p.Signature),
+	}, true
 }
 
 // CreateInterMerchantTransferHandler godoc
@@ -2324,7 +2348,8 @@ func CreateInterMerchantTransferHandler(c *gin.Context) {
 		respondInternalError(c, err)
 		return
 	}
-	c.JSON(http.StatusCreated, gin.H{"data": interMerchantTransferJSON(t, saved, enr), "meta": gin.H{}})
+	// Bukti serah terima hanya muncul setelah receive — draf selalu null.
+	c.JSON(http.StatusCreated, gin.H{"data": interMerchantTransferJSON(t, saved, enr, nil), "meta": gin.H{}})
 }
 
 // SendInterMerchantTransferHandler godoc
@@ -2522,7 +2547,8 @@ func SendInterMerchantTransferHandler(c *gin.Context) {
 		respondInternalError(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"data": interMerchantTransferJSON(sent, saved, enr), "meta": gin.H{}})
+	// Bukti serah terima hanya muncul setelah receive — status sent selalu null.
+	c.JSON(http.StatusOK, gin.H{"data": interMerchantTransferJSON(sent, saved, enr, nil), "meta": gin.H{}})
 }
 
 // UpdateInterMerchantTransferShippingHandler godoc
@@ -2593,7 +2619,8 @@ func UpdateInterMerchantTransferShippingHandler(c *gin.Context) {
 		respondInternalError(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"data": interMerchantTransferJSON(updated, saved, enr), "meta": gin.H{}})
+	// PATCH shipping hanya draft/sent — bukti serah terima selalu null.
+	c.JSON(http.StatusOK, gin.H{"data": interMerchantTransferJSON(updated, saved, enr, nil), "meta": gin.H{}})
 }
 
 // DeleteInterMerchantTransferHandler godoc
@@ -2697,7 +2724,7 @@ func ListInterMerchantTransfersHandler(c *gin.Context) {
 				respondInternalError(c, err)
 				return
 			}
-			data = append(data, interMerchantTransferJSON(t, nil, enr))
+			data = append(data, interMerchantTransferJSON(t, nil, enr, nil))
 		}
 		c.JSON(http.StatusOK, gin.H{"data": data, "meta": gin.H{}})
 		return
@@ -2796,7 +2823,13 @@ func GetInterMerchantTransferHandler(c *gin.Context) {
 		respondInternalError(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"data": interMerchantTransferJSON(t, lines, enr), "meta": gin.H{}})
+	// R-02/E10: bukti serah terima terbaca pengirim DAN penerima (RLS
+	// company-level) — pengirim mencetak salinan "Rangkap".
+	handover, okH := loadIMTHandoverProof(c, q, t.ID)
+	if !okH {
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"data": interMerchantTransferJSON(t, lines, enr, handover), "meta": gin.H{}})
 }
 
 // ReceiveInterMerchantTransferHandler godoc
@@ -2836,10 +2869,29 @@ func ReceiveInterMerchantTransferHandler(c *gin.Context) {
 	// tidak membawa to_location_id; divalidasi milik merchant penerima.
 	var toLocationID pgtype.UUID
 	var req struct {
-		ToLocationID string `json:"to_location_id"`
+		ToLocationID string          `json:"to_location_id"`
+		Signature    json.RawMessage `json:"signature"`
+		ReceiveTempC json.RawMessage `json:"receive_temp_c"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil && !errors.Is(err, io.EOF) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid body"})
+		return
+	}
+	// R-02: tanda tangan digital WAJIB — divalidasi SEBELUM tulis apa pun
+	// (status dokumen tetap `sent`).
+	if _, errSig := parseHandoverSignature(req.Signature); errSig != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "signature_required"})
+		return
+	}
+	// Suhu terima (R-06): hanya untuk rantai dingin, angka, rentang −50…50 —
+	// pelanggaran → 400 INVALID_PARAM (pola dispatch_temp_c).
+	hasCold, err := q.InterMerchantTransferHasColdChain(c.Request.Context(), t.ID)
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	receiveTemp, okT := resolveDispatchTempC(c, req.ReceiveTempC, hasCold)
+	if !okT {
 		return
 	}
 	if req.ToLocationID != "" {
@@ -2902,15 +2954,36 @@ func ReceiveInterMerchantTransferHandler(c *gin.Context) {
 			return
 		}
 	}
-	received, err := q.MarkInterMerchantTransferReceived(c.Request.Context(), sqlcgen.MarkInterMerchantTransferReceivedParams{
+	receivedParams := sqlcgen.MarkInterMerchantTransferReceivedParams{
 		ReceivedBy: AuthUserID(c), ReceivedOn: pgDate(dayStart), TransferID: t.ID,
 		ToLocationID: toLocationID,
-	})
+	}
+	if receiveTemp != nil {
+		receivedParams.ReceiveTempC = numericFromTempC(*receiveTemp)
+	}
+	received, err := q.MarkInterMerchantTransferReceived(c.Request.Context(), receivedParams)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			c.JSON(http.StatusConflict, gin.H{"error": "transfer is not sent"})
 			return
 		}
+		respondInternalError(c, err)
+		return
+	}
+	// R-02/D-A: bukti serah terima bertanda tangan — SATU baris per dokumen
+	// (UNIQUE owner_type+owner_id), dalam transaksi receive yang sama.
+	receiverName, err := q.GetUserFullName(c.Request.Context(), AuthUserID(c))
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	if _, err := q.InsertHandoverProof(c.Request.Context(), sqlcgen.InsertHandoverProofParams{
+		CompanyID: t.CompanyID, MerchantID: t.ToMerchantID,
+		OwnerType: "inter_merchant_transfer", OwnerID: t.ID,
+		DocNo: t.ImtNo, ReceiverName: receiverName,
+		ReceiverUserID: AuthUserID(c), Signature: []byte(req.Signature),
+		CreatedBy: AuthUserID(c),
+	}); err != nil {
 		respondInternalError(c, err)
 		return
 	}
@@ -2924,7 +2997,11 @@ func ReceiveInterMerchantTransferHandler(c *gin.Context) {
 		respondInternalError(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"data": interMerchantTransferJSON(received, saved, enr), "meta": gin.H{}})
+	handover, okH := loadIMTHandoverProof(c, q, t.ID)
+	if !okH {
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"data": interMerchantTransferJSON(received, saved, enr, handover), "meta": gin.H{}})
 }
 
 // CancelInterMerchantTransferHandler godoc
@@ -3037,5 +3114,5 @@ func CancelInterMerchantTransferHandler(c *gin.Context) {
 		respondInternalError(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"data": interMerchantTransferJSON(cancelled, saved, enr), "meta": gin.H{}})
+	c.JSON(http.StatusOK, gin.H{"data": interMerchantTransferJSON(cancelled, saved, enr, nil), "meta": gin.H{}})
 }
