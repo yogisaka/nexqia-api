@@ -732,6 +732,10 @@ func CreateInventoryItemHandler(c *gin.Context) {
 			c.JSON(http.StatusNotFound, gin.H{"error": "manufacturer_not_found"})
 			return
 		}
+		if !man.IsActive {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "manufacturer_inactive", "message": "Pabrik " + man.Name + " nonaktif — aktifkan dulu di menu Pabrik."})
+			return
+		}
 		manufacturerID = id
 	}
 	// Kode item opsional (keputusan 2026-12-06 chain barang-obat-hulu-hilir):
@@ -900,6 +904,15 @@ func ListInventoryItemsHandler(c *gin.Context) {
 	}
 	// category_id filter expands to the category itself plus its descendants.
 	qry := sqlcgen.New(TxFromContext(c))
+	var manufacturerID pgtype.UUID
+	if v := c.Query("manufacturer_id"); v != "" {
+		id, ok := parseUUID(v)
+		if !ok {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "validation_failed", "message": "manufacturer_id tidak valid"})
+			return
+		}
+		manufacturerID = id
+	}
 	var categoryIDs []pgtype.UUID
 	if v := c.Query("category_id"); v != "" {
 		id, ok := parseUUID(v)
@@ -917,13 +930,13 @@ func ListInventoryItemsHandler(c *gin.Context) {
 	filter := sqlcgen.ListInventoryItemsParams{
 		CompanyID: AuthCompanyID(c), ItemKind: itemKind, IsActive: isActive, Q: q,
 		CategoryIds: categoryIDs, Prescribable: prescribable, Consumable: consumable,
-		Uncategorized: uncategorized,
+		Uncategorized: uncategorized, ManufacturerID: manufacturerID,
 	}
 	items, err := qry.ListInventoryItems(c.Request.Context(), sqlcgen.ListInventoryItemsParams{
 		CompanyID: filter.CompanyID, ItemKind: filter.ItemKind, IsActive: filter.IsActive, Q: filter.Q,
 		CategoryIds: filter.CategoryIds, Prescribable: filter.Prescribable, Consumable: filter.Consumable,
-		Uncategorized: filter.Uncategorized,
-		RowOffset:     offset, RowLimit: limit,
+		Uncategorized: filter.Uncategorized, ManufacturerID: filter.ManufacturerID,
+		RowOffset: offset, RowLimit: limit,
 	})
 	if err != nil {
 		respondInternalError(c, err)
@@ -932,7 +945,7 @@ func ListInventoryItemsHandler(c *gin.Context) {
 	total, err := qry.CountInventoryItems(c.Request.Context(), sqlcgen.CountInventoryItemsParams{
 		CompanyID: filter.CompanyID, ItemKind: filter.ItemKind, IsActive: filter.IsActive, Q: filter.Q,
 		CategoryIds: filter.CategoryIds, Prescribable: filter.Prescribable, Consumable: filter.Consumable,
-		Uncategorized: filter.Uncategorized,
+		Uncategorized: filter.Uncategorized, ManufacturerID: filter.ManufacturerID,
 	})
 	if err != nil {
 		respondInternalError(c, err)
@@ -941,28 +954,29 @@ func ListInventoryItemsHandler(c *gin.Context) {
 	data := make([]gin.H, 0, len(items))
 	for _, it := range items {
 		data = append(data, gin.H{
-			"id":               it.ID.String(),
-			"code":             it.Code,
-			"name":             it.Name,
-			"item_kind":        it.ItemKind,
-			"pricing_category": it.PricingCategory,
-			"drug_class":       textOrNil(it.DrugClass),
-			"base_unit_code":   it.BaseUnitCode,
-			"kfa_code":         textOrNil(it.KfaCode),
-			"non_kfa":          it.NonKfa,
-			"het_amount":       hetJSON(it.HetAmount),
-			"is_active":        it.IsActive,
-			"category_path":    bytesOrNil(it.CategoryPath),
-			"kemasan_chain":    bytesOrNil(it.KemasanChain),
-			"is_fornas":        it.IsFornas,
-			"is_high_alert":    it.IsHighAlert,
-			"is_lasa":          it.IsLasa,
-			"is_prescribable":  it.IsPrescribable,
-			"is_consumable":    it.IsConsumable,
-			"is_oot":           it.IsOot,
-			"category_id":      uuidOrNil(it.CategoryID),
-			"manufacturer_id":  uuidOrNil(it.ManufacturerID),
-			"row_version":      it.RowVersion,
+			"id":                it.ID.String(),
+			"code":              it.Code,
+			"name":              it.Name,
+			"item_kind":         it.ItemKind,
+			"pricing_category":  it.PricingCategory,
+			"drug_class":        textOrNil(it.DrugClass),
+			"base_unit_code":    it.BaseUnitCode,
+			"kfa_code":          textOrNil(it.KfaCode),
+			"non_kfa":           it.NonKfa,
+			"het_amount":        hetJSON(it.HetAmount),
+			"is_active":         it.IsActive,
+			"category_path":     bytesOrNil(it.CategoryPath),
+			"kemasan_chain":     bytesOrNil(it.KemasanChain),
+			"is_fornas":         it.IsFornas,
+			"is_high_alert":     it.IsHighAlert,
+			"is_lasa":           it.IsLasa,
+			"is_prescribable":   it.IsPrescribable,
+			"is_consumable":     it.IsConsumable,
+			"is_oot":            it.IsOot,
+			"category_id":       uuidOrNil(it.CategoryID),
+			"manufacturer_id":   uuidOrNil(it.ManufacturerID),
+			"manufacturer_name": textOrNil(it.ManufacturerName),
+			"row_version":       it.RowVersion,
 		})
 	}
 	c.JSON(http.StatusOK, gin.H{"data": data, "meta": gin.H{"limit": limit, "offset": offset, "total": total}})
@@ -1153,6 +1167,12 @@ func UpdateInventoryItemHandler(c *gin.Context) {
 		}
 		if err != nil {
 			respondInternalError(c, err)
+			return
+		}
+		// D-MM-17: pabrik nonaktif hanya ditolak saat PENUGASAN baru; PATCH
+		// yang mengirim ulang pabrik item itu sendiri tetap sah.
+		if !man.IsActive && item.ManufacturerID != id {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "manufacturer_inactive", "message": "Pabrik " + man.Name + " nonaktif — aktifkan dulu di menu Pabrik."})
 			return
 		}
 		manufacturerID = id

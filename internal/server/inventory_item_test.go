@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"regexp"
+	"strings"
 	"testing"
 
 	"github.com/gin-gonic/gin"
@@ -814,5 +815,245 @@ func TestInventoryItem_Duplicates(t *testing.T) {
 	}
 	if msg := invErr(short); msg != "invalid_request" {
 		t.Fatalf("error = %q, want invalid_request", msg)
+	}
+}
+
+// seedManufacturer creates a company manufacturer via the API and returns its id.
+func seedManufacturer(t *testing.T, router *gin.Engine, token, companyID, merchantID, name string) string {
+	t.Helper()
+	status, out := mfrReq(t, router, http.MethodPost, "/api/v1/inventory/manufacturers", token, companyID, merchantID,
+		map[string]any{"name": name})
+	data := mfrData(t, status, http.StatusCreated, out)
+	return data["id"].(string)
+}
+
+// patchManufacturer flips is_active on a manufacturer (row_version tracked).
+func patchManufacturer(t *testing.T, router *gin.Engine, token, companyID, merchantID, id string, active bool, rowVersion int) {
+	t.Helper()
+	status, out := mfrReq(t, router, http.MethodPatch, "/api/v1/inventory/manufacturers/"+id, token, companyID, merchantID,
+		map[string]any{"is_active": active, "row_version": rowVersion})
+	mfrData(t, status, http.StatusOK, out)
+}
+
+// @AC-6 TestInventoryItem_ManufacturerFilter — list filter manufacturer_id
+// membatasi baris ke pabrik tsb, meta.total konsisten, tiap baris membawa
+// manufacturer_name (null bila tanpa pabrik), dan manufacturer_id bukan UUID
+// → 400 validation_failed.
+func TestInventoryItem_ManufacturerFilter(t *testing.T) {
+	ctx := context.Background()
+	pool := newTestPostgresPool(t, ctx)
+	redisClient := newTestRedisClient(t, ctx)
+	router := server.NewRouter(pool, redisClient, testConfig())
+
+	companyID, merchantID, token := invSeed(t, ctx, pool, router, "mfrfilter", "081234610021")
+	tablet := invUnitID(t, ctx, pool, "tablet")
+
+	mfrA := seedManufacturer(t, router, token, companyID, merchantID, "Pabrik A")
+	mfrB := seedManufacturer(t, router, token, companyID, merchantID, "Pabrik B")
+
+	// 4 item: 2 ber-pabrik A, 1 ber-pabrik B, 1 tanpa pabrik.
+	for _, tc := range []struct {
+		code string
+		mfr  string
+	}{{"INV-MF-1", mfrA}, {"INV-MF-2", mfrA}, {"INV-MF-3", mfrB}, {"INV-MF-4", ""}} {
+		extra := map[string]any{"base_unit_id": tablet, "kfa_code": "9300000" + tc.code[len(tc.code)-1:]}
+		if tc.mfr != "" {
+			extra["manufacturer_id"] = tc.mfr
+		}
+		status, out, _ := invCreateItem(t, router, token, companyID, merchantID, tc.code, extra)
+		if status != http.StatusCreated {
+			t.Fatalf("%s create expected 201, got %d: %v", tc.code, status, out)
+		}
+	}
+
+	// (a) tanpa filter → 4 baris, semua punya key manufacturer_name, total 4.
+	rec := accountRequest(router, http.MethodGet, "/api/v1/inventory/items", token, companyID, merchantID, nil)
+	list := map[string]any{}
+	_ = json.Unmarshal(rec.Body.Bytes(), &list)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("list expected 200, got %d: %v", rec.Code, list)
+	}
+	meta, _ := list["meta"].(map[string]any)
+	if meta["total"] != float64(4) {
+		t.Fatalf("meta.total = %v, want 4 (data %v)", meta["total"], list["data"])
+	}
+	rows, _ := list["data"].([]any)
+	if len(rows) != 4 {
+		t.Fatalf("rows = %d, want 4", len(rows))
+	}
+	wantNames := map[string]any{"INV-MF-1 name": "Pabrik A", "INV-MF-2 name": "Pabrik A", "INV-MF-3 name": "Pabrik B", "INV-MF-4 name": nil}
+	for _, r := range rows {
+		row := r.(map[string]any)
+		name, ok := row["manufacturer_name"]
+		if !ok {
+			t.Fatalf("row %v missing manufacturer_name key", row["id"])
+		}
+		want, okWant := wantNames[row["name"].(string)]
+		if !okWant || name != want {
+			t.Fatalf("item %q manufacturer_name = %v, want %v", row["name"], name, want)
+		}
+	}
+
+	// (b) ?manufacturer_id=<A> → hanya 2 baris pabrik A, total 2.
+	rec = accountRequest(router, http.MethodGet, "/api/v1/inventory/items?manufacturer_id="+mfrA, token, companyID, merchantID, nil)
+	list = map[string]any{}
+	_ = json.Unmarshal(rec.Body.Bytes(), &list)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("filter list expected 200, got %d: %v", rec.Code, list)
+	}
+	meta, _ = list["meta"].(map[string]any)
+	if meta["total"] != float64(2) {
+		t.Fatalf("filter meta.total = %v, want 2 (data %v)", meta["total"], list["data"])
+	}
+	rows, _ = list["data"].([]any)
+	if len(rows) != 2 {
+		t.Fatalf("filter rows = %d, want 2", len(rows))
+	}
+	for _, r := range rows {
+		row := r.(map[string]any)
+		if row["manufacturer_name"] != "Pabrik A" {
+			t.Fatalf("filtered row manufacturer_name = %v, want Pabrik A", row["manufacturer_name"])
+		}
+	}
+
+	// (c) manufacturer_id bukan UUID → 400 validation_failed.
+	rec = accountRequest(router, http.MethodGet, "/api/v1/inventory/items?manufacturer_id=bukan-uuid", token, companyID, merchantID, nil)
+	bad := map[string]any{}
+	_ = json.Unmarshal(rec.Body.Bytes(), &bad)
+	if rec.Code != http.StatusBadRequest || invErr(bad) != "validation_failed" {
+		t.Fatalf("bukan-uuid expected 400 validation_failed, got %d: %v", rec.Code, bad)
+	}
+}
+
+// @AC-6 TestInventoryItem_ManufacturerInactive — D-MM-17: create item dengan
+// pabrik nonaktif → 400 manufacturer_inactive; PATCH yang mengirim ulang
+// pabrik item itu sendiri tetap 200; pindah ke pabrik nonaktif → 400;
+// pabrik diaktifkan lagi → create 201.
+func TestInventoryItem_ManufacturerInactive(t *testing.T) {
+	ctx := context.Background()
+	pool := newTestPostgresPool(t, ctx)
+	redisClient := newTestRedisClient(t, ctx)
+	router := server.NewRouter(pool, redisClient, testConfig())
+
+	companyID, merchantID, token := invSeed(t, ctx, pool, router, "mfrinact", "081234610022")
+	tablet := invUnitID(t, ctx, pool, "tablet")
+
+	mfrX := seedManufacturer(t, router, token, companyID, merchantID, "Pabrik X")
+	mfrY := seedManufacturer(t, router, token, companyID, merchantID, "Pabrik Y")
+
+	// Item1 sudah terpasang pabrik X (saat X masih aktif).
+	status, out, item1 := invCreateItem(t, router, token, companyID, merchantID, "INV-MI-1", map[string]any{
+		"base_unit_id": tablet, "kfa_code": "930000091", "manufacturer_id": mfrX,
+	})
+	if status != http.StatusCreated {
+		t.Fatalf("item1 create expected 201, got %d: %v", status, out)
+	}
+	patchManufacturer(t, router, token, companyID, merchantID, mfrX, false, 1)
+
+	// (d1) create item dengan pabrik X nonaktif → 400 manufacturer_inactive.
+	status, out, _ = invCreateItem(t, router, token, companyID, merchantID, "INV-MI-2", map[string]any{
+		"base_unit_id": tablet, "kfa_code": "930000092", "manufacturer_id": mfrX,
+	})
+	if status != http.StatusBadRequest || invErr(out) != "manufacturer_inactive" {
+		t.Fatalf("d1 create expected 400 manufacturer_inactive, got %d: %v", status, out)
+	}
+
+	// (d2) PATCH item1 (field lain) dengan manufacturer_id X dikirim ulang → 200.
+	raw, _ := json.Marshal(map[string]any{"name": "INV-MI-1 renamed", "manufacturer_id": mfrX, "row_version": 1})
+	rec := accountRequest(router, http.MethodPatch, "/api/v1/inventory/items/"+item1, token, companyID, merchantID, raw)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("d2 patch expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// (d3) item ber-pabrik Y pindah ke X nonaktif → 400 manufacturer_inactive.
+	status, out, item3 := invCreateItem(t, router, token, companyID, merchantID, "INV-MI-3", map[string]any{
+		"base_unit_id": tablet, "kfa_code": "930000093", "manufacturer_id": mfrY,
+	})
+	if status != http.StatusCreated {
+		t.Fatalf("item3 create expected 201, got %d: %v", status, out)
+	}
+	raw, _ = json.Marshal(map[string]any{"manufacturer_id": mfrX, "row_version": 1})
+	rec = accountRequest(router, http.MethodPatch, "/api/v1/inventory/items/"+item3, token, companyID, merchantID, raw)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("d3 patch expected 400, got %d: %s", rec.Code, rec.Body.String())
+	}
+	bad := map[string]any{}
+	_ = json.Unmarshal(rec.Body.Bytes(), &bad)
+	if invErr(bad) != "manufacturer_inactive" {
+		t.Fatalf("d3 error = %q, want manufacturer_inactive", invErr(bad))
+	}
+
+	// (d4) X diaktifkan lagi → create item dengan X → 201.
+	patchManufacturer(t, router, token, companyID, merchantID, mfrX, true, 2)
+	status, out, _ = invCreateItem(t, router, token, companyID, merchantID, "INV-MI-4", map[string]any{
+		"base_unit_id": tablet, "kfa_code": "930000094", "manufacturer_id": mfrX,
+	})
+	if status != http.StatusCreated {
+		t.Fatalf("d4 create expected 201, got %d: %v", status, out)
+	}
+}
+
+// @AC-6 TestInventoryItems_ImportInactiveManufacturer — impor item CSV:
+// baris dengan nama pabrik nonaktif masuk daftar gagal (pesan mengandung
+// "nonaktif"), baris ber-pabrik aktif tetap tersimpan.
+func TestInventoryItems_ImportInactiveManufacturer(t *testing.T) {
+	ctx := context.Background()
+	pool := newTestPostgresPool(t, ctx)
+	redisClient := newTestRedisClient(t, ctx)
+	router := server.NewRouter(pool, redisClient, testConfig())
+
+	companyID, merchantID, token := invSeed(t, ctx, pool, router, "imfrinact", "081234620011")
+	_ = invCreateCategory(t, router, token, companyID, merchantID, "", "Obat")
+
+	mfrOff := seedManufacturer(t, router, token, companyID, merchantID, "Pabrik Nonaktif Imp")
+	patchManufacturer(t, router, token, companyID, merchantID, mfrOff, false, 1)
+	seedManufacturer(t, router, token, companyID, merchantID, "Pabrik Aktif Imp")
+
+	csvBytes := invCSV(t, [][]string{
+		{"code", "name", "item_kind", "category_path", "base_unit", "packages",
+			"is_prescribable", "is_consumable", "manufacturer", "kfa_code",
+			"kfa_pov_code", "nie", "drug_class", "storage_temp", "min_fraction", "het_amount"},
+		{"IMP-MI-1", "Obat MI 1", "drug", "Obat", "tablet", "tablet:1",
+			"true", "false", "Pabrik Nonaktif Imp", "930000101", "", "", "keras", "room", "1", "10000"},
+		{"IMP-MI-2", "Obat MI 2", "drug", "Obat", "tablet", "tablet:1",
+			"true", "false", "Pabrik Aktif Imp", "930000102", "", "", "keras", "room", "1", "10000"},
+	})
+
+	status, out := invUpload(t, router, http.MethodPost, "/api/v1/inventory/items-import",
+		token, companyID, merchantID, csvBytes, "")
+	if status != http.StatusOK {
+		t.Fatalf("import expected 200, got %d: %v", status, out)
+	}
+	data := invDataMap(t, out)
+	if data["imported"] != float64(1) {
+		t.Fatalf("imported = %v, want 1: %v", data["imported"], data["errors"])
+	}
+	errs, _ := data["errors"].([]any)
+	if len(errs) != 1 {
+		t.Fatalf("errors = %d, want 1: %v", len(errs), errs)
+	}
+	er, _ := errs[0].(map[string]any)
+	if row, _ := er["row"].(float64); row != 2 {
+		t.Fatalf("error row = %v, want 2", er["row"])
+	}
+	msg, _ := er["message"].(string)
+	if !strings.Contains(msg, "nonaktif") {
+		t.Fatalf("error message = %q, want contains nonaktif", msg)
+	}
+
+	// Baris pabrik aktif tersimpan; baris pabrik nonaktif tidak.
+	rec := accountRequest(router, http.MethodGet, "/api/v1/inventory/items?q=IMP-MI-2", token, companyID, merchantID, nil)
+	list := map[string]any{}
+	_ = json.Unmarshal(rec.Body.Bytes(), &list)
+	meta, _ := list["meta"].(map[string]any)
+	if meta["total"] != float64(1) {
+		t.Fatalf("IMP-MI-2 total = %v, want 1", meta["total"])
+	}
+	rec = accountRequest(router, http.MethodGet, "/api/v1/inventory/items?q=IMP-MI-1", token, companyID, merchantID, nil)
+	list = map[string]any{}
+	_ = json.Unmarshal(rec.Body.Bytes(), &list)
+	meta, _ = list["meta"].(map[string]any)
+	if meta["total"] != float64(0) {
+		t.Fatalf("IMP-MI-1 total = %v, want 0", meta["total"])
 	}
 }
