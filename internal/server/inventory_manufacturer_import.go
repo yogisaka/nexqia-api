@@ -127,63 +127,92 @@ type manufacturerImportRow struct {
 // validateManufacturerRowFields runs the shared validateManufacturerFields over
 // the request incrementally (field demi field) so the first validator error is
 // attributed to its CSV column: code = INVALID_<FIELD>, reason = pesan validator.
-func validateManufacturerRowFields(ctx context.Context, q *sqlcgen.Queries, companyID pgtype.UUID, req createInventoryManufacturerRequest) *manufacturerImportFailed {
+func validateManufacturerRowFields(ctx context.Context, q *sqlcgen.Queries, companyID pgtype.UUID, req createInventoryManufacturerRequest) (*manufacturerImportFailed, error) {
 	probe := createInventoryManufacturerRequest{}
-	check := func(col string) *manufacturerImportFailed {
+	// internal_error (mis. DB gagal) tidak boleh bocor sebagai alasan baris:
+	// propagasi sebagai error → handler → respondInternalError.
+	check := func(col string) (*manufacturerImportFailed, error) {
 		if _, _, fe := validateManufacturerFields(ctx, q, companyID, probe); fe != nil {
-			return &manufacturerImportFailed{Column: col, Code: "INVALID_" + strings.ToUpper(col), Reason: fe.Message}
+			if fe.Code == "internal_error" {
+				return nil, errors.New(fe.Message)
+			}
+			return &manufacturerImportFailed{Column: col, Code: "INVALID_" + strings.ToUpper(col), Reason: fe.Message}, nil
 		}
-		return nil
+		return nil, nil
 	}
 	probe.Name = req.Name
-	if f := check("name"); f != nil {
-		return f
+	if f, err := check("name"); err != nil {
+		return nil, err
+	} else if f != nil {
+		return f, nil
 	}
 	probe.Code = req.Code
-	if f := check("code"); f != nil {
-		return f
+	if f, err := check("code"); err != nil {
+		return nil, err
+	} else if f != nil {
+		return f, nil
 	}
 	probe.Country = req.Country
-	if f := check("country"); f != nil {
-		return f
+	if f, err := check("country"); err != nil {
+		return nil, err
+	} else if f != nil {
+		return f, nil
 	}
 	probe.City = req.City
-	if f := check("city"); f != nil {
-		return f
+	if f, err := check("city"); err != nil {
+		return nil, err
+	} else if f != nil {
+		return f, nil
 	}
 	probe.Address = req.Address
-	if f := check("address"); f != nil {
-		return f
+	if f, err := check("address"); err != nil {
+		return nil, err
+	} else if f != nil {
+		return f, nil
 	}
 	probe.Phone = req.Phone
-	if f := check("phone"); f != nil {
-		return f
+	if f, err := check("phone"); err != nil {
+		return nil, err
+	} else if f != nil {
+		return f, nil
 	}
 	probe.Email = req.Email
-	if f := check("email"); f != nil {
-		return f
+	if f, err := check("email"); err != nil {
+		return nil, err
+	} else if f != nil {
+		return f, nil
 	}
 	probe.Website = req.Website
-	if f := check("website"); f != nil {
-		return f
+	if f, err := check("website"); err != nil {
+		return nil, err
+	} else if f != nil {
+		return f, nil
 	}
 	probe.Npwp = req.Npwp
-	if f := check("npwp"); f != nil {
-		return f
+	if f, err := check("npwp"); err != nil {
+		return nil, err
+	} else if f != nil {
+		return f, nil
 	}
 	probe.Nib = req.Nib
-	if f := check("nib"); f != nil {
-		return f
+	if f, err := check("nib"); err != nil {
+		return nil, err
+	} else if f != nil {
+		return f, nil
 	}
 	probe.ProductionLicenseNo = req.ProductionLicenseNo
-	if f := check("production_license_no"); f != nil {
-		return f
+	if f, err := check("production_license_no"); err != nil {
+		return nil, err
+	} else if f != nil {
+		return f, nil
 	}
 	probe.LicenseValidUntil = req.LicenseValidUntil
-	if f := check("license_valid_until"); f != nil {
-		return f
+	if f, err := check("license_valid_until"); err != nil {
+		return nil, err
+	} else if f != nil {
+		return f, nil
 	}
-	return nil
+	return nil, nil
 }
 
 // validateManufacturerRow validates one CSV row WITHOUT writing (spec §5.6):
@@ -275,7 +304,11 @@ func validateManufacturerRow(ctx context.Context, q *sqlcgen.Queries, companyID 
 	}
 
 	// Format lewat validator bersama Plan A (tidak duplikasi aturan).
-	if f := validateManufacturerRowFields(ctx, q, companyID, req); f != nil {
+	// internal_error → propagasi error (handler → respondInternalError),
+	// BUKAN alasan baris (jangan bocorkan teks internal ke klien).
+	if f, err := validateManufacturerRowFields(ctx, q, companyID, req); err != nil {
+		return nil, nil, err
+	} else if f != nil {
 		f.Line = row.num
 		return nil, f, nil
 	}

@@ -189,14 +189,14 @@ func validateManufacturerFields(ctx context.Context, q *sqlcgen.Queries, company
 		upper := strings.ToUpper(country)
 		if _, err := q.GetInventoryCountryByCode(ctx, upper); err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
-				return "", "", &apiFieldError{Code: "invalid_country", Message: "Kode negara tidak dikenal"}
+				return "", "", &apiFieldError{Code: "invalid_country", Message: "Kode negara tidak dikenal — pakai kode ISO 2 huruf, mis. ID"}
 			}
 			return "", "", &apiFieldError{Code: "internal_error", Message: err.Error()}
 		}
 	}
 	if lvu := manufacturerTrimmed(req.LicenseValidUntil); lvu != "" {
 		if _, err := time.Parse("2006-01-02", lvu); err != nil {
-			return "", "", &apiFieldError{Code: "validation_failed", Message: "Format tanggal tidak valid — pakai YYYY-MM-DD"}
+			return "", "", &apiFieldError{Code: "validation_failed", Message: "Tanggal izin tidak valid — pakai format YYYY-MM-DD"}
 		}
 	}
 	if npwp := manufacturerTrimmed(req.Npwp); npwp != "" {
