@@ -131,3 +131,37 @@ SELECT * FROM inventory.country WHERE code = sqlc.arg('code')::text;
 -- name: ListInventoryCountries :many
 -- Daftar negara untuk Combobox FE (spec §5.2 GET /inventory/countries).
 SELECT code, name FROM inventory.country ORDER BY sort_order, name;
+
+-- Ekspor CSV 14 kolom (urutan = template impor). Semua pabrik hidup, tanpa filter.
+-- name: ListInventoryManufacturersExport :many
+SELECT m.id, m.code, m.name, m.country, m.city, m.address, m.phone, m.email,
+       m.website, m.npwp, m.nib, m.production_license_no, m.license_valid_until,
+       m.note, m.is_active
+  FROM inventory.manufacturer m
+ WHERE m.company_id = sqlc.arg('company_id')::uuid AND m.deleted_at IS NULL
+ ORDER BY lower(m.name);
+
+-- Impor mode "update" pada pabrik yang sudah terdaftar: menulis SEMUA kolom.
+-- Handler yang menggabungkan (kolom kosong di CSV = nilai lama), sama seperti PATCH.
+-- name: UpdateInventoryManufacturerFromImport :one
+UPDATE inventory.manufacturer
+   SET updated_by            = sqlc.arg('updated_by')::uuid,
+       row_version           = row_version + 1,
+       code                  = sqlc.arg('code')::text,
+       name                  = sqlc.arg('name')::text,
+       country               = sqlc.narg('country')::text,
+       city                  = sqlc.narg('city')::text,
+       address               = sqlc.narg('address')::text,
+       phone                 = sqlc.narg('phone')::text,
+       email                 = sqlc.narg('email')::text,
+       website               = sqlc.narg('website')::text,
+       npwp                  = sqlc.narg('npwp')::text,
+       nib                   = sqlc.narg('nib')::text,
+       production_license_no = sqlc.narg('production_license_no')::text,
+       license_valid_until   = sqlc.narg('license_valid_until')::date,
+       note                  = sqlc.narg('note')::text,
+       is_active             = sqlc.arg('is_active')::boolean
+ WHERE id = sqlc.arg('manufacturer_id')::uuid
+   AND company_id = sqlc.arg('company_id')::uuid
+   AND deleted_at IS NULL
+RETURNING *;
