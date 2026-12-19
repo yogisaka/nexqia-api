@@ -32,6 +32,7 @@ func RegisterInventoryKfaRoutes(rg *gin.RouterGroup, cfg config.Config) {
 	rg.GET("/inventory/manufacturers/satusehat-config", GetInventorySatusehatCredentialHandler(cfg))
 	rg.PUT("/inventory/manufacturers/satusehat-config", PutInventorySatusehatCredentialHandler(cfg))
 	rg.POST("/inventory/manufacturers/satusehat-config/test", TestInventorySatusehatCredentialHandler(cfg))
+	rg.GET("/inventory/manufacturers/kfa-search", InventoryKFASearchHandler(cfg))
 }
 
 // satusehatFetchToken meminta access token OAuth client_credentials dari SatuSehat.
