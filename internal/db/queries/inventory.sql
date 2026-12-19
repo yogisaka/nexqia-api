@@ -64,7 +64,7 @@ WITH RECURSIVE cat_path(node_id, cat_id, parent_id, depth, name) AS (
 )
 SELECT i.id, i.code, i.name, i.item_kind, i.pricing_category, i.drug_class,
        u.code AS base_unit_code, i.kfa_code, i.non_kfa, i.het_amount, i.is_active,
-       i.manufacturer_id, i.category_id, i.is_prescribable, i.is_consumable,
+       i.manufacturer_id, m.name AS manufacturer_name, i.category_id, i.is_prescribable, i.is_consumable,
        i.is_oot, i.is_fornas, i.is_high_alert, i.is_lasa, i.row_version,
        (SELECT string_agg(cp.name, ' › ' ORDER BY cp.depth DESC)
           FROM cat_path cp WHERE cp.node_id = i.category_id) AS category_path,
@@ -74,6 +74,7 @@ SELECT i.id, i.code, i.name, i.item_kind, i.pricing_category, i.drug_class,
          WHERE iu.item_id = i.id AND iu.is_active) AS kemasan_chain
 FROM inventory.item i
 JOIN inventory.unit u ON u.id = i.base_unit_id
+LEFT JOIN inventory.manufacturer m ON m.id = i.manufacturer_id
 WHERE i.company_id = sqlc.arg('company_id')::uuid AND i.deleted_at IS NULL
   AND (sqlc.narg('item_kind')::text IS NULL OR i.item_kind = sqlc.narg('item_kind')::text)
   AND (sqlc.narg('is_active')::boolean IS NULL OR i.is_active = sqlc.narg('is_active')::boolean)
@@ -82,6 +83,7 @@ WHERE i.company_id = sqlc.arg('company_id')::uuid AND i.deleted_at IS NULL
   AND (sqlc.narg('prescribable')::boolean IS NULL OR i.is_prescribable = sqlc.narg('prescribable')::boolean)
   AND (sqlc.narg('consumable')::boolean IS NULL OR i.is_consumable = sqlc.narg('consumable')::boolean)
   AND (sqlc.narg('uncategorized')::boolean IS NOT TRUE OR i.category_id IS NULL)
+  AND (sqlc.narg('manufacturer_id')::uuid IS NULL OR i.manufacturer_id = sqlc.narg('manufacturer_id')::uuid)
 ORDER BY i.name
 LIMIT sqlc.arg('row_limit')::integer OFFSET sqlc.arg('row_offset')::integer;
 
@@ -95,7 +97,8 @@ WHERE i.company_id = sqlc.arg('company_id')::uuid AND i.deleted_at IS NULL
   AND (sqlc.narg('category_ids')::uuid[] IS NULL OR i.category_id = ANY(sqlc.narg('category_ids')::uuid[]))
   AND (sqlc.narg('prescribable')::boolean IS NULL OR i.is_prescribable = sqlc.narg('prescribable')::boolean)
   AND (sqlc.narg('consumable')::boolean IS NULL OR i.is_consumable = sqlc.narg('consumable')::boolean)
-  AND (sqlc.narg('uncategorized')::boolean IS NOT TRUE OR i.category_id IS NULL);
+  AND (sqlc.narg('uncategorized')::boolean IS NOT TRUE OR i.category_id IS NULL)
+  AND (sqlc.narg('manufacturer_id')::uuid IS NULL OR i.manufacturer_id = sqlc.narg('manufacturer_id')::uuid);
 
 -- name: ListItemCategoryPath :many
 -- Rantai nama kategori dari node ke root (baris pertama = node, terakhir = root).

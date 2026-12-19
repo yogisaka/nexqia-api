@@ -633,7 +633,12 @@ rowLoop:
 					errs = append(errs, gin.H{"row": row.num, "message": "Pabrik '" + res.manufacturer + "' gagal dicatat."})
 					continue
 				}
-				manufacturerID = existing
+				if !existing.IsActive {
+					_ = sp.Rollback(ctx)
+					errs = append(errs, gin.H{"row": row.num, "message": "Pabrik '" + res.manufacturer + "' nonaktif — aktifkan dulu di menu Pabrik."})
+					continue
+				}
+				manufacturerID = existing.ID
 			} else if err != nil {
 				_ = sp.Rollback(ctx)
 				errs = append(errs, gin.H{"row": row.num, "message": "Pabrik '" + res.manufacturer + "' gagal dicatat."})
