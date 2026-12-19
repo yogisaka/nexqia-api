@@ -118,7 +118,9 @@ UPDATE inventory.item i SET
     non_kfa = COALESCE(sqlc.narg('non_kfa')::boolean, i.non_kfa),
     non_kfa_reason = COALESCE(sqlc.narg('non_kfa_reason')::text, i.non_kfa_reason),
     nie = COALESCE(sqlc.narg('nie')::text, i.nie),
-    manufacturer_id = COALESCE(sqlc.narg('manufacturer_id')::uuid, i.manufacturer_id),
+    -- 4 kolom clearable: nilai NULL eksplisit (bukan COALESCE) — handler
+    -- mengirim keep-current atau NULL ("" dari FE = clear).
+    manufacturer_id = sqlc.narg('manufacturer_id')::uuid,
     category_id = COALESCE(sqlc.narg('category_id')::uuid, i.category_id),
     is_prescribable = COALESCE(sqlc.narg('is_prescribable')::boolean, i.is_prescribable),
     is_consumable = COALESCE(sqlc.narg('is_consumable')::boolean, i.is_consumable),
@@ -127,14 +129,16 @@ UPDATE inventory.item i SET
     is_oot = COALESCE(sqlc.narg('is_oot')::boolean, i.is_oot),
     is_fornas = COALESCE(sqlc.narg('is_fornas')::boolean, i.is_fornas),
     fornas_period = COALESCE(sqlc.narg('fornas_period')::text, i.fornas_period),
-    fornas_start = COALESCE(sqlc.narg('fornas_start')::date, i.fornas_start),
-    fornas_end = COALESCE(sqlc.narg('fornas_end')::date, i.fornas_end),
+    fornas_start = sqlc.narg('fornas_start')::date,
+    fornas_end = sqlc.narg('fornas_end')::date,
     is_high_alert = COALESCE(sqlc.narg('is_high_alert')::boolean, i.is_high_alert),
     is_lasa = COALESCE(sqlc.narg('is_lasa')::boolean, i.is_lasa),
     lasa_note = COALESCE(sqlc.narg('lasa_note')::text, i.lasa_note),
     is_generic = COALESCE(sqlc.narg('is_generic')::boolean, i.is_generic),
-    het_amount = COALESCE(sqlc.narg('het_amount')::numeric, i.het_amount),
-    het_effective_from = COALESCE(sqlc.narg('het_effective_from')::date, i.het_effective_from),
+    -- het_amount non-COALESCE (pair chk_item_het_pair dengan
+    -- het_effective_from di atas): handler mengirim keep-current atau NULL.
+    het_amount = sqlc.narg('het_amount')::numeric,
+    het_effective_from = sqlc.narg('het_effective_from')::date,
     min_fraction = COALESCE(sqlc.narg('min_fraction')::numeric, i.min_fraction),
     no_crush = COALESCE(sqlc.narg('no_crush')::boolean, i.no_crush),
     bud_after_open_hours = COALESCE(sqlc.narg('bud_after_open_hours')::integer, i.bud_after_open_hours),

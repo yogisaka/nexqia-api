@@ -1057,3 +1057,104 @@ func TestInventoryItems_ImportInactiveManufacturer(t *testing.T) {
 		t.Fatalf("IMP-MI-1 total = %v, want 0", meta["total"])
 	}
 }
+
+// invPatchItem PATCHes the item with the given body and returns status + body.
+func invPatchItem(t *testing.T, router *gin.Engine, token, companyID, merchantID, itemID string, body map[string]any) (int, map[string]any) {
+	t.Helper()
+	raw, _ := json.Marshal(body)
+	rec := accountRequest(router, http.MethodPatch, "/api/v1/inventory/items/"+itemID, token, companyID, merchantID, raw)
+	out := map[string]any{}
+	_ = json.Unmarshal(rec.Body.Bytes(), &out)
+	return rec.Code, out
+}
+
+// @AC TestInventoryItem_PatchClearNullable — PATCH /inventory/items/:id:
+// field nullable (manufacturer_id, fornas_start, fornas_end,
+// het_effective_from) kirim "" → SQL NULL; omit → nilai lama tetap.
+func TestInventoryItem_PatchClearNullable(t *testing.T) {
+	ctx := context.Background()
+	pool := newTestPostgresPool(t, ctx)
+	redisClient := newTestRedisClient(t, ctx)
+	router := server.NewRouter(pool, redisClient, testConfig())
+
+	companyID, merchantID, token := invSeed(t, ctx, pool, router, "clearnl", "081234610005")
+	tablet := invUnitID(t, ctx, pool, "tablet")
+
+	// Seed satu pabrik aktif.
+	mfrRaw, _ := json.Marshal(map[string]any{"name": "Pabrik ClearNL"})
+	mfrRec := accountRequest(router, http.MethodPost, "/api/v1/inventory/manufacturers", token, companyID, merchantID, mfrRaw)
+	mfrOut := map[string]any{}
+	_ = json.Unmarshal(mfrRec.Body.Bytes(), &mfrOut)
+	mfrData, _ := mfrOut["data"].(map[string]any)
+	mfrID, _ := mfrData["id"].(string)
+	if mfrRec.Code != http.StatusCreated || mfrID == "" {
+		t.Fatalf("seed manufacturer expected 201, got %d: %v", mfrRec.Code, mfrOut)
+	}
+
+	_, _, itemID := invCreateItem(t, router, token, companyID, merchantID, "INV-CL-1", map[string]any{
+		"base_unit_id":       tablet,
+		"kfa_code":           "930000093",
+		"manufacturer_id":    mfrID,
+		"fornas_start":       "2023-01-01",
+		"fornas_end":         "2026-12-31",
+		"het_amount":         "15000.00",
+		"het_effective_from": "2026-01-01",
+	})
+	if itemID == "" {
+		t.Fatalf("missing item id")
+	}
+
+	// (a) PATCH set nilai (ubah fornas_end + het_effective_from) → 200, detail memuat nilai baru.
+	st, out := invPatchItem(t, router, token, companyID, merchantID, itemID, map[string]any{
+		"row_version":        1,
+		"fornas_end":         "2027-06-30",
+		"het_effective_from": "2026-02-01",
+	})
+	data := invDetail(t, st, out, http.StatusOK)
+	if data["fornas_end"] != "2027-06-30" || data["het_effective_from"] != "2026-02-01" {
+		t.Fatalf("set values = %v / %v, want 2027-06-30 / 2026-02-01", data["fornas_end"], data["het_effective_from"])
+	}
+	if data["manufacturer_id"] == nil {
+		t.Fatalf("manufacturer_id should still be set: %v", data["manufacturer_id"])
+	}
+	rv := int(data["row_version"].(float64))
+
+	// (c) OMIT keempat field → nilai lama TETAP (regresi partial update).
+	st, out = invPatchItem(t, router, token, companyID, merchantID, itemID, map[string]any{
+		"row_version": rv,
+		"name":        "Nama Omit",
+	})
+	data = invDetail(t, st, out, http.StatusOK)
+	if data["fornas_start"] != "2023-01-01" || data["fornas_end"] != "2027-06-30" {
+		t.Fatalf("omitted fornas = %v / %v, want keep 2023-01-01 / 2027-06-30", data["fornas_start"], data["fornas_end"])
+	}
+	if data["het_effective_from"] != "2026-02-01" {
+		t.Fatalf("omitted het_effective_from = %v, want keep 2026-02-01", data["het_effective_from"])
+	}
+	if data["manufacturer_id"] == nil || data["manufacturer_id"] == "" {
+		t.Fatalf("omitted manufacturer_id should keep value, got %v", data["manufacturer_id"])
+	}
+	rv = int(data["row_version"].(float64))
+
+	// (b) PATCH "" keempat field → CLEAR (null di detail).
+	st, out = invPatchItem(t, router, token, companyID, merchantID, itemID, map[string]any{
+		"row_version":        rv,
+		"manufacturer_id":    "",
+		"fornas_start":       "",
+		"fornas_end":         "",
+		"het_effective_from": "",
+	})
+	data = invDetail(t, st, out, http.StatusOK)
+	if v, ok := data["fornas_start"]; ok && v != nil {
+		t.Fatalf("cleared fornas_start = %v, want null", v)
+	}
+	if v, ok := data["fornas_end"]; ok && v != nil {
+		t.Fatalf("cleared fornas_end = %v, want null", v)
+	}
+	if v, ok := data["het_effective_from"]; ok && v != nil {
+		t.Fatalf("cleared het_effective_from = %v, want null", v)
+	}
+	if v, ok := data["manufacturer_id"]; ok && v != nil {
+		t.Fatalf("cleared manufacturer_id = %v, want null", v)
+	}
+}

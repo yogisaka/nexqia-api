@@ -1087,7 +1087,9 @@ func UpdateInventoryItemHandler(c *gin.Context) {
 		c.JSON(http.StatusConflict, gin.H{"error": "item changed, reload"})
 		return
 	}
-	var hetAmount pgtype.Numeric
+	// het_amount: default keep-current; chk_item_het_pair mengikatnya ke
+	// het_effective_from (clear tanggal → clear HET, lihat blok di bawah).
+	hetAmount := item.HetAmount
 	if req.HetAmount != nil {
 		cents, err := parseCents(*req.HetAmount)
 		if err != nil || cents <= 0 {
@@ -1096,31 +1098,50 @@ func UpdateInventoryItemHandler(c *gin.Context) {
 		}
 		hetAmount = centsToNumeric(cents)
 	}
-	var hetFrom pgtype.Date
+	// Clearable nullable fields (manufacturer_id, fornas_start, fornas_end,
+	// het_effective_from): default = keep current value dari item ter-load;
+	// "" eksplisit = CLEAR (SQL NULL); nilai valid = parse + set.
+	hetFrom := item.HetEffectiveFrom
 	if req.HetEffectiveFrom != nil {
-		t, okDate := parseAPIDate(*req.HetEffectiveFrom)
-		if !okDate {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid het_effective_from"})
-			return
+		if *req.HetEffectiveFrom == "" {
+			hetFrom = pgtype.Date{}
+			// chk_item_het_pair: het_amount dan het_effective_from harus null
+			// bersama — clear tanggal berarti clear HET juga.
+			hetAmount = pgtype.Numeric{}
+		} else {
+			t, okDate := parseAPIDate(*req.HetEffectiveFrom)
+			if !okDate {
+				c.JSON(http.StatusBadRequest, gin.H{"error": "invalid het_effective_from"})
+				return
+			}
+			hetFrom = pgtype.Date{Time: t, Valid: true}
 		}
-		hetFrom = pgtype.Date{Time: t, Valid: true}
 	}
-	var fornasStart, fornasEnd pgtype.Date
+	fornasStart := item.FornasStart
 	if req.FornasStart != nil {
-		t, okDate := parseAPIDate(*req.FornasStart)
-		if !okDate {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid fornas_start"})
-			return
+		if *req.FornasStart == "" {
+			fornasStart = pgtype.Date{}
+		} else {
+			t, okDate := parseAPIDate(*req.FornasStart)
+			if !okDate {
+				c.JSON(http.StatusBadRequest, gin.H{"error": "invalid fornas_start"})
+				return
+			}
+			fornasStart = pgtype.Date{Time: t, Valid: true}
 		}
-		fornasStart = pgtype.Date{Time: t, Valid: true}
 	}
+	fornasEnd := item.FornasEnd
 	if req.FornasEnd != nil {
-		t, okDate := parseAPIDate(*req.FornasEnd)
-		if !okDate {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid fornas_end"})
-			return
+		if *req.FornasEnd == "" {
+			fornasEnd = pgtype.Date{}
+		} else {
+			t, okDate := parseAPIDate(*req.FornasEnd)
+			if !okDate {
+				c.JSON(http.StatusBadRequest, gin.H{"error": "invalid fornas_end"})
+				return
+			}
+			fornasEnd = pgtype.Date{Time: t, Valid: true}
 		}
-		fornasEnd = pgtype.Date{Time: t, Valid: true}
 	}
 	if fornasStart.Valid && fornasEnd.Valid && fornasEnd.Time.Before(fornasStart.Time) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "fornas_end before fornas_start"})
@@ -1153,29 +1174,33 @@ func UpdateInventoryItemHandler(c *gin.Context) {
 		}
 		categoryID = id
 	}
-	var manufacturerID pgtype.UUID
+	manufacturerID := item.ManufacturerID
 	if req.ManufacturerID != nil {
-		id, okMan := parseUUID(*req.ManufacturerID)
-		if !okMan {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid manufacturer_id"})
-			return
+		if *req.ManufacturerID == "" {
+			manufacturerID = pgtype.UUID{}
+		} else {
+			id, okMan := parseUUID(*req.ManufacturerID)
+			if !okMan {
+				c.JSON(http.StatusBadRequest, gin.H{"error": "invalid manufacturer_id"})
+				return
+			}
+			man, err := q.GetInventoryManufacturerByID(c.Request.Context(), id)
+			if errors.Is(err, pgx.ErrNoRows) || (err == nil && man.CompanyID != AuthCompanyID(c)) {
+				c.JSON(http.StatusNotFound, gin.H{"error": "manufacturer_not_found"})
+				return
+			}
+			if err != nil {
+				respondInternalError(c, err)
+				return
+			}
+			// D-MM-17: pabrik nonaktif hanya ditolak saat PENUGASAN baru; PATCH
+			// yang mengirim ulang pabrik item itu sendiri tetap sah.
+			if !man.IsActive && item.ManufacturerID != id {
+				c.JSON(http.StatusBadRequest, gin.H{"error": "manufacturer_inactive", "message": "Pabrik " + man.Name + " nonaktif — aktifkan dulu di menu Pabrik."})
+				return
+			}
+			manufacturerID = id
 		}
-		man, err := q.GetInventoryManufacturerByID(c.Request.Context(), id)
-		if errors.Is(err, pgx.ErrNoRows) || (err == nil && man.CompanyID != AuthCompanyID(c)) {
-			c.JSON(http.StatusNotFound, gin.H{"error": "manufacturer_not_found"})
-			return
-		}
-		if err != nil {
-			respondInternalError(c, err)
-			return
-		}
-		// D-MM-17: pabrik nonaktif hanya ditolak saat PENUGASAN baru; PATCH
-		// yang mengirim ulang pabrik item itu sendiri tetap sah.
-		if !man.IsActive && item.ManufacturerID != id {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "manufacturer_inactive", "message": "Pabrik " + man.Name + " nonaktif — aktifkan dulu di menu Pabrik."})
-			return
-		}
-		manufacturerID = id
 	}
 	updated, err := q.UpdateInventoryItem(c.Request.Context(), sqlcgen.UpdateInventoryItemParams{
 		Name: nargText(req.Name), KfaCode: nargText(req.KfaCode), KfaPovCode: nargText(req.KfaPovCode),
