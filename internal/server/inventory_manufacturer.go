@@ -506,6 +506,21 @@ func UpdateInventoryManufacturerHandler(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "validation_failed", "message": "is_active tidak boleh kosong"})
 		return
 	}
+	// Guard field wajib (spec §5.2): code & name tidak boleh dikosongkan via
+	// patch — key hadir dengan null / string kosong setelah trim → 400
+	// validation_failed SEBELUM sentuh DB atau naikkan row_version.
+	for _, req_field := range []struct{ key, label string }{
+		{"code", "code"},
+		{"name", "name"},
+	} {
+		if v, ok := raw[req_field.key]; ok {
+			var s *string
+			if err := json.Unmarshal(v, &s); err == nil && (s == nil || strings.TrimSpace(*s) == "") {
+				c.JSON(http.StatusBadRequest, gin.H{"error": "validation_failed", "message": req_field.label + " tidak boleh kosong"})
+				return
+			}
+		}
+	}
 	id, ok := parseUUID(c.Param("id"))
 	if !ok {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "validation_failed", "message": "id tidak valid"})

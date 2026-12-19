@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/gin-gonic/gin"
@@ -226,6 +227,36 @@ func TestInventoryManufacturer_API_Patch_NullClears(t *testing.T) {
 		map[string]any{"name": "Pabrik Patch Baru", "row_version": 1})
 	if status != http.StatusConflict || invErr(out) != "stale_version" {
 		t.Fatalf("stale patch expected 409 stale_version, got %d: %v", status, out)
+	}
+}
+
+// @AC-1 TestInventoryManufacturer_API_Patch_RequiredFields — patch
+// {"code":null} / {"name":null} → 400 validation_failed pada field itu,
+// SEBELUM sentuh DB; {"city":null} tetap mengosongkan kota (regresi nullable).
+func TestInventoryManufacturer_API_Patch_RequiredFields(t *testing.T) {
+	_, _, router, companyID, merchantID, token := mfrEnv(t, "mfrreq", "081234610109")
+	status, out := mfrReq(t, router, http.MethodPost, "/api/v1/inventory/manufacturers", token, companyID, merchantID,
+		map[string]any{"name": "Pabrik Wajib", "code": "MFR-REQ", "city": "Surabaya"})
+	data := mfrData(t, status, http.StatusCreated, out)
+	id := mfrStr(data["id"])
+
+	for _, tc := range []struct{ key string }{{"code"}, {"name"}} {
+		st, out := mfrReq(t, router, http.MethodPatch, "/api/v1/inventory/manufacturers/"+id, token, companyID, merchantID,
+			map[string]any{tc.key: nil, "row_version": 1})
+		if st != http.StatusBadRequest || invErr(out) != "validation_failed" {
+			t.Fatalf("patch %s:null expected 400 validation_failed, got %d: %v", tc.key, st, out)
+		}
+		if msg, _ := out["message"].(string); !strings.Contains(msg, tc.key) {
+			t.Fatalf("patch %s:null message %q, want mentions field", tc.key, out["message"])
+		}
+	}
+
+	// Regresi nullable: city tetap bisa dikosongkan via null.
+	status, out = mfrReq(t, router, http.MethodPatch, "/api/v1/inventory/manufacturers/"+id, token, companyID, merchantID,
+		map[string]any{"city": nil, "row_version": 1})
+	data = mfrData(t, status, http.StatusOK, out)
+	if city, ok := data["city"]; ok && city != nil {
+		t.Fatalf("city after null patch = %v, want null", city)
 	}
 }
 
