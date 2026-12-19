@@ -131,6 +131,9 @@ func NewRouter(pool *pgxpool.Pool, redisClient *redis.Client, cfg config.Config)
 	RegisterLocationRoutes(locked)
 	RegisterTariffRoutes(locked)
 	RegisterTariffRedesignRoutes(locked)
+	// Kredensial SatuSehat company + proxy KFA — path statis HARUS terdaftar
+	// sebelum RegisterInventoryRoutes agar tidak tertelan /:id.
+	RegisterInventoryKfaRoutes(locked, cfg)
 	RegisterInventoryRoutes(locked)
 	RegisterInventoryExportRoutes(locked)
 	RegisterPayerRoutes(locked)
