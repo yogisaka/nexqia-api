@@ -122,6 +122,9 @@ SELECT * FROM inventory.manufacturer
    AND lower(name) = lower(sqlc.arg('name')::text)
    AND deleted_at IS NULL;
 
+-- name: GetInventoryManufacturerByCode :one
+SELECT * FROM inventory.manufacturer WHERE company_id = sqlc.arg('company_id')::uuid AND code = sqlc.arg('code')::text AND deleted_at IS NULL;
+
 -- name: GetInventoryCountryByCode :one
 SELECT * FROM inventory.country WHERE code = sqlc.arg('code')::text;
 

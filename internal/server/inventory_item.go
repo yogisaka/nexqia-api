@@ -145,6 +145,30 @@ func respondItemError(c *gin.Context, err error, uniqueMsg string) bool {
 	return false
 }
 
+// ListInventoryCountriesHandler godoc
+// @Summary List countries for the manufacturer Combobox (sort_order, name)
+// @Tags inventory
+// @Produce json
+// @Security BearerAuth
+// @Success 200 {object} apiResponse
+// @Router /inventory/countries [get]
+func ListInventoryCountriesHandler(c *gin.Context) {
+	if !RequireCompanyLevelPermission(c, PermInventoryItemManage) {
+		return
+	}
+	q := sqlcgen.New(TxFromContext(c))
+	rows, err := q.ListInventoryCountries(c.Request.Context())
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	data := make([]gin.H, 0, len(rows))
+	for _, row := range rows {
+		data = append(data, gin.H{"code": row.Code, "name": row.Name})
+	}
+	c.JSON(http.StatusOK, gin.H{"data": data, "meta": gin.H{}})
+}
+
 // nargText/nargBool/nargInt4 convert optional request fields into pgtype
 // narg values (invalid = leave the column unchanged).
 func nargText(s *string) pgtype.Text {
@@ -479,6 +503,10 @@ func RegisterInventoryRoutes(rg *gin.RouterGroup) {
 	rg.DELETE("/inventory/categories/:id", DeleteInventoryCategoryHandler)
 	rg.GET("/inventory/manufacturers", ListInventoryManufacturersHandler)
 	rg.POST("/inventory/manufacturers", CreateInventoryManufacturerHandler)
+	rg.GET("/inventory/manufacturers/:id", GetInventoryManufacturerHandler)
+	rg.PATCH("/inventory/manufacturers/:id", UpdateInventoryManufacturerHandler)
+	rg.DELETE("/inventory/manufacturers/:id", DeleteInventoryManufacturerHandler)
+	rg.GET("/inventory/countries", ListInventoryCountriesHandler)
 	rg.GET("/inventory/completeness", GetInventoryCompletenessHandler)
 	rg.GET("/inventory/duplicates", ListInventoryItemDuplicatesHandler)
 	rg.GET("/inventory/items-export.csv", ExportInventoryItemsCSVHandler)
