@@ -641,10 +641,34 @@ definitions:
     type: object
   server.createInventoryManufacturerRequest:
     properties:
+      address:
+        type: string
+      city:
+        type: string
+      code:
+        type: string
+      country:
+        type: string
+      email:
+        type: string
+      is_active:
+        type: boolean
+      license_valid_until:
+        type: string
       name:
         type: string
-    required:
-    - name
+      nib:
+        type: string
+      note:
+        type: string
+      npwp:
+        type: string
+      phone:
+        type: string
+      production_license_no:
+        type: string
+      website:
+        type: string
     type: object
   server.createKebidananEpisodeRequest:
     properties:
@@ -2977,6 +3001,39 @@ definitions:
       is_default_purchase:
         type: boolean
       kfa_packaging_code:
+        type: string
+    type: object
+  server.updateInventoryManufacturerRequest:
+    properties:
+      address:
+        type: string
+      city:
+        type: string
+      code:
+        type: string
+      country:
+        type: string
+      email:
+        type: string
+      is_active:
+        type: boolean
+      license_valid_until:
+        type: string
+      name:
+        type: string
+      nib:
+        type: string
+      note:
+        type: string
+      npwp:
+        type: string
+      phone:
+        type: string
+      production_license_no:
+        type: string
+      row_version:
+        type: integer
+      website:
         type: string
     type: object
   server.updateKebidananEpisodeRequest:
@@ -10624,6 +10681,20 @@ paths:
       summary: Item master completeness counters
       tags:
       - inventory
+  /inventory/countries:
+    get:
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+      security:
+      - BearerAuth: []
+      summary: List countries for the manufacturer Combobox (sort_order, name)
+      tags:
+      - inventory
   /inventory/duplicates:
     get:
       parameters:
@@ -11022,10 +11093,22 @@ paths:
   /inventory/manufacturers:
     get:
       parameters:
-      - description: Filter by name
+      - description: Filter by name or code (ILIKE)
         in: query
         name: q
         type: string
+      - description: all | active | inactive (default all)
+        in: query
+        name: status
+        type: string
+      - description: Offset (default 0)
+        in: query
+        name: offset
+        type: integer
+      - description: Limit (default 50, max 200)
+        in: query
+        name: limit
+        type: integer
       produces:
       - application/json
       responses:
@@ -11033,9 +11116,13 @@ paths:
           description: OK
           schema:
             $ref: '#/definitions/server.apiResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
       security:
       - BearerAuth: []
-      summary: List inventory manufacturers (max 50, name filter)
+      summary: List inventory manufacturers (paginated, q/status filter)
       tags:
       - inventory
     post:
@@ -11055,13 +11142,345 @@ paths:
           description: Created
           schema:
             $ref: '#/definitions/server.apiResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
         "409":
           description: Conflict
           schema:
             $ref: '#/definitions/server.apiErrorResponse'
       security:
       - BearerAuth: []
-      summary: Create an inventory manufacturer (inline create)
+      summary: Create an inventory manufacturer (auto-code MFR-#### when omitted)
+      tags:
+      - inventory
+  /inventory/manufacturers/{id}:
+    delete:
+      parameters:
+      - description: Manufacturer UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      responses:
+        "204":
+          description: No Content
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "409":
+          description: Conflict
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Soft-delete an inventory manufacturer (blocked when in use)
+      tags:
+      - inventory
+    get:
+      parameters:
+      - description: Manufacturer UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Get an inventory manufacturer by id
+      tags:
+      - inventory
+    patch:
+      consumes:
+      - application/json
+      parameters:
+      - description: Manufacturer UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Patch data + row_version
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/server.updateInventoryManufacturerRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "409":
+          description: Conflict
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Patch an inventory manufacturer (null clears the field)
+      tags:
+      - inventory
+  /inventory/manufacturers/export.csv:
+    get:
+      produces:
+      - text/csv
+      responses:
+        "200":
+          description: OK
+          schema:
+            type: string
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Export all manufacturers as CSV (14 columns, template order)
+      tags:
+      - inventory
+  /inventory/manufacturers/import-apply:
+    post:
+      consumes:
+      - multipart/form-data
+      parameters:
+      - description: CSV file (14-column template)
+        in: formData
+        name: file
+        required: true
+        type: file
+      - description: skip|update
+        in: formData
+        name: mode
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Apply a manufacturer import CSV (per-row SAVEPOINT)
+      tags:
+      - inventory
+  /inventory/manufacturers/import-validate:
+    post:
+      consumes:
+      - multipart/form-data
+      parameters:
+      - description: CSV file (14-column template)
+        in: formData
+        name: file
+        required: true
+        type: file
+      - description: skip|update
+        in: formData
+        name: mode
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Dry-run validate a manufacturer import CSV
+      tags:
+      - inventory
+  /inventory/manufacturers/import/template:
+    get:
+      produces:
+      - text/csv
+      responses:
+        "200":
+          description: OK
+          schema:
+            type: string
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Download the manufacturer import CSV template
+      tags:
+      - inventory
+  /inventory/manufacturers/kfa-search:
+    get:
+      description: Proxy pencarian produk farmasi (kfa-v2) dan alkes (kfa-v3) SatuSehat;
+        hasil diagregasi jadi kandidat nama pabrik unik. Butuh kredensial SatuSehat
+        company terisi.
+      parameters:
+      - description: Kata kunci nama produk (3-80 karakter)
+        in: query
+        name: q
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "502":
+          description: Bad Gateway
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "503":
+          description: Service Unavailable
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Cari kandidat pabrik dari katalog KFA SatuSehat
+      tags:
+      - inventory
+  /inventory/manufacturers/satusehat-config:
+    get:
+      description: Status konfigurasi SatuSehat per company; tidak pernah mengembalikan
+        secret.
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Status kredensial SatuSehat company
+      tags:
+      - inventory
+    put:
+      consumes:
+      - application/json
+      description: Upsert base_url/client_id; client_secret dikirim → ditulis ulang
+        terenkripsi, kosong → secret lama dipertahankan.
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "503":
+          description: Service Unavailable
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Simpan kredensial SatuSehat company
+      tags:
+      - inventory
+  /inventory/manufacturers/satusehat-config/test:
+    post:
+      consumes:
+      - application/json
+      description: Minta access token dari SatuSehat; kredensial kosong diisi dari
+        tersimpanan; hasil dicatat last_tested_at/last_test_ok saja.
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "503":
+          description: Service Unavailable
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Uji koneksi SatuSehat company
       tags:
       - inventory
   /inventory/units:
