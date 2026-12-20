@@ -1824,6 +1824,12 @@ const docTemplate = `{
                         "schema": {
                             "$ref": "#/definitions/server.apiErrorResponse"
                         }
+                    },
+                    "409": {
+                        "description": "Conflict",
+                        "schema": {
+                            "$ref": "#/definitions/server.apiErrorResponse"
+                        }
                     }
                 }
             }
@@ -2521,6 +2527,12 @@ const docTemplate = `{
                     },
                     "401": {
                         "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/server.apiErrorResponse"
+                        }
+                    },
+                    "409": {
+                        "description": "Conflict",
                         "schema": {
                             "$ref": "#/definitions/server.apiErrorResponse"
                         }
@@ -33673,6 +33685,10 @@ const docTemplate = `{
                 "password": {
                     "type": "string"
                 },
+                "revoke_session_id": {
+                    "description": "R8.2: optional session id to end (\"sign in replacing that session\") before\nthe device-limit check runs — must belong to the caller.",
+                    "type": "string"
+                },
                 "totp_code": {
                     "type": "string"
                 },
@@ -35143,6 +35159,10 @@ const docTemplate = `{
             ],
             "properties": {
                 "merchant_id": {
+                    "type": "string"
+                },
+                "revoke_session_id": {
+                    "description": "R8.2: optional session id to end before the device-limit check — must\nbelong to the caller.",
                     "type": "string"
                 },
                 "selection_token": {

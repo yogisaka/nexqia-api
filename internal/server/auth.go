@@ -2,6 +2,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"log/slog"
@@ -354,11 +355,60 @@ func checkDeviceLimit(c *gin.Context, q *sqlcgen.Queries, tx pgx.Tx, userID, com
 		return false
 	}
 	if count >= int64(max) {
-		active, _ := q.ListActiveRefreshTokens(ctx, userID)
+		active, err := activeSessionItems(ctx, q, tx, userID)
+		if err != nil {
+			respondInternalError(c, err)
+			return false
+		}
 		c.JSON(http.StatusConflict, gin.H{"error": "device limit reached", "data": gin.H{"active_sessions": active}})
 		return false
 	}
 	return true
+}
+
+// activeSessionItem is one entry of the device-limit payload (spec R8.1):
+// snake_case on the wire; merchant_name is "" for a merchant-less session.
+type activeSessionItem struct {
+	ID           pgtype.UUID        `json:"id"`
+	DeviceID     string             `json:"device_id"`
+	DeviceLabel  string             `json:"device_label"`
+	MerchantID   pgtype.UUID        `json:"merchant_id"`
+	MerchantName string             `json:"merchant_name"`
+	IssuedAt     pgtype.Timestamptz `json:"issued_at"`
+	LastUsedAt   pgtype.Timestamptz `json:"last_used_at"`
+}
+
+// merchantNamesByUser maps merchant id → name for every merchant userID belongs to.
+func merchantNamesByUser(ctx context.Context, tx pgx.Tx, userID pgtype.UUID) (map[pgtype.UUID]string, error) {
+	merchants, err := session.ListUserMerchants(ctx, tx, userID)
+	if err != nil {
+		return nil, err
+	}
+	names := make(map[pgtype.UUID]string, len(merchants))
+	for _, m := range merchants {
+		names[m.ID] = m.Name
+	}
+	return names, nil
+}
+
+// activeSessionItems lists the user's active sessions enriched with merchant_name.
+func activeSessionItems(ctx context.Context, q *sqlcgen.Queries, tx pgx.Tx, userID pgtype.UUID) ([]activeSessionItem, error) {
+	rows, err := q.ListActiveRefreshTokens(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	names, err := merchantNamesByUser(ctx, tx, userID)
+	if err != nil {
+		return nil, err
+	}
+	items := make([]activeSessionItem, 0, len(rows))
+	for _, r := range rows {
+		items = append(items, activeSessionItem{
+			ID: r.ID, DeviceID: r.DeviceID, DeviceLabel: r.DeviceLabel, MerchantID: r.MerchantID,
+			MerchantName: names[r.MerchantID], IssuedAt: r.IssuedAt, LastUsedAt: r.LastUsedAt,
+		})
+	}
+	return items, nil
 }
 
 // mfaNudgeFlagKey is the core.feature_flag key a merchant can enable to nudge
@@ -429,7 +479,7 @@ func getPinLockFlagForMerchant(c *gin.Context, q *sqlcgen.Queries, merchantID pg
 // mfa_nudge signal, pin_hash drives pin_nudge and — if the merchant's auth.pin_lock
 // flag is enabled and the user already has a PIN — seeds the applock Redis key so
 // the very first request after login isn't spuriously treated as locked.
-func issueLoginSession(c *gin.Context, cfg config.Config, q *sqlcgen.Queries, redisClient *redis.Client, user sqlcgen.CoreAppUser, merchantID pgtype.UUID) {
+func issueLoginSession(c *gin.Context, cfg config.Config, q *sqlcgen.Queries, redisClient *redis.Client, user sqlcgen.CoreAppUser, merchantID, revokeSessionID pgtype.UUID) {
 	decision, graceUntil, err := tenantMFAGrace(c, q, cfg, user, merchantID)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to evaluate MFA policy"})
@@ -449,7 +499,27 @@ func issueLoginSession(c *gin.Context, cfg config.Config, q *sqlcgen.Queries, re
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
+	ctx := c.Request.Context()
+	if revokeSessionID.Valid {
+		// R8.2: an explicit "end this session and sign in" choice. A row owned by
+		// someone else (or already revoked) matches nothing and is ignored.
+		if _, err := q.RevokeRefreshTokenIfOwnedByUser(ctx, sqlcgen.RevokeRefreshTokenIfOwnedByUserParams{
+			ID: revokeSessionID, UserID: user.ID,
+		}); err != nil {
+			respondInternalError(c, err)
+			return
+		}
+		// The user's revoke must survive even when the limit check below says 409.
+		KeepTxOnError(c)
+	}
 	if !checkDeviceLimit(c, q, TxFromContext(c), user.ID, user.CompanyID, deviceID) {
+		return
+	}
+	// R7.1: this device's previous row is replaced, never counted twice.
+	if err := q.RevokeAllRefreshTokensForDevice(ctx, sqlcgen.RevokeAllRefreshTokensForDeviceParams{
+		UserID: user.ID, DeviceID: deviceID,
+	}); err != nil {
+		respondInternalError(c, err)
 		return
 	}
 	// Checked before session.Issue records this device in core.refresh_token.
@@ -572,6 +642,9 @@ type loginRequest struct {
 	Username string `json:"username" binding:"required"`
 	Password string `json:"password" binding:"required"`
 	TotpCode string `json:"totp_code"`
+	// R8.2: optional session id to end ("sign in replacing that session") before
+	// the device-limit check runs — must belong to the caller.
+	RevokeSessionID string `json:"revoke_session_id"`
 }
 
 // LoginHandler authenticates against core.app_user scoped to the X-Company-ID header
@@ -591,6 +664,7 @@ type loginRequest struct {
 // @Param request body loginRequest true "Credentials"
 // @Success 200 {object} apiResponse
 // @Failure 401 {object} apiErrorResponse
+// @Failure 409 {object} apiErrorResponse
 // @Router /auth/login [post]
 func LoginHandler(secret string, limiter *ratelimit.Limiter, cfg config.Config, hasher *auth.PasswordHasher, enc *mfa.Encryptor, redisClient *redis.Client) gin.HandlerFunc {
 	return func(c *gin.Context) {
@@ -602,6 +676,14 @@ func LoginHandler(secret string, limiter *ratelimit.Limiter, cfg config.Config, 
 		var req loginRequest
 		if err := c.ShouldBindJSON(&req); err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+		revokeSessionID, revokeOK := pgtype.UUID{}, true
+		if req.RevokeSessionID != "" {
+			revokeSessionID, revokeOK = parseUUID(req.RevokeSessionID)
+		}
+		if !revokeOK {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid revoke_session_id"})
 			return
 		}
 		if !checkLoginRateLimit(c, limiter, cfg, req.Username) {
@@ -688,7 +770,7 @@ func LoginHandler(secret string, limiter *ratelimit.Limiter, cfg config.Config, 
 			// (RequireAuth.tsx) udah siap nanganin auth.merchantId === null (redirect
 			// ke /settings/merchants) — cukup issue session merchant-less yang sama
 			// kayak RegisterHandler, jangan tolak di sini.
-			issueLoginSession(c, cfg, q, redisClient, user, pgtype.UUID{})
+			issueLoginSession(c, cfg, q, redisClient, user, pgtype.UUID{}, revokeSessionID)
 			return
 		}
 		if len(merchants) > 1 {
@@ -705,13 +787,16 @@ func LoginHandler(secret string, limiter *ratelimit.Limiter, cfg config.Config, 
 			return
 		}
 
-		issueLoginSession(c, cfg, q, redisClient, user, merchants[0].ID)
+		issueLoginSession(c, cfg, q, redisClient, user, merchants[0].ID, revokeSessionID)
 	}
 }
 
 type selectMerchantRequest struct {
 	SelectionToken string `json:"selection_token" binding:"required"`
 	MerchantID     string `json:"merchant_id" binding:"required"`
+	// R8.2: optional session id to end before the device-limit check — must
+	// belong to the caller.
+	RevokeSessionID string `json:"revoke_session_id"`
 }
 
 // SelectMerchantHandler completes a login that LoginHandler paused for merchant
@@ -729,12 +814,21 @@ type selectMerchantRequest struct {
 // @Param request body selectMerchantRequest true "Selection token + merchant_id"
 // @Success 200 {object} apiResponse
 // @Failure 401 {object} apiErrorResponse
+// @Failure 409 {object} apiErrorResponse
 // @Router /auth/select-merchant [post]
 func SelectMerchantHandler(secret string, cfg config.Config, redisClient *redis.Client) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		var req selectMerchantRequest
 		if err := c.ShouldBindJSON(&req); err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+		revokeSessionID, revokeOK := pgtype.UUID{}, true
+		if req.RevokeSessionID != "" {
+			revokeSessionID, revokeOK = parseUUID(req.RevokeSessionID)
+		}
+		if !revokeOK {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid revoke_session_id"})
 			return
 		}
 		claims, err := auth.ParseMerchantSelectionToken(secret, req.SelectionToken)
@@ -771,7 +865,7 @@ func SelectMerchantHandler(secret string, cfg config.Config, redisClient *redis.
 			respondInternalError(c, err)
 			return
 		}
-		issueLoginSession(c, cfg, q, redisClient, user, merchantID)
+		issueLoginSession(c, cfg, q, redisClient, user, merchantID, revokeSessionID)
 	}
 }
 
@@ -1030,7 +1124,12 @@ func ListSessionsHandler(c *gin.Context) {
 	q := sqlcgen.New(TxFromContext(c))
 	rows, err := q.ListActiveRefreshTokens(c.Request.Context(), AuthUserID(c))
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to list sessions"})
+		respondInternalError(c, err)
+		return
+	}
+	names, err := merchantNamesByUser(c.Request.Context(), TxFromContext(c), AuthUserID(c))
+	if err != nil {
+		respondInternalError(c, err)
 		return
 	}
 	currentDevice := AuthDeviceID(c)
@@ -1038,7 +1137,8 @@ func ListSessionsHandler(c *gin.Context) {
 	for _, r := range rows {
 		sessions = append(sessions, gin.H{
 			"id": r.ID, "device_label": r.DeviceLabel, "merchant_id": r.MerchantID,
-			"issued_at": r.IssuedAt, "last_used_at": r.LastUsedAt,
+			"merchant_name": names[r.MerchantID],
+			"issued_at":     r.IssuedAt, "last_used_at": r.LastUsedAt,
 			"is_current": r.DeviceID == currentDevice,
 		})
 	}

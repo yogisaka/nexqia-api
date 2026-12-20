@@ -1514,6 +1514,11 @@ definitions:
     properties:
       password:
         type: string
+      revoke_session_id:
+        description: |-
+          R8.2: optional session id to end ("sign in replacing that session") before
+          the device-limit check runs — must belong to the caller.
+        type: string
       totp_code:
         type: string
       username:
@@ -2505,6 +2510,11 @@ definitions:
   server.selectMerchantRequest:
     properties:
       merchant_id:
+        type: string
+      revoke_session_id:
+        description: |-
+          R8.2: optional session id to end before the device-limit check — must
+          belong to the caller.
         type: string
       selection_token:
         type: string
@@ -4613,6 +4623,10 @@ paths:
           description: Unauthorized
           schema:
             $ref: '#/definitions/server.apiErrorResponse'
+        "409":
+          description: Conflict
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
       summary: Log in
       tags:
       - auth
@@ -5076,6 +5090,10 @@ paths:
             $ref: '#/definitions/server.apiResponse'
         "401":
           description: Unauthorized
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "409":
+          description: Conflict
           schema:
             $ref: '#/definitions/server.apiErrorResponse'
       summary: Complete login by selecting a merchant
