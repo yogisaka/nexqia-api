@@ -321,15 +321,50 @@ func clearRefreshCookie(c *gin.Context, cfg config.Config) {
 // deviceHeaders reads the client-generated device identity (spec §6): X-Device-Id
 // is required (client persists it in localStorage across sessions), device_label
 // is derived from User-Agent since parsing it further needs no extra dependency.
+// friendlyDeviceLabel derives "<Browser> on <OS>" from a raw User-Agent using
+// simple case-sensitive substring checks in standard UA order (spec §6).
+func friendlyDeviceLabel(ua string) string {
+	if ua == "" {
+		return "Unknown device"
+	}
+	browser := "Browser tidak dikenal"
+	switch {
+	case strings.Contains(ua, "Edg/"):
+		browser = "Edge"
+	case strings.Contains(ua, "OPR/"):
+		browser = "Opera"
+	case strings.Contains(ua, "Firefox"):
+		browser = "Firefox"
+	case strings.Contains(ua, "Chrome"):
+		browser = "Chrome"
+	case strings.Contains(ua, "Safari"):
+		browser = "Safari"
+	}
+	os := "perangkat tidak dikenal"
+	switch {
+	case strings.Contains(ua, "Windows"):
+		os = "Windows"
+	case strings.Contains(ua, "Android"):
+		os = "Android"
+	case strings.Contains(ua, "iPhone"):
+		os = "iPhone"
+	case strings.Contains(ua, "iPad"):
+		os = "iPad"
+	case strings.Contains(ua, "Mac OS X"), strings.Contains(ua, "Macintosh"):
+		os = "macOS"
+	case strings.Contains(ua, "Linux"), strings.Contains(ua, "X11"):
+		os = "Linux"
+	}
+	return browser + " on " + os
+}
+
 func deviceHeaders(c *gin.Context) (deviceID, deviceLabel string, ip netip.Addr, err error) {
 	deviceID = c.GetHeader("X-Device-Id")
 	if deviceID == "" {
 		return "", "", netip.Addr{}, errors.New("X-Device-Id header is required")
 	}
-	deviceLabel = c.GetHeader("User-Agent")
-	if deviceLabel == "" {
-		deviceLabel = "Unknown device"
-	} else if len(deviceLabel) > 255 {
+	deviceLabel = friendlyDeviceLabel(c.GetHeader("User-Agent"))
+	if len(deviceLabel) > 255 {
 		deviceLabel = deviceLabel[:255]
 	}
 	if parsed, parseErr := netip.ParseAddr(c.ClientIP()); parseErr == nil {

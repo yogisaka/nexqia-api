@@ -29,7 +29,7 @@ func TestDeviceHeaders_DerivesLabelFromUserAgent(t *testing.T) {
 	c, _ := gin.CreateTestContext(w)
 	c.Request = httptest.NewRequest(http.MethodPost, "/x", nil)
 	c.Request.Header.Set("X-Device-Id", "device-123")
-	c.Request.Header.Set("User-Agent", "TestAgent/1.0")
+	c.Request.Header.Set("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) Chrome/120.0")
 
 	deviceID, deviceLabel, _, err := deviceHeaders(c)
 	if err != nil {
@@ -38,8 +38,8 @@ func TestDeviceHeaders_DerivesLabelFromUserAgent(t *testing.T) {
 	if deviceID != "device-123" {
 		t.Errorf("expected device-123, got %q", deviceID)
 	}
-	if deviceLabel != "TestAgent/1.0" {
-		t.Errorf("expected TestAgent/1.0, got %q", deviceLabel)
+	if deviceLabel != "Chrome on Linux" {
+		t.Errorf("expected Chrome on Linux, got %q", deviceLabel)
 	}
 }
 
