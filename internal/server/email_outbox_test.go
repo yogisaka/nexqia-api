@@ -356,7 +356,7 @@ func loginFrom(t *testing.T, router http.Handler, companyID, username, deviceID 
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Company-ID", companyID)
 	req.Header.Set("X-Device-Id", deviceID)
-	req.Header.Set("User-Agent", "Firefox di Linux")
+	req.Header.Set("User-Agent", "Firefox on Linux")
 	rec := httptest.NewRecorder()
 	router.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -447,7 +447,7 @@ func TestEmailOutbox_LoginNewDeviceAlerts(t *testing.T) {
 	if err := pool.QueryRow(ctx, "SELECT to_address, body_text FROM core.email_outbox WHERE kind = 'new_device_login'").Scan(&to, &text); err != nil {
 		t.Fatalf("read alert: %v", err)
 	}
-	if to != "new.device@example.com" || !strings.Contains(text, "Firefox di Linux") ||
+	if to != "new.device@example.com" || !strings.Contains(text, "Firefox on Linux") ||
 		!strings.Contains(text, "https://app.example.test/account/security") || !strings.Contains(text, "WIB") {
 		t.Fatalf("unexpected alert: to=%q text=%q", to, text)
 	}
