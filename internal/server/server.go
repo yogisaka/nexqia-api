@@ -73,8 +73,8 @@ func NewRouter(pool *pgxpool.Pool, redisClient *redis.Client, cfg config.Config)
 	// separate endpoint — a duplicate /auth/heartbeat existed briefly but was
 	// functionally identical and let a caller accidentally bypass the
 	// frontend's single-flight refresh dedup (see apiClient.ts refreshOnce).
-	companyOnly.POST("/auth/refresh", RefreshHandler(cfg))
-	companyOnly.POST("/auth/logout", LogoutHandler(cfg))
+	companyOnly.POST("/auth/refresh", RefreshHandler(limiter, cfg))
+	companyOnly.POST("/auth/logout", LogoutHandler(limiter, cfg))
 	// MFA enrollment (grace-expired users finish mandatory setup) has no
 	// session yet — same group as login, company-scoped RLS only (spec §5).
 	companyOnly.POST("/auth/mfa/enroll", MFAEnrollHandler(cfg, limiter, enc, hasher))

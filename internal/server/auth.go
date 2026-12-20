@@ -881,8 +881,11 @@ func SelectMerchantHandler(secret string, cfg config.Config, redisClient *redis.
 // @Success 200 {object} apiResponse
 // @Failure 401 {object} apiErrorResponse
 // @Router /auth/refresh [post]
-func RefreshHandler(cfg config.Config) gin.HandlerFunc {
+func RefreshHandler(limiter *ratelimit.Limiter, cfg config.Config) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		if !checkRefreshRateLimit(c, limiter, cfg, "refresh") {
+			return
+		}
 		rawToken, err := c.Cookie(refreshCookieName)
 		if err != nil || rawToken == "" {
 			c.JSON(http.StatusUnauthorized, gin.H{"error": "missing refresh token"})
@@ -929,8 +932,11 @@ func RefreshHandler(cfg config.Config) gin.HandlerFunc {
 // @Param X-Company-ID header string true "Company UUID"
 // @Success 200 {object} apiResponse
 // @Router /auth/logout [post]
-func LogoutHandler(cfg config.Config) gin.HandlerFunc {
+func LogoutHandler(limiter *ratelimit.Limiter, cfg config.Config) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		if !checkRefreshRateLimit(c, limiter, cfg, "logout") {
+			return
+		}
 		rawToken, err := c.Cookie(refreshCookieName)
 		if err == nil && rawToken != "" {
 			q := sqlcgen.New(TxFromContext(c))

@@ -97,3 +97,22 @@ func checkRegisterRateLimit(c *gin.Context, limiter *ratelimit.Limiter, cfg conf
 	}
 	return true
 }
+
+// checkRefreshRateLimit enforces a per-IP sliding-window limit on the two
+// cookie-only session endpoints (spec R12.1) — they have no access token to
+// key a bucket on and each one hits core.refresh_token. The cap is loose on
+// purpose: one hospital often sits behind a single NAT address. Fail-closed
+// like checkLoginRateLimit. kind is "refresh" or "logout" (separate buckets).
+func checkRefreshRateLimit(c *gin.Context, limiter *ratelimit.Limiter, cfg config.Config, kind string) bool {
+	result, err := limiter.AllowSlidingWindow(c.Request.Context(), kind+":ip:"+c.ClientIP(), cfg.RateLimitRefreshMaxAttempts, cfg.RateLimitRefreshWindowSeconds)
+	if err != nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "service temporarily unavailable"})
+		return false
+	}
+	if !result.Allowed {
+		c.Header("Retry-After", strconv.Itoa(int(result.RetryAfter.Seconds())))
+		c.JSON(http.StatusTooManyRequests, gin.H{"error": "too many requests, try again later"})
+		return false
+	}
+	return true
+}
