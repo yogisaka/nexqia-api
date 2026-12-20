@@ -54,7 +54,7 @@ func TestDeviceHeaders_FallsBackWhenUserAgentMissing(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if deviceLabel != "Unknown device" {
+	if deviceLabel != "Perangkat tidak dikenal" {
 		t.Errorf("expected fallback label, got %q", deviceLabel)
 	}
 }

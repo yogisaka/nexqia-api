@@ -325,9 +325,9 @@ func clearRefreshCookie(c *gin.Context, cfg config.Config) {
 // simple case-sensitive substring checks in standard UA order (spec §6).
 func friendlyDeviceLabel(ua string) string {
 	if ua == "" {
-		return "Unknown device"
+		return "Perangkat tidak dikenal"
 	}
-	browser := "Browser tidak dikenal"
+	browser := ""
 	switch {
 	case strings.Contains(ua, "Edg/"):
 		browser = "Edge"
@@ -340,7 +340,7 @@ func friendlyDeviceLabel(ua string) string {
 	case strings.Contains(ua, "Safari"):
 		browser = "Safari"
 	}
-	os := "perangkat tidak dikenal"
+	os := ""
 	switch {
 	case strings.Contains(ua, "Windows"):
 		os = "Windows"
@@ -354,6 +354,11 @@ func friendlyDeviceLabel(ua string) string {
 		os = "macOS"
 	case strings.Contains(ua, "Linux"), strings.Contains(ua, "X11"):
 		os = "Linux"
+	}
+	// One Indonesian fallback for every unrecognized case (empty UA, unknown
+	// browser or unknown OS) — no mixed-language composite.
+	if browser == "" || os == "" {
+		return "Perangkat tidak dikenal"
 	}
 	return browser + " on " + os
 }
@@ -578,14 +583,20 @@ func issueLoginSession(c *gin.Context, cfg config.Config, q *sqlcgen.Queries, re
 	if revokeSessionID.Valid {
 		// R8.2: an explicit "end this session and sign in" choice. A row owned by
 		// someone else (or already revoked) matches nothing and is ignored.
-		if _, err := q.RevokeRefreshTokenIfOwnedByUser(ctx, sqlcgen.RevokeRefreshTokenIfOwnedByUserParams{
+		rows, err := q.RevokeRefreshTokenIfOwnedByUser(ctx, sqlcgen.RevokeRefreshTokenIfOwnedByUserParams{
 			ID: revokeSessionID, UserID: user.ID,
-		}); err != nil {
+		})
+		if err != nil {
 			respondInternalError(c, err)
 			return
 		}
-		// The user's revoke must survive even when the limit check below says 409.
-		KeepTxOnError(c)
+		// The user's revoke must survive even when the limit check below says 409
+		// — but only when something was actually revoked: a stale/foreign id
+		// leaves the 409 behaving like a full rollback (TouchAppUserLastLogin and
+		// other pre-handler writes are dropped, plan-01 Task 2).
+		if rows > 0 {
+			KeepTxOnError(c)
+		}
 	}
 	if !checkDeviceLimit(c, q, TxFromContext(c), user.ID, user.CompanyID, deviceID) {
 		return

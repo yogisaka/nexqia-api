@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -395,5 +396,66 @@ func TestLogin_RevokeSessionIDInvalid400(t *testing.T) {
 	}
 	if errResp.Error != "invalid revoke_session_id" {
 		t.Fatalf("expected error %q, got %q", "invalid revoke_session_id", errResp.Error)
+	}
+}
+
+// lastLoginOf reads core.app_user.last_login (nil when never set).
+func lastLoginOf(t *testing.T, ctx context.Context, pool *pgxpool.Pool, userID string) *time.Time {
+	t.Helper()
+	var ts *time.Time
+	if err := pool.QueryRow(ctx, "SELECT last_login_at FROM core.app_user WHERE id = $1", userID).Scan(&ts); err != nil {
+		t.Fatalf("read last_login for %s: %v", userID, err)
+	}
+	return ts
+}
+
+// @AC-16 On a 409 device-limit response only an actual revoke_session_id
+// revocation survives: a stale (already revoked) id rolls the handler writes
+// back, so TouchAppUserLastLogin must NOT shift; a successful revoke branch
+// (200) does shift last_login.
+func TestDeviceLimit409StaleRevokeKeepsLastLogin(t *testing.T) {
+	ctx := context.Background()
+	pool := newTestPostgresPool(t, ctx)
+	redisClient := newTestRedisClient(t, ctx)
+	router := server.NewRouter(pool, redisClient, testConfig())
+
+	companyID, _, userID, _, _ := seedAccountOwner(t, ctx, pool, router, "sesslim.lastlogin", "081234520008")
+	setMaxSessions(t, ctx, pool, companyID, 2)
+
+	// Branch 1: stale revoke_session_id (revoked between steps by a device
+	// relogin, R7.1) → 409, full rollback of TouchAppUserLastLogin.
+	if rec := loginFromDevice(router, companyID, "sesslim.lastlogin", devB, nil); rec.Code != http.StatusOK {
+		t.Fatalf("devB login expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	idB := activeSessionID(t, ctx, pool, userID, devB)
+	// Relogin from devB replaces its old row (now revoked = stale id); active
+	// count stays at 2 (devA + devB) so the limit still applies.
+	if rec := loginFromDevice(router, companyID, "sesslim.lastlogin", devB, nil); rec.Code != http.StatusOK {
+		t.Fatalf("devB relogin expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	lastAfterDevB := lastLoginOf(t, ctx, pool, userID)
+	rec := loginFromDevice(router, companyID, "sesslim.lastlogin", devC, map[string]string{"revoke_session_id": idB})
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("login with stale revoke_session_id expected 409, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if last := lastLoginOf(t, ctx, pool, userID); last == nil || !last.Equal(*lastAfterDevB) {
+		t.Fatalf("409 with stale revoke_session_id must not shift last_login: was %v, got %v", *lastAfterDevB, *last)
+	}
+
+	// Branch 2: fresh session + revoke_session_id that actually revokes → 200, last_login shifts.
+	if rec := loginFromDevice(router, companyID, "sesslim.lastlogin", devB, nil); rec.Code != http.StatusOK {
+		t.Fatalf("devB relogin expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	idB2 := activeSessionID(t, ctx, pool, userID, devB)
+	lastAfterDevB2 := lastLoginOf(t, ctx, pool, userID)
+	recOK := loginFromDevice(router, companyID, "sesslim.lastlogin", devC, map[string]string{"revoke_session_id": idB2})
+	if recOK.Code != http.StatusOK {
+		t.Fatalf("devC login with valid revoke_session_id expected 200, got %d: %s", recOK.Code, recOK.Body.String())
+	}
+	if !sessionRowRevoked(t, ctx, pool, idB2) {
+		t.Fatalf("expected devB session %s to be revoked by revoke_session_id", idB2)
+	}
+	if last := lastLoginOf(t, ctx, pool, userID); last == nil || !last.After(*lastAfterDevB2) {
+		t.Fatalf("successful login must shift last_login: was %v, got %v", *lastAfterDevB2, last)
 	}
 }

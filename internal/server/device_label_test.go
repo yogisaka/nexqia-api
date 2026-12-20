@@ -72,26 +72,26 @@ func TestDeviceLabelSafariOnIPhone(t *testing.T) {
 	}
 }
 
-// @AC-2 empty UA → "Unknown device"
+// @AC-2 empty UA → "Perangkat tidak dikenal" (fallback bahasa Indonesia tunggal)
 func TestDeviceLabelEmptyUserAgent(t *testing.T) {
 	c := newDeviceContext(t, "")
 	_, label, _, err := deviceHeaders(c)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if label != "Unknown device" {
-		t.Errorf("expected %q, got %q", "Unknown device", label)
+	if label != "Perangkat tidak dikenal" {
+		t.Errorf("expected %q, got %q", "Perangkat tidak dikenal", label)
 	}
 }
 
-// @AC-1 unrecognized UA → fallback label "Browser tidak dikenal on perangkat tidak dikenal"
+// @AC-1 unrecognized UA → fallback tunggal "Perangkat tidak dikenal"
 func TestDeviceLabelUnknownUserAgent(t *testing.T) {
 	c := newDeviceContext(t, "TestAgent/1.0")
 	_, label, _, err := deviceHeaders(c)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	want := "Browser tidak dikenal on perangkat tidak dikenal"
+	want := "Perangkat tidak dikenal"
 	if label != want {
 		t.Errorf("expected %q, got %q", want, label)
 	}
