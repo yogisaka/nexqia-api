@@ -15,7 +15,19 @@ import (
 	"github.com/yogisaka/nexqia-api/internal/auth"
 	"github.com/yogisaka/nexqia-api/internal/config"
 	"github.com/yogisaka/nexqia-api/internal/db/sqlcgen"
+	"github.com/yogisaka/nexqia-api/internal/session"
 )
+
+// currentRefreshToken is the caller's raw refresh cookie ("" when absent) — used
+// so a self-service password change keeps the caller's own session (spec R4.5)
+// while an admin reset (cookie belongs to someone else) revokes every session.
+func currentRefreshToken(c *gin.Context) string {
+	raw, err := c.Cookie(refreshCookieName)
+	if err != nil {
+		return ""
+	}
+	return raw
+}
 
 // RegisterRBACRoutes wires core.app_user, core.role, core.permission and their
 // join tables (docs/07-core-ddl.md §2 "RBAC"). Permission catalog is seed/migration-managed,
@@ -478,6 +490,13 @@ func UpdateAppUserHandler(c *gin.Context) {
 		respondInternalError(c, err)
 		return
 	}
+	if !user.IsActive {
+		// R4.2: deactivating an account ends all of its sessions in the same transaction.
+		if err := session.RevokeAllExceptCurrent(c.Request.Context(), q, user.ID, ""); err != nil {
+			respondInternalError(c, err)
+			return
+		}
+	}
 	user.PasswordHash = ""
 	c.JSON(http.StatusOK, gin.H{"data": user, "meta": gin.H{}})
 }
@@ -543,6 +562,12 @@ func UpdateAppUserPasswordHandler(hasher *auth.PasswordHasher) gin.HandlerFunc {
 			respondInternalError(c, err)
 			return
 		}
+		// R4.3 admin reset ⇒ every session of the target; R4.5 self change ⇒ all but
+		// the caller's own (its hash is the "except" argument).
+		if err := session.RevokeAllExceptCurrent(c.Request.Context(), q, id, currentRefreshToken(c)); err != nil {
+			respondInternalError(c, err)
+			return
+		}
 		c.Status(http.StatusNoContent)
 	}
 }
@@ -580,6 +605,11 @@ func DeleteAppUserHandler(c *gin.Context) {
 		return
 	}
 	if err := q.SoftDeleteAppUser(c.Request.Context(), sqlcgen.SoftDeleteAppUserParams{ID: id, DeletedBy: AuthUserID(c)}); err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	// R4.4: deleting an account ends all of its sessions in the same transaction.
+	if err := session.RevokeAllExceptCurrent(c.Request.Context(), q, id, ""); err != nil {
 		respondInternalError(c, err)
 		return
 	}
@@ -1199,6 +1229,15 @@ func RemoveUserMerchantRoleHandler(c *gin.Context) {
 		return
 	}
 	if err := q.RemoveUserMerchantRole(c.Request.Context(), id); err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	// R11.1: sessions that were running at this merchant must not outlive the
+	// assignment; sessions at the user's other merchants are untouched.
+	if _, err := q.RevokeActiveRefreshTokensForMerchant(c.Request.Context(), sqlcgen.RevokeActiveRefreshTokensForMerchantParams{
+		UserID:     assignment.UserID,
+		MerchantID: assignment.MerchantID,
+	}); err != nil {
 		respondInternalError(c, err)
 		return
 	}
