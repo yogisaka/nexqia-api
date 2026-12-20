@@ -65,6 +65,11 @@ func CompanyOnlyMiddleware(pool *pgxpool.Pool) gin.HandlerFunc {
 			return
 		}
 
+		if _, ok := parseUUID(companyID); !ok {
+			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "invalid X-Company-ID"})
+			return
+		}
+
 		ctx := c.Request.Context()
 		tx, err := pool.Begin(ctx)
 		if err != nil {

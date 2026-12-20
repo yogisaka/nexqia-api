@@ -40,6 +40,8 @@ func testConfig() config.Config {
 		RateLimitLoginWindowSeconds:    900,
 		RateLimitRegisterMaxAttempts:   5,
 		RateLimitRegisterWindowSeconds: 900,
+		RateLimitRefreshMaxAttempts:    600,
+		RateLimitRefreshWindowSeconds:  60,
 		RateLimitAPITokensPerMinute:    100,
 		RateLimitAPIBurst:              20,
 		Argon2MemoryKiB:                19456,

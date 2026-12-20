@@ -28,6 +28,8 @@ type Config struct {
 
 	RateLimitLoginMaxAttempts      int
 	RateLimitLoginWindowSeconds    int
+	RateLimitRefreshMaxAttempts    int
+	RateLimitRefreshWindowSeconds  int
 	RateLimitRegisterMaxAttempts   int
 	RateLimitRegisterWindowSeconds int
 	RateLimitAPITokensPerMinute    int
@@ -183,6 +185,8 @@ func Load() Config {
 
 		RateLimitLoginMaxAttempts:      getEnvInt("RATE_LIMIT_LOGIN_MAX_ATTEMPTS", 5),
 		RateLimitLoginWindowSeconds:    getEnvInt("RATE_LIMIT_LOGIN_WINDOW_SECONDS", 900),
+		RateLimitRefreshMaxAttempts:    getEnvInt("RATE_LIMIT_REFRESH_MAX_ATTEMPTS", 600),
+		RateLimitRefreshWindowSeconds:  getEnvInt("RATE_LIMIT_REFRESH_WINDOW_SECONDS", 60),
 		RateLimitRegisterMaxAttempts:   getEnvInt("RATE_LIMIT_REGISTER_MAX_ATTEMPTS", 3),
 		RateLimitRegisterWindowSeconds: getEnvInt("RATE_LIMIT_REGISTER_WINDOW_SECONDS", 3600),
 		RateLimitAPITokensPerMinute:    getEnvInt("RATE_LIMIT_API_TOKENS_PER_MINUTE", 100),
@@ -259,6 +263,9 @@ func Load() Config {
 	}
 	if err := validateMail(cfg); err != nil {
 		panic(err)
+	}
+	if cfg.RateLimitRefreshMaxAttempts <= 0 || cfg.RateLimitRefreshWindowSeconds <= 0 {
+		panic(fmt.Sprintf("RATE_LIMIT_REFRESH_MAX_ATTEMPTS and RATE_LIMIT_REFRESH_WINDOW_SECONDS must be > 0, got %d and %d", cfg.RateLimitRefreshMaxAttempts, cfg.RateLimitRefreshWindowSeconds))
 	}
 	return cfg
 }
