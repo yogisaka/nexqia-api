@@ -19,6 +19,7 @@ import (
 	"github.com/yogisaka/nexqia-api/internal/connect"
 	"github.com/yogisaka/nexqia-api/internal/mail"
 	"github.com/yogisaka/nexqia-api/internal/server"
+	"github.com/yogisaka/nexqia-api/internal/session"
 )
 
 // @title NEXQIA API
@@ -50,6 +51,10 @@ func main() {
 	// Periodic STR/SIP/SIPA expiry reminders (internal/server) — one scan a day.
 	slog.Info("credential check worker started", "interval_hours", cfg.CredentialCheckIntervalHours, "warn_days", cfg.CredentialWarnDays)
 	go server.RunCredentialCheckWorker(ctx, pool, cfg)
+
+	// Refresh-token purge (internal/session) — batched deletes every 6 hours.
+	slog.Info("refresh token purge worker started")
+	go session.RunRefreshTokenPurgeWorker(ctx, pool)
 
 	// Integration queue worker (internal/connect); adapters register in C2.
 	connectRegistry := connect.NewRegistry()
