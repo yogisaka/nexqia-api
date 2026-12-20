@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"net/netip"
 	"time"
@@ -157,11 +158,61 @@ func Issue(ctx context.Context, q *sqlcgen.Queries, cfg Config, p IssueParams) (
 	return Issued{AccessToken: accessToken, RefreshToken: raw, RefreshExpiresAt: row.ExpiresAt.Time, ActiveRoleID: activeRoleID, AccessTokenTTL: accessTokenTTL, SessionID: row.ID}, nil
 }
 
+// ipPtr maps an invalid address to NULL (nil) for the inet column.
+func ipPtr(ip netip.Addr) *netip.Addr {
+	if !ip.IsValid() {
+		return nil
+	}
+	return &ip
+}
+
+// AuthEvent is one core.auth_event row (spec R10). It never carries a token,
+// hash, password, cookie or patient data: Detail holds short reason codes only.
+type AuthEvent struct {
+	CompanyID pgtype.UUID
+	UserID    pgtype.UUID // invalid ⇒ NULL (user not known)
+	EventType string
+	SessionID pgtype.UUID
+	DeviceID  string            // "" ⇒ NULL
+	ClientIP  netip.Addr        // invalid ⇒ NULL
+	Detail    map[string]string // nil/empty ⇒ {}
+}
+
+// RecordAuthEvent inserts one session-lifecycle event.
+func RecordAuthEvent(ctx context.Context, q *sqlcgen.Queries, e AuthEvent) error {
+	detail := []byte("{}")
+	if len(e.Detail) > 0 {
+		b, err := json.Marshal(e.Detail)
+		if err != nil {
+			return err
+		}
+		detail = b
+	}
+	return q.CreateAuthEvent(ctx, sqlcgen.CreateAuthEventParams{
+		CompanyID: e.CompanyID,
+		UserID:    e.UserID,
+		EventType: e.EventType,
+		SessionID: e.SessionID,
+		DeviceID:  pgtype.Text{String: e.DeviceID, Valid: e.DeviceID != ""},
+		ClientIp:  ipPtr(e.ClientIP),
+		Detail:    detail,
+	})
+}
+
+// SessionRef identifies the refresh-token row a logout revoked, so the handler
+// can record the event (spec R10).
+type SessionRef struct {
+	UserID    pgtype.UUID
+	CompanyID pgtype.UUID
+	SessionID pgtype.UUID
+	DeviceID  string
+}
+
 // lockRefreshRow loads the refresh-token row for rawToken with a row lock held
 // until the request transaction ends (spec R1.1), then applies the reuse and
 // idle/absolute guards (spec R1.3, R2.2) with their revocation side effects.
 // Used by Refresh, SwitchMerchant and SwitchRole so all three share one guard.
-func lockRefreshRow(ctx context.Context, q *sqlcgen.Queries, cfg Config, rawToken string) (sqlcgen.CoreRefreshToken, error) {
+func lockRefreshRow(ctx context.Context, q *sqlcgen.Queries, cfg Config, rawToken string, ip netip.Addr) (sqlcgen.CoreRefreshToken, error) {
 	row, err := q.GetRefreshTokenByHash(ctx, hashToken(rawToken))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return sqlcgen.CoreRefreshToken{}, ErrNoSession
@@ -174,11 +225,24 @@ func lockRefreshRow(ctx context.Context, q *sqlcgen.Queries, cfg Config, rawToke
 		_ = q.RevokeAllRefreshTokensForDevice(ctx, sqlcgen.RevokeAllRefreshTokensForDeviceParams{
 			UserID: row.UserID, DeviceID: row.DeviceID,
 		})
+		_ = RecordAuthEvent(ctx, q, AuthEvent{
+			CompanyID: row.CompanyID, UserID: row.UserID, EventType: "refresh_reuse",
+			SessionID: row.ID, DeviceID: row.DeviceID, ClientIP: ip,
+		})
 		return sqlcgen.CoreRefreshToken{}, ErrSessionRevoked
 	}
 	now := time.Now()
 	if now.Sub(row.LastUsedAt.Time) > cfg.IdleTimeout || now.After(row.ExpiresAt.Time) {
 		_, _ = q.RevokeRefreshTokenIfActive(ctx, row.ID)
+		reason := "absolute"
+		if now.Sub(row.LastUsedAt.Time) > cfg.IdleTimeout {
+			reason = "idle"
+		}
+		_ = RecordAuthEvent(ctx, q, AuthEvent{
+			CompanyID: row.CompanyID, UserID: row.UserID, EventType: "session_expired",
+			SessionID: row.ID, DeviceID: row.DeviceID, ClientIP: ip,
+			Detail: map[string]string{"reason": reason},
+		})
 		return sqlcgen.CoreRefreshToken{}, ErrSessionExpired
 	}
 	return row, nil
@@ -190,7 +254,7 @@ func lockRefreshRow(ctx context.Context, q *sqlcgen.Queries, cfg Config, rawToke
 // principal's username itself (from the row's user_id) — the caller only has an
 // opaque token at this point, not an already-known identity.
 func Refresh(ctx context.Context, q *sqlcgen.Queries, cfg Config, rawToken string, ip netip.Addr) (Issued, error) {
-	row, err := lockRefreshRow(ctx, q, cfg, rawToken)
+	row, err := lockRefreshRow(ctx, q, cfg, rawToken, ip)
 	if err != nil {
 		return Issued{}, err
 	}
@@ -206,6 +270,15 @@ func Refresh(ctx context.Context, q *sqlcgen.Queries, cfg Config, rawToken strin
 		}); rerr != nil {
 			return Issued{}, rerr
 		}
+		reason := "user_inactive"
+		if errors.Is(err, pgx.ErrNoRows) {
+			reason = "user_deleted"
+		}
+		_ = RecordAuthEvent(ctx, q, AuthEvent{
+			CompanyID: row.CompanyID, UserID: row.UserID, EventType: "session_expired",
+			SessionID: row.ID, DeviceID: row.DeviceID, ClientIP: ip,
+			Detail: map[string]string{"reason": reason},
+		})
 		return Issued{}, ErrSessionExpired
 	}
 	// Rotation is verified: exactly one row may flip, and we hold its lock.
@@ -235,8 +308,8 @@ func Refresh(ctx context.Context, q *sqlcgen.Queries, cfg Config, rawToken strin
 // handler) must validate newMerchantID against core.user_merchant_role before
 // calling this (spec §3a); this function only checks that the session belongs to
 // userID. Returns the new access token and the resolved active role.
-func SwitchMerchant(ctx context.Context, q *sqlcgen.Queries, cfg Config, rawToken string, userID, newMerchantID pgtype.UUID) (string, pgtype.UUID, error) {
-	row, err := lockRefreshRow(ctx, q, cfg, rawToken)
+func SwitchMerchant(ctx context.Context, q *sqlcgen.Queries, cfg Config, rawToken string, userID, newMerchantID pgtype.UUID, ip netip.Addr) (string, pgtype.UUID, error) {
+	row, err := lockRefreshRow(ctx, q, cfg, rawToken, ip)
 	if err != nil {
 		return "", pgtype.UUID{}, err
 	}
@@ -276,8 +349,8 @@ func SwitchMerchant(ctx context.Context, q *sqlcgen.Queries, cfg Config, rawToke
 // must already be assigned to userID at the session's current merchant
 // (ErrRoleNotAssigned otherwise); the refresh-token row's active_role_id is
 // updated so /auth/refresh keeps the chosen role.
-func SwitchRole(ctx context.Context, q *sqlcgen.Queries, cfg Config, rawToken string, userID, roleID pgtype.UUID) (string, error) {
-	row, err := lockRefreshRow(ctx, q, cfg, rawToken)
+func SwitchRole(ctx context.Context, q *sqlcgen.Queries, cfg Config, rawToken string, userID, roleID pgtype.UUID, ip netip.Addr) (string, error) {
+	row, err := lockRefreshRow(ctx, q, cfg, rawToken, ip)
 	if err != nil {
 		return "", err
 	}
@@ -368,14 +441,22 @@ func RevokeAllExceptCurrent(ctx context.Context, q *sqlcgen.Queries, userID pgty
 	})
 }
 
-// RevokeByRawToken logs out the device that presented rawToken — used by LogoutHandler.
-func RevokeByRawToken(ctx context.Context, q *sqlcgen.Queries, rawToken string) error {
+// RevokeByRawToken logs out the device that presented rawToken — used by
+// LogoutHandler. ok is false when there was no active row left to revoke.
+func RevokeByRawToken(ctx context.Context, q *sqlcgen.Queries, rawToken string) (ref SessionRef, ok bool, err error) {
 	row, err := q.GetRefreshTokenByHash(ctx, hashToken(rawToken))
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil
+		return SessionRef{}, false, nil
 	}
 	if err != nil {
-		return err
+		return SessionRef{}, false, err
 	}
-	return q.RevokeRefreshToken(ctx, row.ID)
+	revoked, err := q.RevokeRefreshTokenIfActive(ctx, row.ID)
+	if err != nil {
+		return SessionRef{}, false, err
+	}
+	if revoked == 0 {
+		return SessionRef{}, false, nil
+	}
+	return SessionRef{UserID: row.UserID, CompanyID: row.CompanyID, SessionID: row.ID, DeviceID: row.DeviceID}, true, nil
 }

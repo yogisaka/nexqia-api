@@ -351,7 +351,7 @@ func CreateMerchantHandler(cfg config.Config) gin.HandlerFunc {
 			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "missing refresh token"})
 			return
 		}
-		newToken, activeRoleID, err := session.SwitchMerchant(c.Request.Context(), q, sessionConfig(cfg), rawToken, AuthUserID(c), merchant.ID)
+		newToken, activeRoleID, err := session.SwitchMerchant(c.Request.Context(), q, sessionConfig(cfg), rawToken, AuthUserID(c), merchant.ID, clientIP(c))
 		if err != nil {
 			// [2026-09-24] Real cause diketel di pesan ini — sempat cuma "failed to
 			// activate new merchant" generik pas bug ini dilaporin live, gak bisa

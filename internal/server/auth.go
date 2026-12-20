@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/netip"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -339,6 +340,31 @@ func deviceHeaders(c *gin.Context) (deviceID, deviceLabel string, ip netip.Addr,
 	return deviceID, deviceLabel, ip, nil
 }
 
+// clientIP is the client address stored on session-event rows; unparsable ⇒
+// 0.0.0.0 (as-built, spec C14).
+func clientIP(c *gin.Context) netip.Addr {
+	if ip, err := netip.ParseAddr(c.ClientIP()); err == nil {
+		return ip
+	}
+	return netip.IPv4Unspecified()
+}
+
+// recordLoginFailure writes the login_failed trail row and keeps it across the
+// 401 (spec R10.1). A failed insert becomes a 500: the trail is part of the
+// login contract. The response text never reveals the reason.
+func recordLoginFailure(c *gin.Context, q *sqlcgen.Queries, companyID, userID pgtype.UUID, reason string) {
+	if err := session.RecordAuthEvent(c.Request.Context(), q, session.AuthEvent{
+		CompanyID: companyID, UserID: userID, EventType: "login_failed",
+		DeviceID: c.GetHeader("X-Device-Id"), ClientIP: clientIP(c),
+		Detail: map[string]string{"reason": reason},
+	}); err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	KeepTxOnError(c)
+	c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid username or password"})
+}
+
 // checkDeviceLimit enforces core.company.max_concurrent_sessions (spec §6/§8):
 // exceeding it is an explicit 409, not a silent auto-kick of the oldest device.
 // On failure it writes the response and returns false.
@@ -357,6 +383,20 @@ func checkDeviceLimit(c *gin.Context, q *sqlcgen.Queries, tx pgx.Tx, userID, com
 	if count >= int64(max) {
 		active, err := activeSessionItems(ctx, q, tx, userID)
 		if err != nil {
+			respondInternalError(c, err)
+			return false
+		}
+		// The trail row must survive the 409, but nothing the handler wrote before
+		// this check may (RegisterHandler has already created user/company/role).
+		if err := RollbackHandlerWrites(c); err != nil {
+			respondInternalError(c, err)
+			return false
+		}
+		if err := session.RecordAuthEvent(ctx, q, session.AuthEvent{
+			CompanyID: companyID, UserID: userID, EventType: "device_limit_reached",
+			DeviceID: deviceID, ClientIP: clientIP(c),
+			Detail: map[string]string{"limit": strconv.Itoa(int(max)), "active": strconv.FormatInt(count, 10)},
+		}); err != nil {
 			respondInternalError(c, err)
 			return false
 		}
@@ -530,6 +570,14 @@ func issueLoginSession(c *gin.Context, cfg config.Config, q *sqlcgen.Queries, re
 	})
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to issue session"})
+		return
+	}
+	if err := session.RecordAuthEvent(ctx, q, session.AuthEvent{
+		CompanyID: user.CompanyID, UserID: user.ID, EventType: "login_success",
+		SessionID: issued.SessionID, DeviceID: deviceID, ClientIP: ip,
+		Detail: map[string]string{"merchant_id": merchantID.String()},
+	}); err != nil {
+		respondInternalError(c, err)
 		return
 	}
 	// Only after the session exists: a login that fails later must not alert.
@@ -707,7 +755,7 @@ func LoginHandler(secret string, limiter *ratelimit.Limiter, cfg config.Config, 
 			CompanyID: companyID, Username: req.Username,
 		})
 		if errors.Is(err, pgx.ErrNoRows) {
-			c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid username or password"})
+			recordLoginFailure(c, q, companyID, pgtype.UUID{}, "unknown_user")
 			return
 		}
 		if err != nil {
@@ -715,7 +763,7 @@ func LoginHandler(secret string, limiter *ratelimit.Limiter, cfg config.Config, 
 			return
 		}
 		if !user.IsActive {
-			c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid username or password"})
+			recordLoginFailure(c, q, companyID, user.ID, "inactive")
 			return
 		}
 		valid, err := hasher.Verify(c.Request.Context(), user.PasswordHash, req.Password)
@@ -728,7 +776,7 @@ func LoginHandler(secret string, limiter *ratelimit.Limiter, cfg config.Config, 
 			return
 		}
 		if !valid {
-			c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid username or password"})
+			recordLoginFailure(c, q, companyID, user.ID, "password")
 			return
 		}
 		// TOTP check happens once here, before merchant enumeration — password is
@@ -740,7 +788,7 @@ func LoginHandler(secret string, limiter *ratelimit.Limiter, cfg config.Config, 
 				return
 			}
 			if !verifyLoginTOTP(c, q, enc, hasher, user.ID, user.MfaSecret.String, req.TotpCode) {
-				c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid username or password"})
+				recordLoginFailure(c, q, companyID, user.ID, "totp")
 				return
 			}
 		}
@@ -940,7 +988,25 @@ func LogoutHandler(limiter *ratelimit.Limiter, cfg config.Config) gin.HandlerFun
 		rawToken, err := c.Cookie(refreshCookieName)
 		if err == nil && rawToken != "" {
 			q := sqlcgen.New(TxFromContext(c))
-			_ = session.RevokeByRawToken(c.Request.Context(), q, rawToken)
+			ref, revoked, rerr := session.RevokeByRawToken(c.Request.Context(), q, rawToken)
+			if rerr != nil {
+				respondInternalError(c, rerr)
+				return
+			}
+			if revoked {
+				// Cross-company cookies (crafted): the tenant GUC is the header's
+				// company, so an event row for a different company would fail RLS —
+				// skip the trail, keep the as-built revoke+clear behaviour.
+				if companyID, ok := parseUUID(c.GetHeader("X-Company-ID")); ok && ref.CompanyID == companyID {
+					if err := session.RecordAuthEvent(c.Request.Context(), q, session.AuthEvent{
+						CompanyID: ref.CompanyID, UserID: ref.UserID, EventType: "logout",
+						SessionID: ref.SessionID, DeviceID: ref.DeviceID, ClientIP: clientIP(c),
+					}); err != nil {
+						respondInternalError(c, err)
+						return
+					}
+				}
+			}
 		}
 		clearRefreshCookie(c, cfg)
 		c.JSON(http.StatusOK, gin.H{"data": gin.H{}, "meta": gin.H{}})
@@ -1014,7 +1080,7 @@ func SwitchMerchantHandler(cfg config.Config) gin.HandlerFunc {
 			c.JSON(http.StatusForbidden, gin.H{"error": "mfa setup required", "code": "mfa_setup_required"})
 			return
 		}
-		token, activeRoleID, err := session.SwitchMerchant(c.Request.Context(), q, sessionConfig(cfg), rawToken, userID, merchantID)
+		token, activeRoleID, err := session.SwitchMerchant(c.Request.Context(), q, sessionConfig(cfg), rawToken, userID, merchantID, clientIP(c))
 		if err != nil {
 			switch {
 			case errors.Is(err, session.ErrNoSession), errors.Is(err, session.ErrSessionExpired), errors.Is(err, session.ErrSessionRevoked), errors.Is(err, session.ErrSessionMismatch):
@@ -1089,7 +1155,7 @@ func SwitchRoleHandler(cfg config.Config) gin.HandlerFunc {
 			return
 		}
 		userID := AuthUserID(c)
-		token, err := session.SwitchRole(c.Request.Context(), sqlcgen.New(TxFromContext(c)), sessionConfig(cfg), rawToken, userID, roleID)
+		token, err := session.SwitchRole(c.Request.Context(), sqlcgen.New(TxFromContext(c)), sessionConfig(cfg), rawToken, userID, roleID, clientIP(c))
 		if err != nil {
 			switch {
 			case errors.Is(err, session.ErrNoSession), errors.Is(err, session.ErrSessionExpired), errors.Is(err, session.ErrSessionRevoked), errors.Is(err, session.ErrSessionMismatch):
@@ -1191,9 +1257,22 @@ func RevokeSessionHandler(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "use logout for the current device"})
 		return
 	}
-	if err := q.RevokeRefreshToken(c.Request.Context(), sessionID); err != nil {
+	revoked, err := q.RevokeRefreshTokenIfActive(c.Request.Context(), sessionID)
+	if err != nil {
 		respondInternalError(c, err)
 		return
+	}
+	// revoked == 0: the row was already inactive — idempotent 200, no trail row
+	// (aligned with AC-19).
+	if revoked > 0 {
+		if err := session.RecordAuthEvent(c.Request.Context(), q, session.AuthEvent{
+			CompanyID: row.CompanyID, UserID: row.UserID, EventType: "session_revoked",
+			SessionID: sessionID, DeviceID: row.DeviceID, ClientIP: clientIP(c),
+			Detail: map[string]string{"by_device_id": AuthDeviceID(c)},
+		}); err != nil {
+			respondInternalError(c, err)
+			return
+		}
 	}
 	c.JSON(http.StatusOK, gin.H{"data": gin.H{}, "meta": gin.H{}})
 }
