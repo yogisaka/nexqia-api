@@ -341,14 +341,14 @@ func deviceHeaders(c *gin.Context) (deviceID, deviceLabel string, ip netip.Addr,
 // checkDeviceLimit enforces core.company.max_concurrent_sessions (spec §6/§8):
 // exceeding it is an explicit 409, not a silent auto-kick of the oldest device.
 // On failure it writes the response and returns false.
-func checkDeviceLimit(c *gin.Context, q *sqlcgen.Queries, userID, companyID pgtype.UUID) bool {
+func checkDeviceLimit(c *gin.Context, q *sqlcgen.Queries, tx pgx.Tx, userID, companyID pgtype.UUID, deviceID string) bool {
 	ctx := c.Request.Context()
 	max, err := q.GetCompanyMaxConcurrentSessions(ctx, companyID)
 	if err != nil {
 		respondInternalError(c, err)
 		return false
 	}
-	count, err := q.CountActiveRefreshTokens(ctx, sqlcgen.CountActiveRefreshTokensParams{UserID: userID, CompanyID: companyID})
+	count, err := q.CountActiveRefreshTokens(ctx, sqlcgen.CountActiveRefreshTokensParams{UserID: userID, CompanyID: companyID, DeviceID: deviceID})
 	if err != nil {
 		respondInternalError(c, err)
 		return false
@@ -449,7 +449,7 @@ func issueLoginSession(c *gin.Context, cfg config.Config, q *sqlcgen.Queries, re
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	if !checkDeviceLimit(c, q, user.ID, user.CompanyID) {
+	if !checkDeviceLimit(c, q, TxFromContext(c), user.ID, user.CompanyID, deviceID) {
 		return
 	}
 	// Checked before session.Issue records this device in core.refresh_token.
@@ -469,7 +469,7 @@ func issueLoginSession(c *gin.Context, cfg config.Config, q *sqlcgen.Queries, re
 	setRefreshCookie(c, cfg, issued.RefreshToken, issued.RefreshExpiresAt)
 	data := gin.H{
 		"token":       issued.AccessToken,
-		"expires_in":  int((time.Duration(cfg.AccessTokenTTLMinutes) * time.Minute).Seconds()),
+		"expires_in":  int(issued.AccessTokenTTL.Seconds()),
 		"merchant_id": merchantID.String(),
 		"user_id":     user.ID.String(),
 		"username":    user.Username,
@@ -817,7 +817,7 @@ func RefreshHandler(cfg config.Config) gin.HandlerFunc {
 		setRefreshCookie(c, cfg, issued.RefreshToken, issued.RefreshExpiresAt)
 		c.JSON(http.StatusOK, gin.H{"data": gin.H{
 			"token":          issued.AccessToken,
-			"expires_in":     int((time.Duration(cfg.AccessTokenTTLMinutes) * time.Minute).Seconds()),
+			"expires_in":     int(issued.AccessTokenTTL.Seconds()),
 			"active_role_id": uuidOrNil(issued.ActiveRoleID),
 		}, "meta": gin.H{}})
 	}
@@ -917,7 +917,9 @@ func SwitchMerchantHandler(cfg config.Config) gin.HandlerFunc {
 		token, activeRoleID, err := session.SwitchMerchant(c.Request.Context(), q, sessionConfig(cfg), rawToken, userID, merchantID)
 		if err != nil {
 			switch {
-			case errors.Is(err, session.ErrNoSession), errors.Is(err, session.ErrSessionRevoked), errors.Is(err, session.ErrSessionMismatch):
+			case errors.Is(err, session.ErrNoSession), errors.Is(err, session.ErrSessionExpired), errors.Is(err, session.ErrSessionRevoked), errors.Is(err, session.ErrSessionMismatch):
+				// lockRefreshRow already revoked the row (idle/absolute/reuse) — keep it.
+				KeepTxOnError(c)
 				c.JSON(http.StatusUnauthorized, gin.H{"error": "session expired or revoked, please log in again"})
 			default:
 				// UpdateRefreshTokenMerchant already wrote — abort, don't plain-500.
@@ -990,7 +992,9 @@ func SwitchRoleHandler(cfg config.Config) gin.HandlerFunc {
 		token, err := session.SwitchRole(c.Request.Context(), sqlcgen.New(TxFromContext(c)), sessionConfig(cfg), rawToken, userID, roleID)
 		if err != nil {
 			switch {
-			case errors.Is(err, session.ErrNoSession), errors.Is(err, session.ErrSessionRevoked), errors.Is(err, session.ErrSessionMismatch):
+			case errors.Is(err, session.ErrNoSession), errors.Is(err, session.ErrSessionExpired), errors.Is(err, session.ErrSessionRevoked), errors.Is(err, session.ErrSessionMismatch):
+				// lockRefreshRow already revoked the row (idle/absolute/reuse) — keep it.
+				KeepTxOnError(c)
 				c.JSON(http.StatusUnauthorized, gin.H{"error": "session expired or revoked, please log in again"})
 			case errors.Is(err, session.ErrRoleNotAssigned):
 				c.JSON(http.StatusForbidden, gin.H{"error": "role not assigned"})
@@ -1280,7 +1284,7 @@ func RegisterHandler(pool *pgxpool.Pool, cfg config.Config, hasher *auth.Passwor
 			return
 		}
 
-		if !checkDeviceLimit(c, q, user.ID, companyID) {
+		if !checkDeviceLimit(c, q, tx, user.ID, companyID, deviceID) {
 			return
 		}
 		issued, err := session.Issue(ctx, q, sessionConfig(cfg), session.IssueParams{

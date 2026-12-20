@@ -5,8 +5,11 @@
 SELECT max_concurrent_sessions FROM core.company WHERE id = $1;
 
 -- name: CountActiveRefreshTokens :one
+-- Counts active rows of OTHER devices only (spec R7.2): the device that is
+-- logging in has its own old row replaced right after this check (R7.1).
 SELECT count(*) FROM core.refresh_token
-WHERE user_id = $1 AND company_id = $2 AND revoked_at IS NULL AND expires_at > now();
+WHERE user_id = $1 AND company_id = $2 AND device_id <> $3
+  AND revoked_at IS NULL AND expires_at > now();
 
 -- name: ListActiveRefreshTokens :many
 SELECT id, device_id, device_label, merchant_id, issued_at, last_used_at
@@ -31,7 +34,19 @@ SELECT core.default_user_role(sqlc.arg(user_id)::uuid, sqlc.arg(merchant_id)::uu
 SELECT core.user_role_assigned(sqlc.arg(user_id)::uuid, sqlc.arg(merchant_id)::uuid, sqlc.arg(role_id)::uuid) AS assigned;
 
 -- name: GetRefreshTokenByHash :one
-SELECT * FROM core.refresh_token WHERE token_hash = $1;
+SELECT * FROM core.refresh_token WHERE token_hash = $1 FOR UPDATE;
+
+-- name: RevokeRefreshTokenIfActive :execrows
+UPDATE core.refresh_token SET revoked_at = now()
+WHERE id = $1 AND revoked_at IS NULL;
+
+-- name: RevokeRefreshTokenIfOwnedByUser :execrows
+UPDATE core.refresh_token SET revoked_at = now()
+WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL;
+
+-- name: RevokeActiveRefreshTokensForMerchant :execrows
+UPDATE core.refresh_token SET revoked_at = now()
+WHERE user_id = $1 AND merchant_id = $2 AND revoked_at IS NULL;
 
 -- name: GetRefreshTokenByID :one
 SELECT * FROM core.refresh_token WHERE id = $1;

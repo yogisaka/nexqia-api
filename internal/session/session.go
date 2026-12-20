@@ -56,6 +56,12 @@ type Issued struct {
 	// as the "rid" claim in AccessToken (spec 2026-10-01-active-role-scope-design
 	// §3.1-§3.3) — invalid (NULL) when the user has no role at the merchant.
 	ActiveRoleID pgtype.UUID
+	// AccessTokenTTL is the TTL actually used for the access token — after
+	// clamping to the session's remaining absolute expiry (spec R2.4).
+	AccessTokenTTL time.Duration
+	// SessionID is the id of the new core.refresh_token row (used for
+	// session-event trails, plan-02).
+	SessionID pgtype.UUID
 }
 
 func generateRawToken() (string, error) {
@@ -81,6 +87,10 @@ type IssueParams struct {
 	DeviceID     string
 	DeviceLabel  string
 	IP           netip.Addr
+	// ExpiresAt overrides the session's absolute expiry when non-nil (R2.1):
+	// rotation reuses the original row's expires_at so a session cannot be
+	// extended by refreshing. nil → now + cfg.AbsoluteTTL (login/register).
+	ExpiresAt *time.Time
 }
 
 // Issue creates a new refresh-token row and access token — called by LoginHandler
@@ -91,7 +101,11 @@ func Issue(ctx context.Context, q *sqlcgen.Queries, cfg Config, p IssueParams) (
 	if err != nil {
 		return Issued{}, err
 	}
-	expiresAt := time.Now().Add(cfg.AbsoluteTTL)
+	now := time.Now()
+	expiresAt := now.Add(cfg.AbsoluteTTL)
+	if p.ExpiresAt != nil {
+		expiresAt = *p.ExpiresAt
+	}
 	// Active role resolution (spec 2026-10-01-active-role-scope-design §3.2):
 	// the caller's candidate is kept only if it is still assigned at this
 	// merchant; otherwise fall back to the default (first assigned, non-deleted
@@ -131,11 +145,43 @@ func Issue(ctx context.Context, q *sqlcgen.Queries, cfg Config, p IssueParams) (
 	if err != nil {
 		return Issued{}, err
 	}
-	accessToken, err := auth.GenerateToken(cfg.JWTSecret, p.UserID.String(), p.CompanyID.String(), p.MerchantID.String(), activeRoleID.String(), p.Username, p.DeviceID, cfg.AccessTokenTTL)
+	// R2.4: a rotated access token never outlives the session's absolute expiry.
+	accessTokenTTL := cfg.AccessTokenTTL
+	if remaining := expiresAt.Sub(now); remaining < accessTokenTTL {
+		accessTokenTTL = remaining
+	}
+	accessToken, err := auth.GenerateToken(cfg.JWTSecret, p.UserID.String(), p.CompanyID.String(), p.MerchantID.String(), activeRoleID.String(), p.Username, p.DeviceID, accessTokenTTL)
 	if err != nil {
 		return Issued{}, err
 	}
-	return Issued{AccessToken: accessToken, RefreshToken: raw, RefreshExpiresAt: row.ExpiresAt.Time, ActiveRoleID: activeRoleID}, nil
+	return Issued{AccessToken: accessToken, RefreshToken: raw, RefreshExpiresAt: row.ExpiresAt.Time, ActiveRoleID: activeRoleID, AccessTokenTTL: accessTokenTTL, SessionID: row.ID}, nil
+}
+
+// lockRefreshRow loads the refresh-token row for rawToken with a row lock held
+// until the request transaction ends (spec R1.1), then applies the reuse and
+// idle/absolute guards (spec R1.3, R2.2) with their revocation side effects.
+// Used by Refresh, SwitchMerchant and SwitchRole so all three share one guard.
+func lockRefreshRow(ctx context.Context, q *sqlcgen.Queries, cfg Config, rawToken string) (sqlcgen.CoreRefreshToken, error) {
+	row, err := q.GetRefreshTokenByHash(ctx, hashToken(rawToken))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return sqlcgen.CoreRefreshToken{}, ErrNoSession
+	}
+	if err != nil {
+		return sqlcgen.CoreRefreshToken{}, err
+	}
+	if row.RevokedAt.Valid {
+		// Reuse of an already-rotated token: revoke the whole device chain.
+		_ = q.RevokeAllRefreshTokensForDevice(ctx, sqlcgen.RevokeAllRefreshTokensForDeviceParams{
+			UserID: row.UserID, DeviceID: row.DeviceID,
+		})
+		return sqlcgen.CoreRefreshToken{}, ErrSessionRevoked
+	}
+	now := time.Now()
+	if now.Sub(row.LastUsedAt.Time) > cfg.IdleTimeout || now.After(row.ExpiresAt.Time) {
+		_, _ = q.RevokeRefreshTokenIfActive(ctx, row.ID)
+		return sqlcgen.CoreRefreshToken{}, ErrSessionExpired
+	}
+	return row, nil
 }
 
 // Refresh validates the presented raw refresh token and, if valid, rotates it:
@@ -144,40 +190,39 @@ func Issue(ctx context.Context, q *sqlcgen.Queries, cfg Config, p IssueParams) (
 // principal's username itself (from the row's user_id) — the caller only has an
 // opaque token at this point, not an already-known identity.
 func Refresh(ctx context.Context, q *sqlcgen.Queries, cfg Config, rawToken string, ip netip.Addr) (Issued, error) {
-	row, err := q.GetRefreshTokenByHash(ctx, hashToken(rawToken))
-	if errors.Is(err, pgx.ErrNoRows) {
-		return Issued{}, ErrNoSession
-	}
+	row, err := lockRefreshRow(ctx, q, cfg, rawToken)
 	if err != nil {
 		return Issued{}, err
 	}
-	if row.RevokedAt.Valid {
-		// Reuse of an already-rotated token — revoke the whole device chain,
-		// not just this row (spec §8): the successor row (different hash) must
-		// die too, cutting off both a legitimate user and a possible thief.
+	user, err := q.GetAppUserByID(ctx, row.UserID)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return Issued{}, err
+	}
+	if errors.Is(err, pgx.ErrNoRows) || !user.IsActive {
+		// R4.1: a deleted or deactivated account loses every active session —
+		// 401, never 500 (spec C4).
+		if rerr := q.RevokeAllRefreshTokensForUserExcept(ctx, sqlcgen.RevokeAllRefreshTokensForUserExceptParams{
+			UserID: row.UserID, TokenHash: "",
+		}); rerr != nil {
+			return Issued{}, rerr
+		}
+		return Issued{}, ErrSessionExpired
+	}
+	// Rotation is verified: exactly one row may flip, and we hold its lock.
+	revoked, err := q.RevokeRefreshTokenIfActive(ctx, row.ID)
+	if err != nil {
+		return Issued{}, err
+	}
+	if revoked == 0 {
 		_ = q.RevokeAllRefreshTokensForDevice(ctx, sqlcgen.RevokeAllRefreshTokensForDeviceParams{
 			UserID: row.UserID, DeviceID: row.DeviceID,
 		})
 		return Issued{}, ErrSessionRevoked
 	}
-	now := time.Now()
-	if now.Sub(row.LastUsedAt.Time) > cfg.IdleTimeout || now.After(row.ExpiresAt.Time) {
-		_ = q.RevokeRefreshToken(ctx, row.ID)
-		return Issued{}, ErrSessionExpired
-	}
-	user, err := q.GetAppUserByID(ctx, row.UserID)
-	if err != nil {
-		return Issued{}, err
-	}
-	if err := q.RevokeRefreshToken(ctx, row.ID); err != nil {
-		return Issued{}, err
-	}
 	return Issue(ctx, q, cfg, IssueParams{
 		UserID: row.UserID, CompanyID: row.CompanyID, MerchantID: row.MerchantID,
-		// Carry the stored active role across rotation; validation + default
-		// fallback happen inside Issue (spec §3.2).
-		ActiveRoleID: row.ActiveRoleID,
-		Username:     user.Username, DeviceID: row.DeviceID, DeviceLabel: row.DeviceLabel, IP: ip,
+		ActiveRoleID: row.ActiveRoleID, ExpiresAt: &row.ExpiresAt.Time,
+		Username: user.Username, DeviceID: row.DeviceID, DeviceLabel: row.DeviceLabel, IP: ip,
 	})
 }
 
@@ -191,15 +236,9 @@ func Refresh(ctx context.Context, q *sqlcgen.Queries, cfg Config, rawToken strin
 // calling this (spec §3a); this function only checks that the session belongs to
 // userID. Returns the new access token and the resolved active role.
 func SwitchMerchant(ctx context.Context, q *sqlcgen.Queries, cfg Config, rawToken string, userID, newMerchantID pgtype.UUID) (string, pgtype.UUID, error) {
-	row, err := q.GetRefreshTokenByHash(ctx, hashToken(rawToken))
-	if errors.Is(err, pgx.ErrNoRows) {
-		return "", pgtype.UUID{}, ErrNoSession
-	}
+	row, err := lockRefreshRow(ctx, q, cfg, rawToken)
 	if err != nil {
 		return "", pgtype.UUID{}, err
-	}
-	if row.RevokedAt.Valid {
-		return "", pgtype.UUID{}, ErrSessionRevoked
 	}
 	if row.UserID != userID {
 		return "", pgtype.UUID{}, ErrSessionMismatch
@@ -238,15 +277,9 @@ func SwitchMerchant(ctx context.Context, q *sqlcgen.Queries, cfg Config, rawToke
 // (ErrRoleNotAssigned otherwise); the refresh-token row's active_role_id is
 // updated so /auth/refresh keeps the chosen role.
 func SwitchRole(ctx context.Context, q *sqlcgen.Queries, cfg Config, rawToken string, userID, roleID pgtype.UUID) (string, error) {
-	row, err := q.GetRefreshTokenByHash(ctx, hashToken(rawToken))
-	if errors.Is(err, pgx.ErrNoRows) {
-		return "", ErrNoSession
-	}
+	row, err := lockRefreshRow(ctx, q, cfg, rawToken)
 	if err != nil {
 		return "", err
-	}
-	if row.RevokedAt.Valid {
-		return "", ErrSessionRevoked
 	}
 	if row.UserID != userID {
 		return "", ErrSessionMismatch
