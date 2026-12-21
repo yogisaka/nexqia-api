@@ -779,7 +779,14 @@ func GetFridgeHandler(c *gin.Context) {
 		respondInternalError(c, err)
 		return
 	}
-	if !RequirePermissionForMerchant(c, PermColdChainLog, fridge.MerchantID) {
+	// Same fallback as fridgesPaged (:699): view-only stock users can read
+	// one fridge (detail page, AC-5 2026-12-21-coldchain-monitoring-tabel).
+	has, errPerm := userHasPermissionNoWrite(c, q, fridge.MerchantID, PermColdChainLog)
+	if errPerm != nil {
+		respondInternalError(c, errPerm)
+		return
+	}
+	if !has && !RequirePermissionForMerchant(c, PermStockView, fridge.MerchantID) {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"data": fridgeJSON(fridge), "meta": gin.H{}})

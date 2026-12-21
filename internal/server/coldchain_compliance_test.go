@@ -9,11 +9,16 @@ package server
 // fixtures (coldchain_emergency_test.go).
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/yogisaka/nexqia-api/internal/auth"
 )
 
 // ccCreateFridge posts one fridge and returns the created entity.
@@ -414,5 +419,95 @@ func TestFridgesPagedKindWarning(t *testing.T) {
 	rec := ccHTTPReq(t, h, http.MethodGet, "/api/v1/merchants/"+h.w.merchantStr+"/fridges?limit=50&offset=0&warning=bogus", nil)
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("unknown warning expected 400, got %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+// ccHTTPReqAs performs one request with an arbitrary bearer token (restricted
+// staff users minted via seedMerchantStaff + GenerateToken).
+func ccHTTPReqAs(t *testing.T, h *ccHTTPWorld, token, method, path string, body any) *httptest.ResponseRecorder {
+	t.Helper()
+	var raw []byte
+	if body != nil {
+		raw, _ = json.Marshal(body)
+	}
+	req := httptest.NewRequest(method, path, bytes.NewReader(raw))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("X-Company-ID", h.w.companyStr)
+	req.Header.Set("X-Merchant-ID", h.w.merchantStr)
+	req.Header.Set("X-Device-Id", "cc-http-device")
+	rec := httptest.NewRecorder()
+	h.router.ServeHTTP(rec, req)
+	return rec
+}
+
+// TestFridgeGetPermissionFallback — GET /fridges/:id accepts a user with
+// only inventory.stock.view (same fallback as the paged list, :699) and
+// rejects a user with neither permission; coldchain.log owners unaffected.
+// @AC-5
+func TestFridgeGetPermissionFallback(t *testing.T) {
+	ctx := context.Background()
+	h := ccSeedHTTPWorld(t, ctx, "ccpermget", "081234574106", "Klinik PermGet")
+
+	fridge := ccCreateFridge(t, h, map[string]any{"name": "Lemari PermGet"})
+	fridgePath := "/api/v1/fridges/" + fridge["id"].(string)
+
+	// Seed a staff user whose role holds EXACTLY perms (mirrors
+	// credentialWorkerSeedUser / seedMerchantStaff) and mint a token.
+	staffToken := func(t *testing.T, label string, perms ...string) string {
+		t.Helper()
+		userID, roleID := pgtype.UUID{}, pgtype.UUID{}
+		if err := h.w.pool.QueryRow(ctx, `
+			INSERT INTO core.role (company_id, name) VALUES ($1, $2) RETURNING id`,
+			h.w.company, "staf "+label).Scan(&roleID); err != nil {
+			t.Fatalf("insert staff role %s: %v", label, err)
+		}
+		if err := h.w.pool.QueryRow(ctx, `
+			INSERT INTO core.app_user (company_id, username, password_hash, is_active)
+			VALUES ($1, $2, '$argon2id$v=19$m=19456,t=2,p=1$c29tZXNhbHQ$RdescudvJCsgt3ub+b+dWRWJTmaaJObG', true)
+			RETURNING id`, h.w.company, "staff."+label).Scan(&userID); err != nil {
+			t.Fatalf("insert staff user %s: %v", label, err)
+		}
+		if _, err := h.w.pool.Exec(ctx, `
+			INSERT INTO core.user_merchant_role (user_id, merchant_id, role_id) VALUES ($1,$2,$3)`,
+			userID, h.w.merchant, roleID); err != nil {
+			t.Fatalf("assign staff role %s: %v", label, err)
+		}
+		for _, code := range perms {
+			if _, err := h.w.pool.Exec(ctx, `
+				INSERT INTO core.role_permission (role_id, permission_id)
+				SELECT $1, p.id FROM core.permission p WHERE p.code = $2`, roleID, code); err != nil {
+				t.Fatalf("grant %s: %v", code, err)
+			}
+		}
+		token, err := auth.GenerateToken(ccTestJWTSecret, userID.String(), h.w.companyStr, h.w.merchantStr, "", "staff."+label, label+"-device", time.Hour)
+		if err != nil {
+			t.Fatalf("generate staff token %s: %v", label, err)
+		}
+		return token
+	}
+
+	// (a) stock.view only → 200 (view-only detail page user).
+	viewToken := staffToken(t, "ccview", PermStockView)
+	rec := ccHTTPReqAs(t, h, viewToken, http.MethodGet, fridgePath, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("stock.view-only GET fridge expected 200, got %d %s", rec.Code, rec.Body.String())
+	}
+	if got := ccDecodeData(t, rec); got["name"] != "Lemari PermGet" {
+		t.Fatalf("data.name = %v, want Lemari PermGet", got["name"])
+	}
+
+	// (b) neither permission → 403 (existing error shape, no err leak).
+	noneToken := staffToken(t, "ccnone")
+	rec = ccHTTPReqAs(t, h, noneToken, http.MethodGet, fridgePath, nil)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("permission-less GET fridge expected 403, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// (c) coldchain.log owner keeps access (behavior unchanged).
+	ccToken := staffToken(t, "cccc", PermColdChainLog)
+	rec = ccHTTPReqAs(t, h, ccToken, http.MethodGet, fridgePath, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("coldchain.log GET fridge expected 200, got %d %s", rec.Code, rec.Body.String())
 	}
 }
