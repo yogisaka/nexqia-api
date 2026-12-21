@@ -308,3 +308,111 @@ func TestFridgePatchMergePatch(t *testing.T) {
 		t.Fatalf("validated_at = %v, want null", data["validated_at"])
 	}
 }
+
+// ccFridgePaged fetches the paged fridge envelope (data + meta) for the
+// given query string.
+func ccFridgePaged(t *testing.T, h *ccHTTPWorld, query string) ([]map[string]any, map[string]any) {
+	t.Helper()
+	rec := ccHTTPReq(t, h, http.MethodGet, "/api/v1/merchants/"+h.w.merchantStr+"/fridges"+query, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("paged fridge list expected 200, got %d %s", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		Data []map[string]any `json:"data"`
+		Meta map[string]any   `json:"meta"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode paged fridge list: %v", err)
+	}
+	return resp.Data, resp.Meta
+}
+
+// ccFridgePagedNames returns the fridge names of a paged envelope.
+func ccFridgePagedNames(t *testing.T, h *ccHTTPWorld, query string) []string {
+	t.Helper()
+	rows, _ := ccFridgePaged(t, h, query)
+	names := make([]string, 0, len(rows))
+	for _, r := range rows {
+		names = append(names, r["name"].(string))
+	}
+	return names
+}
+
+// TestFridgesPagedKindWarning — additive kind/warning filters on the paged
+// fridge list (plan 2026-12-21-coldchain-monitoring-tabel Task 1, AC-9):
+// out_range / validation_overdue / kind / unfiltered total / q+warning.
+// @AC-9
+func TestFridgesPagedKindWarning(t *testing.T) {
+	ctx := context.Background()
+	h := ccSeedHTTPWorld(t, ctx, "ccfilter", "081234574105", "Klinik Filter")
+
+	// (a) Seed 3 fridges: normal (in range), out-of-range last temperature,
+	// validation overdue (validated_at two years back, past the 12-month
+	// cutoff); every fridge gets one in-shift log so unlogged_today is false.
+	validated := time.Now().UTC().AddDate(0, -2, 0).Format("2006-01-02")
+	overdue := time.Now().UTC().AddDate(-2, 0, 0).Format("2006-01-02")
+	ccCreateFridge(t, h, map[string]any{"name": "Lemari Normal", "validated_at": validated})
+	ccCreateFridge(t, h, map[string]any{"name": "Lemari Panas", "validated_at": validated})
+	ccCreateFridge(t, h, map[string]any{"name": "Ruang Overdue", "kind": "room", "validated_at": overdue})
+
+	rows := ccFridgeRows(t, h, "?limit=50&offset=0")
+	ids := map[string]string{}
+	for _, r := range rows {
+		ids[r["name"].(string)] = r["id"].(string)
+	}
+	if len(rows) != 3 {
+		t.Fatalf("seeded fridge rows = %d, want 3", len(rows))
+	}
+	ccPostTempLog(t, h, ids["Lemari Normal"], "5.0")  // inside 2..8
+	ccPostTempLog(t, h, ids["Lemari Panas"], "30.0")  // outside 2..8
+	ccPostTempLog(t, h, ids["Ruang Overdue"], "20.0") // inside 15..25
+
+	// (b) warning=out_range → only the out-of-range fridge.
+	rows, meta := ccFridgePaged(t, h, "?limit=50&offset=0&warning=out_range")
+	if len(rows) != 1 || rows[0]["name"] != "Lemari Panas" {
+		t.Fatalf("warning=out_range = %v, want [Lemari Panas]", ccFridgePagedNames(t, h, "?limit=50&offset=0&warning=out_range"))
+	}
+	if total, _ := meta["total"].(float64); total != 1 {
+		t.Fatalf("out_range meta.total = %v, want 1", meta["total"])
+	}
+	// (c) warning=validation_overdue → only the overdue fridge.
+	rows, meta = ccFridgePaged(t, h, "?limit=50&offset=0&warning=validation_overdue")
+	if len(rows) != 1 || rows[0]["name"] != "Ruang Overdue" {
+		t.Fatalf("warning=validation_overdue = %v, want [Ruang Overdue]", ccFridgePagedNames(t, h, "?limit=50&offset=0&warning=validation_overdue"))
+	}
+	if total, _ := meta["total"].(float64); total != 1 {
+		t.Fatalf("validation_overdue meta.total = %v, want 1", meta["total"])
+	}
+	// (d) kind=room → only the room fridge.
+	if got := ccFridgePagedNames(t, h, "?limit=50&offset=0&kind=room"); len(got) != 1 || got[0] != "Ruang Overdue" {
+		t.Fatalf("kind=room = %v, want [Ruang Overdue]", got)
+	}
+	// (e) No filter → all three with the correct meta.total.
+	rows, meta = ccFridgePaged(t, h, "?limit=50&offset=0")
+	if len(rows) != 3 {
+		t.Fatalf("unfiltered rows = %d, want 3", len(rows))
+	}
+	if total, _ := meta["total"].(float64); total != 3 {
+		t.Fatalf("meta.total = %v, want 3", meta["total"])
+	}
+	// (f) q + warning combine (AND).
+	rows, meta = ccFridgePaged(t, h, "?limit=50&offset=0&q=Lemari&warning=out_range")
+	if len(rows) != 1 || rows[0]["name"] != "Lemari Panas" {
+		t.Fatalf("q=Lemari warning=out_range = %v, want [Lemari Panas]", ccFridgePagedNames(t, h, "?limit=50&offset=0&q=Lemari&warning=out_range"))
+	}
+	if total, _ := meta["total"].(float64); total != 1 {
+		t.Fatalf("q+warning meta.total = %v, want 1", meta["total"])
+	}
+	if got := ccFridgePagedNames(t, h, "?limit=50&offset=0&q=Ruang&warning=out_range"); len(got) != 0 {
+		t.Fatalf("q=Ruang warning=out_range = %v, want empty", got)
+	}
+	_, meta = ccFridgePaged(t, h, "?limit=50&offset=0&q=Ruang&warning=out_range")
+	if total, _ := meta["total"].(float64); total != 0 {
+		t.Fatalf("empty q+warning meta.total = %v, want 0", meta["total"])
+	}
+	// Unknown warning value → 400 (existing invalid-param pattern).
+	rec := ccHTTPReq(t, h, http.MethodGet, "/api/v1/merchants/"+h.w.merchantStr+"/fridges?limit=50&offset=0&warning=bogus", nil)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("unknown warning expected 400, got %d %s", rec.Code, rec.Body.String())
+	}
+}

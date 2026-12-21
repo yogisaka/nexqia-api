@@ -700,18 +700,37 @@ func fridgesPaged(c *gin.Context, merchantID pgtype.UUID) {
 		return
 	}
 	limit, offset := paginationParamsDefault(c, 20)
+	// kind/warning are optional additive filters (plan
+	// 2026-12-21-coldchain-monitoring-tabel Task 1); empty = no filter.
+	kind := nargQueryText(c, "kind")
+	warning := nargQueryText(c, "warning")
+	switch warning.String {
+	case "", "out_range", "unlogged_today", "validation_overdue", "any":
+	default:
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid warning"})
+		return
+	}
 	filter := sqlcgen.CountFridgesParams{
 		MerchantID: merchantID,
 		Q:          nargQueryText(c, "q"),
+		Kind:       kind,
+		Warning:    warning,
 	}
 	dayStart, cutoff, errS := fridgeListScope(ctx, q, merchantID, AuthCompanyID(c))
 	if errS != nil {
 		respondInternalError(c, errS)
 		return
 	}
+	// The count query evaluates the same aggregate expressions as the list
+	// (validation_overdue cutoff, unlogged_today day bounds) — it needs the
+	// same scope values, otherwise NULL bounds miscount warning totals.
+	filter.DayStart = dayStart
+	filter.OverdueCutoff = cutoff
 	rows, err := q.ListFridgesPaged(ctx, sqlcgen.ListFridgesPagedParams{
 		MerchantID:    filter.MerchantID,
 		Q:             filter.Q,
+		Kind:          filter.Kind,
+		Warning:       filter.Warning,
 		DayStart:      dayStart,
 		OverdueCutoff: cutoff,
 		Limit:         pgtype.Int4{Int32: limit, Valid: true},

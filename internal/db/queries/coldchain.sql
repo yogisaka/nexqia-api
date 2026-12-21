@@ -123,6 +123,38 @@ LEFT JOIN LATERAL (
 ) last_log ON true
 WHERE f.merchant_id = sqlc.arg('merchant_id')::uuid
   AND (sqlc.narg('q')::text IS NULL OR f.name ILIKE '%' || sqlc.narg('q') || '%')
+  AND (sqlc.narg('kind')::text IS NULL OR f.kind = sqlc.narg('kind')::text)
+  AND (
+      sqlc.narg('warning')::text IS NULL
+      OR (sqlc.narg('warning')::text = 'out_range'
+          AND last_log.temperature IS NOT NULL
+          AND (last_log.temperature < f.temp_min OR last_log.temperature > f.temp_max))
+      OR (sqlc.narg('warning')::text = 'unlogged_today'
+          AND (NOT EXISTS (SELECT 1 FROM inventory.fridge_temp_log m
+                           WHERE m.fridge_id = f.id
+                             AND m.logged_at >= sqlc.narg('day_start')::timestamptz
+                             AND m.logged_at < sqlc.narg('day_start')::timestamptz + INTERVAL '12 hours')
+               OR (NOT EXISTS (SELECT 1 FROM inventory.fridge_temp_log m
+                               WHERE m.fridge_id = f.id
+                                 AND m.logged_at >= sqlc.narg('day_start')::timestamptz + INTERVAL '12 hours'
+                                 AND m.logged_at < sqlc.narg('day_start')::timestamptz + INTERVAL '1 day')
+                   AND now() >= sqlc.narg('day_start')::timestamptz + INTERVAL '12 hours')))
+      OR (sqlc.narg('warning')::text = 'validation_overdue'
+          AND (f.validated_at IS NULL OR f.validated_at < sqlc.narg('overdue_cutoff')::date))
+      OR (sqlc.narg('warning')::text = 'any'
+          AND (last_log.temperature IS NOT NULL
+               AND (last_log.temperature < f.temp_min OR last_log.temperature > f.temp_max)
+               OR NOT EXISTS (SELECT 1 FROM inventory.fridge_temp_log m
+                              WHERE m.fridge_id = f.id
+                                AND m.logged_at >= sqlc.narg('day_start')::timestamptz
+                                AND m.logged_at < sqlc.narg('day_start')::timestamptz + INTERVAL '12 hours')
+               OR NOT EXISTS (SELECT 1 FROM inventory.fridge_temp_log m
+                              WHERE m.fridge_id = f.id
+                                AND m.logged_at >= sqlc.narg('day_start')::timestamptz + INTERVAL '12 hours'
+                                AND m.logged_at < sqlc.narg('day_start')::timestamptz + INTERVAL '1 day')
+               OR f.validated_at IS NULL
+               OR f.validated_at < sqlc.narg('overdue_cutoff')::date))
+  )
 ORDER BY f.name, f.id
 LIMIT sqlc.narg('limit')::int OFFSET sqlc.narg('offset')::int;
 
@@ -130,9 +162,48 @@ LIMIT sqlc.narg('limit')::int OFFSET sqlc.narg('offset')::int;
 -- list — filter dibangun SEKALI dipakai List+Count, pola incident.go).
 -- name: CountFridges :one
 SELECT COUNT(*)::bigint
-FROM inventory.fridge
-WHERE merchant_id = sqlc.arg('merchant_id')::uuid
-  AND (sqlc.narg('q')::text IS NULL OR name ILIKE '%' || sqlc.narg('q') || '%');
+FROM inventory.fridge f
+LEFT JOIN LATERAL (
+    SELECT t.temperature
+    FROM inventory.fridge_temp_log t
+    WHERE t.fridge_id = f.id
+    ORDER BY t.logged_at DESC, t.id DESC
+    LIMIT 1
+) last_log ON true
+WHERE f.merchant_id = sqlc.arg('merchant_id')::uuid
+  AND (sqlc.narg('q')::text IS NULL OR f.name ILIKE '%' || sqlc.narg('q') || '%')
+  AND (sqlc.narg('kind')::text IS NULL OR f.kind = sqlc.narg('kind')::text)
+  AND (
+      sqlc.narg('warning')::text IS NULL
+      OR (sqlc.narg('warning')::text = 'out_range'
+          AND last_log.temperature IS NOT NULL
+          AND (last_log.temperature < f.temp_min OR last_log.temperature > f.temp_max))
+      OR (sqlc.narg('warning')::text = 'unlogged_today'
+          AND (NOT EXISTS (SELECT 1 FROM inventory.fridge_temp_log m
+                           WHERE m.fridge_id = f.id
+                             AND m.logged_at >= sqlc.narg('day_start')::timestamptz
+                             AND m.logged_at < sqlc.narg('day_start')::timestamptz + INTERVAL '12 hours')
+               OR (NOT EXISTS (SELECT 1 FROM inventory.fridge_temp_log m
+                               WHERE m.fridge_id = f.id
+                                 AND m.logged_at >= sqlc.narg('day_start')::timestamptz + INTERVAL '12 hours'
+                                 AND m.logged_at < sqlc.narg('day_start')::timestamptz + INTERVAL '1 day')
+                   AND now() >= sqlc.narg('day_start')::timestamptz + INTERVAL '12 hours')))
+      OR (sqlc.narg('warning')::text = 'validation_overdue'
+          AND (f.validated_at IS NULL OR f.validated_at < sqlc.narg('overdue_cutoff')::date))
+      OR (sqlc.narg('warning')::text = 'any'
+          AND (last_log.temperature IS NOT NULL
+               AND (last_log.temperature < f.temp_min OR last_log.temperature > f.temp_max)
+               OR NOT EXISTS (SELECT 1 FROM inventory.fridge_temp_log m
+                              WHERE m.fridge_id = f.id
+                                AND m.logged_at >= sqlc.narg('day_start')::timestamptz
+                                AND m.logged_at < sqlc.narg('day_start')::timestamptz + INTERVAL '12 hours')
+               OR NOT EXISTS (SELECT 1 FROM inventory.fridge_temp_log m
+                              WHERE m.fridge_id = f.id
+                                AND m.logged_at >= sqlc.narg('day_start')::timestamptz + INTERVAL '12 hours'
+                                AND m.logged_at < sqlc.narg('day_start')::timestamptz + INTERVAL '1 day')
+               OR f.validated_at IS NULL
+               OR f.validated_at < sqlc.narg('overdue_cutoff')::date))
+  );
 
 -- Merge Patch (RFC 7396, D15): <f>_set=true writes the value (NULL allowed
 -- for location_id / note / validated_at); false keeps the column untouched.
