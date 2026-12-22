@@ -178,6 +178,9 @@ func NewRouter(pool *pgxpool.Pool, redisClient *redis.Client, cfg config.Config)
 	RegisterCounterRoutes(locked)
 	RegisterQueueRoutes(locked)
 	RegisterAdmissionRoutes(locked)
+	// Farmasi rajal v1 (spec 2026-12-22-farmasi-rajal-rebaseline): order
+	// resep, resep luar, worklist, detail, iterasi, template resep.
+	RegisterPharmacyRoutes(locked)
 	// CPPT fase 1: clinical form templates + draft entry CRUD (spec
 	// 2026-10-21-cppt-rajal-fase1-design §9).
 	RegisterClinicalRoutes(locked, objStore)
