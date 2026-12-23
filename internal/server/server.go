@@ -181,6 +181,11 @@ func NewRouter(pool *pgxpool.Pool, redisClient *redis.Client, cfg config.Config)
 	// Farmasi rajal v1 (spec 2026-12-22-farmasi-rajal-rebaseline): order
 	// resep, resep luar, worklist, detail, iterasi, template resep.
 	RegisterPharmacyRoutes(locked)
+	// Farmasi rajal v1 Task 4: penyiapan, periksa akhir, penyerahan, retur,
+	// salinan, setting merchant, laporan intervensi.
+	RegisterPharmacyDispenseRoutes(locked)
+	RegisterPharmacySettingsRoutes(locked)
+	RegisterPharmacyReportRoutes(locked)
 	// CPPT fase 1: clinical form templates + draft entry CRUD (spec
 	// 2026-10-21-cppt-rajal-fase1-design §9).
 	RegisterClinicalRoutes(locked, objStore)

@@ -981,9 +981,11 @@ func chargeAmountsByServiceItem(ctx context.Context, q *sqlcgen.Queries, rx sqlc
 		return nil, nil, err
 	}
 	money := make(map[string]*chargeMoney, len(charges))
+	svcByCharge := make(map[string]string, len(charges)) // charge_id → service_item_id
 	total := new(big.Rat)
 	for _, ch := range charges {
 		money[ch.ServiceItemID.String()] = &chargeMoney{amount: new(big.Rat), quantity: ch.Quantity}
+		svcByCharge[ch.ID.String()] = ch.ServiceItemID.String()
 	}
 	if len(charges) == 0 {
 		return money, total, nil
@@ -993,10 +995,11 @@ func chargeAmountsByServiceItem(ctx context.Context, q *sqlcgen.Queries, rx sqlc
 		return nil, nil, err
 	}
 	for _, cs := range splits {
-		cm, ok := money[cs.ChargeID.String()]
+		svcID, ok := svcByCharge[cs.ChargeID.String()]
 		if !ok {
 			continue
 		}
+		cm := money[svcID]
 		if a := numericToRat(cs.Amount); a != nil {
 			cm.amount.Add(cm.amount, a)
 			total.Add(total, a)

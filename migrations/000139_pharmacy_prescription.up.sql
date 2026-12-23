@@ -121,7 +121,7 @@ CREATE TABLE pharmacy.prescription_event (
     id              uuid PRIMARY KEY DEFAULT uuid_generate_v7(),
     company_id      uuid NOT NULL REFERENCES core.company(id),
     prescription_id uuid NOT NULL REFERENCES pharmacy.prescription(id),
-    kind            text NOT NULL CHECK (kind IN ('received','assessment_submitted','revision_requested','revision_decided','phone_cosign','takeover','hold','hold_released','escalated','prepared','double_check','dispensed','cancelled','returned','copy_issued','charge_created','charge_voided','iter_created')),
+    kind            text NOT NULL CHECK (kind IN ('received','assessment_submitted','allergy_block_override','revision_requested','revision_decided','phone_cosign','takeover','hold','hold_released','escalated','prepared','double_check','dispensed','cancelled','returned','copy_issued','charge_created','charge_voided','iter_created')),
     actor_user_id   uuid,
     payload         jsonb NOT NULL DEFAULT '{}',
     created_at timestamptz NOT NULL DEFAULT now(), created_by uuid
