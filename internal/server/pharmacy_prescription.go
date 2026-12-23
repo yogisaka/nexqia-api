@@ -955,6 +955,56 @@ func ListPrescriptionsHandler(c *gin.Context) {
 
 // ---- detail (GET /pharmacy/prescriptions/:id) ----
 
+// ratToJSONNumber renders an exact money ratio as a JSON number (rupiah).
+func ratToJSONNumber(r *big.Rat) any {
+	if r == nil {
+		return nil
+	}
+	f, _ := r.Float64()
+	return f
+}
+
+// chargeMoney is the dispense-charge money of one service item (AC-50):
+// amount = Σ split amount, quantity = charge quantity (unit_price = amount ÷ quantity).
+type chargeMoney struct {
+	amount   *big.Rat
+	quantity pgtype.Numeric
+}
+
+// chargeAmountsByServiceItem sums the split amounts of the ACTIVE charges with
+// source_ref = rx (AC-50: sumber harga = charge aktif, bukan query baru) keyed
+// by service_item_id, plus the grand total across those charges. Split rows
+// without a matching active charge of this rx are ignored.
+func chargeAmountsByServiceItem(ctx context.Context, q *sqlcgen.Queries, rx sqlcgen.PharmacyPrescription) (map[string]*chargeMoney, *big.Rat, error) {
+	charges, err := q.ListActiveChargesBySourceRef(ctx, rx.ID)
+	if err != nil {
+		return nil, nil, err
+	}
+	money := make(map[string]*chargeMoney, len(charges))
+	total := new(big.Rat)
+	for _, ch := range charges {
+		money[ch.ServiceItemID.String()] = &chargeMoney{amount: new(big.Rat), quantity: ch.Quantity}
+	}
+	if len(charges) == 0 {
+		return money, total, nil
+	}
+	splits, err := q.ListSplitsForAdmission(ctx, rx.AdmissionID)
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, cs := range splits {
+		cm, ok := money[cs.ChargeID.String()]
+		if !ok {
+			continue
+		}
+		if a := numericToRat(cs.Amount); a != nil {
+			cm.amount.Add(cm.amount, a)
+			total.Add(total, a)
+		}
+	}
+	return money, total, nil
+}
+
 // GetPrescriptionHandler godoc
 // @Summary Detail gabungan resep (header + items + reviews + events + warnings + release)
 // @Tags pharmacy
@@ -1118,8 +1168,55 @@ func GetPrescriptionHandler(c *gin.Context) {
 	}
 	header["prescriber_name"] = textPtr(rx.PrescriberName)
 
+	// Harga item + tuslah + total dari charge aktif source_ref = rx (AC-50).
+	// Resep luar (external_out) / billing_blocked_c6 → null/0 (FE menampilkan
+	// strip C6/salinan) — tanpa query charge.
+	tuslahFee := any(0)
+	prescriptionTotal := any(0)
+	chargeBySvc := map[string]*chargeMoney{}
+	rxEnt := rowToPrescription(rx)
+	if rxEnt.Kind != "external_out" && !rxEnt.BillingBlockedC6 {
+		money, total, err := chargeAmountsByServiceItem(ctx, q, *rxEnt)
+		if err != nil {
+			respondInternalError(c, err)
+			return
+		}
+		chargeBySvc = money
+		prescriptionTotal = ratToJSONNumber(total)
+		if svcFee, err := q.GetMerchantServiceItemByType(ctx, sqlcgen.GetMerchantServiceItemByTypeParams{
+			MerchantID: rx.MerchantID, ItemType: "pharmacy_fee",
+		}); err == nil {
+			if fee, ok := chargeBySvc[svcFee.ID.String()]; ok && fee.amount.Sign() != 0 {
+				tuslahFee = ratToJSONNumber(fee.amount)
+			}
+		} else if !errors.Is(err, pgx.ErrNoRows) {
+			respondInternalError(c, err)
+			return
+		}
+	}
+	header["tuslah_fee"] = tuslahFee
+	header["prescription_total"] = prescriptionTotal
+
 	itemsJSON := make([]gin.H, 0, len(items))
 	for _, it := range items {
+		var unitPrice, priceTotal any
+		if rxEnt.Kind != "external_out" && !rxEnt.BillingBlockedC6 {
+			// Harga dari charge item terkait (service_item_id via merchant_item);
+			// item tanpa referensi service item / tanpa charge → null (kontrak).
+			if svc, err := q.GetMerchantItemServiceItem(ctx, sqlcgen.GetMerchantItemServiceItemParams{
+				MerchantID: rx.MerchantID, ItemID: it.ItemID,
+			}); err == nil {
+				if cm, ok := chargeBySvc[svc.ID.String()]; ok && cm.amount.Sign() != 0 {
+					priceTotal = ratToJSONNumber(cm.amount)
+					if qty := numericToRat(cm.quantity); qty != nil && qty.Sign() != 0 {
+						unitPrice = ratToJSONNumber(new(big.Rat).Quo(cm.amount, qty))
+					}
+				}
+			} else if !errors.Is(err, pgx.ErrNoRows) {
+				respondInternalError(c, err)
+				return
+			}
+		}
 		itemsJSON = append(itemsJSON, gin.H{
 			"id": uuidJSON(it.ID), "block_no": it.BlockNo, "block_kind": it.BlockKind,
 			"racikan_name": textJSON(it.RacikanName), "racikan_form": textJSON(it.RacikanForm), "racikan_note": textJSON(it.RacikanNote),
@@ -1128,6 +1225,7 @@ func GetPrescriptionHandler(c *gin.Context) {
 			"days": it.Days, "quantity": numericJSON(it.Quantity), "instruction": textJSON(it.Instruction),
 			"is_high_alert": it.IsHighAlert, "is_lasa": it.IsLasa, "line_status": it.LineStatus,
 			"substituted_from_item_id": uuidJSON(it.SubstitutedFromItemID), "substitution_reason": textJSON(it.SubstitutionReason),
+			"unit_price": unitPrice, "price_total": priceTotal,
 			"row_version": it.RowVersion,
 		})
 	}
