@@ -69,11 +69,14 @@ func maxUploadBytes(store storage.ObjectStorage) int64 {
 }
 
 // documentJSON maps the document fields to the snake_case response shape of
-// spec §5.1 — no storage_key ever leaves the server.
-func documentJSON(id, personID pgtype.UUID, documentType, documentTypeName, label string, issuedDate, expiredDate pgtype.Date, mimeType string, sizeBytes int64, createdBy pgtype.UUID, createdAt, updatedAt pgtype.Timestamptz, rowVersion int32, originalFilename, createdByName, virusScanStatus string, admissionVisitNo pgtype.Text, admissionDate pgtype.Timestamptz) gin.H {
+// spec §5.1 — no storage_key ever leaves the server. media_id ikut dikirim
+// karena resep luar menyimpan pindai resep sebagai FK core.media (kolom
+// pharmacy.prescription.external_scan_media_id), bukan id person_document.
+func documentJSON(id, personID, mediaID pgtype.UUID, documentType, documentTypeName, label string, issuedDate, expiredDate pgtype.Date, mimeType string, sizeBytes int64, createdBy pgtype.UUID, createdAt, updatedAt pgtype.Timestamptz, rowVersion int32, originalFilename, createdByName, virusScanStatus string, admissionVisitNo pgtype.Text, admissionDate pgtype.Timestamptz) gin.H {
 	return gin.H{
 		"id":                 uuidJSON(id),
 		"person_id":          uuidJSON(personID),
+		"media_id":           uuidJSON(mediaID),
 		"document_type":      documentType,
 		"document_type_name": documentTypeName,
 		"label":              label,
@@ -306,7 +309,7 @@ func UploadPersonDocumentHandler(store storage.ObjectStorage) gin.HandlerFunc {
 			return
 		}
 		c.JSON(http.StatusCreated, gin.H{"document": documentJSON(
-			doc.ID, doc.PersonID, doc.DocumentType, catalog[doc.DocumentType], doc.Label,
+			doc.ID, doc.PersonID, doc.MediaID, doc.DocumentType, catalog[doc.DocumentType], doc.Label,
 			doc.IssuedDate, doc.ExpiredDate, mimeType, int64(len(buf)),
 			doc.CreatedBy, doc.CreatedAt, doc.UpdatedAt, doc.RowVersion,
 			media.OriginalFilename, createdByName, media.VirusScanStatus,
@@ -358,7 +361,7 @@ func ListPersonDocumentsHandler(c *gin.Context) {
 	items := make([]gin.H, len(rows))
 	present := make(map[string]bool, len(rows))
 	for i, r := range rows {
-		items[i] = documentJSON(r.ID, r.PersonID, r.DocumentType, r.DocumentTypeName, r.Label,
+		items[i] = documentJSON(r.ID, r.PersonID, r.MediaID, r.DocumentType, r.DocumentTypeName, r.Label,
 			r.IssuedDate, r.ExpiredDate, r.MimeType, r.SizeBytes,
 			r.CreatedBy, r.CreatedAt, r.UpdatedAt, r.RowVersion,
 			r.OriginalFilename, r.CreatedByName, r.VirusScanStatus,
@@ -480,7 +483,7 @@ func UpdatePersonDocumentHandler(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"document": documentJSON(
-		updated.ID, updated.PersonID, updated.DocumentType, updated.DocumentTypeName, updated.Label,
+		updated.ID, updated.PersonID, updated.MediaID, updated.DocumentType, updated.DocumentTypeName, updated.Label,
 		updated.IssuedDate, updated.ExpiredDate, updated.MimeType, updated.SizeBytes,
 		updated.CreatedBy, updated.CreatedAt, updated.UpdatedAt, updated.RowVersion,
 		updated.OriginalFilename, updated.CreatedByName, updated.VirusScanStatus,
