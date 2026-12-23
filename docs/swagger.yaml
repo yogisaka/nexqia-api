@@ -126,6 +126,20 @@ definitions:
     required:
     - reason
     type: object
+  server.cancelPayload:
+    properties:
+      cancel_actor:
+        enum:
+        - patient
+        - physician
+        type: string
+      reason:
+        type: string
+      replacement_prescription_id:
+        type: string
+    required:
+    - cancel_actor
+    type: object
   server.cancelPurchaseOrderRequest:
     properties:
       cancel_reason:
@@ -276,6 +290,23 @@ definitions:
         type: string
     required:
     - supplier_id
+    type: object
+  server.copyRequest:
+    properties:
+      items:
+        items:
+          properties:
+            det:
+              type: boolean
+            item_id:
+              type: string
+          required:
+          - item_id
+          type: object
+        minItems: 1
+        type: array
+    required:
+    - items
     type: object
   server.copyScheduleWeekRequest:
     properties:
@@ -1048,6 +1079,51 @@ definitions:
     - phone
     - username
     type: object
+  server.createPrescriptionRequest:
+    properties:
+      admission_id:
+        type: string
+      apotek_location_id:
+        type: string
+      blocks:
+        items:
+          $ref: '#/definitions/server.rxBlockPayload'
+        minItems: 1
+        type: array
+      external_rx_date:
+        type: string
+      external_scan_media_id:
+        description: 'external_in only:'
+        type: string
+      is_chronic:
+        type: boolean
+      is_cito:
+        type: boolean
+      is_discharge_med:
+        type: boolean
+      is_external:
+        type: boolean
+      is_prb:
+        type: boolean
+      iter_quota:
+        type: integer
+      iter_requested:
+        type: boolean
+      origin:
+        $ref: '#/definitions/server.rxExternalOrigin'
+      patient_weight_kg:
+        type: number
+      pharmacy_note:
+        type: string
+      prescriber:
+        $ref: '#/definitions/server.rxExternalPrescriber'
+      prescriber_user_id:
+        type: string
+    required:
+    - admission_id
+    - apotek_location_id
+    - blocks
+    type: object
   server.createPriceListRequest:
     properties:
       adjustment_percent:
@@ -1262,6 +1338,13 @@ definitions:
     required:
     - code_system
     type: object
+  server.dispenseRequest:
+    properties:
+      education_note:
+        type: string
+      taker:
+        $ref: '#/definitions/server.takerIdentity'
+    type: object
   server.displayBoardInput:
     properties:
       counter_ids:
@@ -1290,6 +1373,26 @@ definitions:
         type: string
     required:
     - name
+    type: object
+  server.doubleCheckRequest:
+    properties:
+      overrides:
+        items:
+          properties:
+            alasan:
+              type: string
+            item_id:
+              type: string
+            override_lot_id:
+              type: string
+          required:
+          - alasan
+          - item_id
+          - override_lot_id
+          type: object
+        type: array
+      second_checker_user_id:
+        type: string
     type: object
   server.duplicatePairRequest:
     properties:
@@ -1370,6 +1473,11 @@ definitions:
       reason:
         type: string
     type: object
+  server.escalatePayload:
+    properties:
+      level:
+        type: string
+    type: object
   server.fridgeRequest:
     properties:
       is_active:
@@ -1440,6 +1548,13 @@ definitions:
     required:
     - payer_id
     type: object
+  server.holdPayload:
+    properties:
+      reason:
+        type: string
+    required:
+    - reason
+    type: object
   server.impersonateRequest:
     properties:
       company_id:
@@ -1482,6 +1597,21 @@ definitions:
     type: object
   server.interMerchantTransferRequest:
     type: object
+  server.itemChangePayload:
+    properties:
+      baru:
+        type: string
+      field:
+        type: string
+      item_id:
+        type: string
+      lama:
+        type: string
+    required:
+    - baru
+    - field
+    - item_id
+    type: object
   server.itemIngredientInput:
     properties:
       ingredient_code:
@@ -1496,6 +1626,13 @@ definitions:
         type: string
       strength_unit:
         type: string
+    type: object
+  server.iteratePrescriptionRequest:
+    properties:
+      admission_id:
+        type: string
+    required:
+    - admission_id
     type: object
   server.kebPeFactors:
     properties:
@@ -1864,6 +2001,41 @@ definitions:
     - full_name
     - gender
     type: object
+  server.pharmacySettingsPatch:
+    properties:
+      allow_external_narcotic:
+        type: boolean
+      external_rx_max_age_days:
+        type: integer
+      handover_mode:
+        type: string
+      hold_sla_minutes:
+        type: integer
+      release_policy:
+        type: string
+      row_version:
+        type: integer
+    required:
+    - row_version
+    type: object
+  server.phoneCosignPayload:
+    properties:
+      alasan_beda:
+        type: string
+      changes:
+        items:
+          $ref: '#/definitions/server.itemChangePayload'
+        minItems: 1
+        type: array
+      doctor_name:
+        type: string
+      phone:
+        type: string
+      waktu:
+        type: string
+    required:
+    - changes
+    type: object
   server.pinDisableRequest:
     properties:
       password:
@@ -1969,6 +2141,83 @@ definitions:
     - code
     - enrollment_token
     - secret
+    type: object
+  server.prepareBahan:
+    properties:
+      item_id:
+        type: string
+      qty_taken:
+        type: number
+    required:
+    - item_id
+    - qty_taken
+    type: object
+  server.prepareBlock:
+    properties:
+      block_no:
+        minimum: 1
+        type: integer
+      compounding:
+        $ref: '#/definitions/server.prepareCompounding'
+    required:
+    - block_no
+    type: object
+  server.prepareCompounding:
+    properties:
+      bahan:
+        items:
+          $ref: '#/definitions/server.prepareBahan'
+        type: array
+      perhitungan:
+        type: string
+      preparer_user_id:
+        type: string
+    type: object
+  server.prepareRequest:
+    properties:
+      blocks:
+        items:
+          $ref: '#/definitions/server.prepareBlock'
+        minItems: 1
+        type: array
+      no_crush_override:
+        properties:
+          reason:
+            type: string
+        type: object
+    required:
+    - blocks
+    type: object
+  server.prescriptionReviewItem:
+    properties:
+      group_name:
+        type: string
+      item_key:
+        type: string
+      note:
+        type: string
+      resolved:
+        type: boolean
+      result:
+        enum:
+        - pending
+        - sesuai
+        - bermasalah
+        type: string
+    required:
+    - group_name
+    - item_key
+    - result
+    type: object
+  server.prescriptionReviewRequest:
+    properties:
+      reviews:
+        items:
+          $ref: '#/definitions/server.prescriptionReviewItem'
+        minItems: 1
+        type: array
+    required:
+    - reviews
     type: object
   server.previewAdjustmentRequest:
     properties:
@@ -2423,12 +2672,152 @@ definitions:
     required:
     - action
     type: object
+  server.returnItem:
+    properties:
+      condition:
+        enum:
+        - layak
+        - karantina
+        type: string
+      item_id:
+        type: string
+      qty:
+        type: number
+    required:
+    - condition
+    - item_id
+    - qty
+    type: object
+  server.returnRequest:
+    properties:
+      alasan:
+        type: string
+      items:
+        items:
+          $ref: '#/definitions/server.returnItem'
+        minItems: 1
+        type: array
+    required:
+    - alasan
+    - items
+    type: object
+  server.revisionDecisionPayload:
+    properties:
+      decision:
+        enum:
+        - approve
+        - reject
+        - manual
+        type: string
+      items:
+        items:
+          $ref: '#/definitions/server.itemChangePayload'
+        type: array
+      reason:
+        type: string
+    required:
+    - decision
+    type: object
+  server.revisionRequestPayload:
+    properties:
+      items:
+        items:
+          properties:
+            alasan:
+              type: string
+            item_id:
+              type: string
+            usulan:
+              type: string
+          required:
+          - alasan
+          - item_id
+          - usulan
+          type: object
+        minItems: 1
+        type: array
+    required:
+    - items
+    type: object
   server.roleWidgetOverrideInput:
     properties:
       key:
         type: string
       visible:
         type: boolean
+    type: object
+  server.rxBlockPayload:
+    properties:
+      block_kind:
+        enum:
+        - non_racikan
+        - racikan
+        type: string
+      block_no:
+        minimum: 1
+        type: integer
+      items:
+        items:
+          $ref: '#/definitions/server.rxItemPayload'
+        minItems: 1
+        type: array
+      racikan_form:
+        type: string
+      racikan_name:
+        type: string
+      racikan_note:
+        type: string
+    required:
+    - block_kind
+    - block_no
+    - items
+    type: object
+  server.rxExternalOrigin:
+    properties:
+      address:
+        type: string
+      kind:
+        type: string
+      license_no:
+        type: string
+      name:
+        type: string
+    type: object
+  server.rxExternalPrescriber:
+    properties:
+      address:
+        type: string
+      name:
+        type: string
+      phone:
+        type: string
+      sip:
+        type: string
+    type: object
+  server.rxItemPayload:
+    properties:
+      days:
+        minimum: 1
+        type: integer
+      dose:
+        type: string
+      frequency:
+        type: string
+      instruction:
+        type: string
+      item_id:
+        type: string
+      quantity:
+        type: number
+      route:
+        type: string
+    required:
+    - days
+    - dose
+    - frequency
+    - item_id
+    - quantity
+    - route
     type: object
   server.saveRepackRequest:
     properties:
@@ -2812,6 +3201,37 @@ definitions:
         type: string
     required:
     - role_id
+    type: object
+  server.takeoverPayload:
+    properties:
+      prescriber_user_id:
+        type: string
+    required:
+    - prescriber_user_id
+    type: object
+  server.takerIdentity:
+    properties:
+      address:
+        type: string
+      name:
+        type: string
+      phone:
+        type: string
+    type: object
+  server.templateRequest:
+    properties:
+      blocks:
+        items:
+          $ref: '#/definitions/server.rxBlockPayload'
+        minItems: 1
+        type: array
+      name:
+        type: string
+      note:
+        type: string
+    required:
+    - blocks
+    - name
     type: object
   server.unmergePersonRequest:
     properties:
@@ -3383,6 +3803,16 @@ definitions:
       slot_quota:
         type: integer
       start_time:
+        type: string
+    type: object
+  server.verifyPrescriptionRequest:
+    properties:
+      allergy_block_override:
+        properties:
+          reason:
+            type: string
+        type: object
+      prb_media_id:
         type: string
     type: object
   server.voidChargeRequest:
@@ -18406,6 +18836,799 @@ paths:
       summary: Search persons by name
       tags:
       - person
+  /pharmacy/interventions:
+    get:
+      parameters:
+      - description: Active merchant UUID
+        in: header
+        name: X-Merchant-ID
+        required: true
+        type: string
+      - description: YYYY-MM-DD (zona merchant, inklusif)
+        in: query
+        name: from
+        type: string
+      - description: YYYY-MM-DD (zona merchant, inklusif)
+        in: query
+        name: to
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+      security:
+      - BearerAuth: []
+      summary: Laporan intervensi farmasi (total, jenis, waktu tunggu, eskalasi)
+      tags:
+      - pharmacy
+  /pharmacy/prescriptions:
+    get:
+      parameters:
+      - description: Active merchant UUID
+        in: header
+        name: X-Merchant-ID
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+      security:
+      - BearerAuth: []
+      summary: Worklist farmasi (filter status/q/cito/admission/arsip narkotika)
+      tags:
+      - pharmacy
+    post:
+      consumes:
+      - application/json
+      parameters:
+      - description: Active merchant UUID
+        in: header
+        name: X-Merchant-ID
+        required: true
+        type: string
+      - description: Resep
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/server.createPrescriptionRequest'
+      produces:
+      - application/json
+      responses:
+        "201":
+          description: Created
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Order resep farmasi (CPPT tab Resep / resep keluar)
+      tags:
+      - pharmacy
+  /pharmacy/prescriptions/{id}:
+    get:
+      parameters:
+      - description: Active merchant UUID
+        in: header
+        name: X-Merchant-ID
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Detail gabungan resep (header + items + reviews + events + warnings
+        + release)
+      tags:
+      - pharmacy
+  /pharmacy/prescriptions/{id}/cancel:
+    post:
+      consumes:
+      - application/json
+      parameters:
+      - description: Active merchant UUID
+        in: header
+        name: X-Merchant-ID
+        required: true
+        type: string
+      - description: Pembatalan
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/server.cancelPayload'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Batal resep (pasien memilih / dokter menghentikan terapi)
+      tags:
+      - pharmacy
+  /pharmacy/prescriptions/{id}/copy:
+    post:
+      consumes:
+      - application/json
+      parameters:
+      - description: Active merchant UUID
+        in: header
+        name: X-Merchant-ID
+        required: true
+        type: string
+      - description: Salinan
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/server.copyRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "409":
+          description: Conflict
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Terbitkan salinan resep (det/nedet per item, tanpa stok/tagihan)
+      tags:
+      - pharmacy
+  /pharmacy/prescriptions/{id}/dispense:
+    post:
+      consumes:
+      - application/json
+      parameters:
+      - description: Active merchant UUID
+        in: header
+        name: X-Merchant-ID
+        required: true
+        type: string
+      - description: Penyerahan
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/server.dispenseRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "409":
+          description: Conflict
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: 'Penyerahan obat: guard lunas, SIPA, identitas pengambil, edukasi,
+        FEFO'
+      tags:
+      - pharmacy
+  /pharmacy/prescriptions/{id}/double-check:
+    post:
+      consumes:
+      - application/json
+      parameters:
+      - description: Active merchant UUID
+        in: header
+        name: X-Merchant-ID
+        required: true
+        type: string
+      - description: Periksa akhir
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/server.doubleCheckRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "409":
+          description: Conflict
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: 'Periksa akhir: cek ganda high-alert/LASA + guard ED lot FEFO'
+      tags:
+      - pharmacy
+  /pharmacy/prescriptions/{id}/escalate:
+    post:
+      consumes:
+      - application/json
+      parameters:
+      - description: Active merchant UUID
+        in: header
+        name: X-Merchant-ID
+        required: true
+        type: string
+      - description: Tingkat eskalasi
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/server.escalatePayload'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "409":
+          description: Conflict
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Catat eskalasi resep on_hold (payload tingkat; pengingat read-derived)
+      tags:
+      - pharmacy
+  /pharmacy/prescriptions/{id}/hold:
+    post:
+      consumes:
+      - application/json
+      parameters:
+      - description: Active merchant UUID
+        in: header
+        name: X-Merchant-ID
+        required: true
+        type: string
+      - description: Alasan
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/server.holdPayload'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Tahan resep (on_hold, charge belum dibuat, SLA eskalasi merchant)
+      tags:
+      - pharmacy
+  /pharmacy/prescriptions/{id}/iterate:
+    post:
+      consumes:
+      - application/json
+      parameters:
+      - description: Active merchant UUID
+        in: header
+        name: X-Merchant-ID
+        required: true
+        type: string
+      - description: Kunjungan target
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/server.iteratePrescriptionRequest'
+      produces:
+      - application/json
+      responses:
+        "201":
+          description: Created
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Iterasi resep → resep baru pada kunjungan aktif pasien
+      tags:
+      - pharmacy
+  /pharmacy/prescriptions/{id}/phone-cosign:
+    post:
+      consumes:
+      - application/json
+      parameters:
+      - description: Active merchant UUID
+        in: header
+        name: X-Merchant-ID
+        required: true
+        type: string
+      - description: Co-sign
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/server.phoneCosignPayload'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Co-sign apoteker atas persetujuan telepon (bukti wajib lengkap)
+      tags:
+      - pharmacy
+  /pharmacy/prescriptions/{id}/prepare:
+    post:
+      consumes:
+      - application/json
+      parameters:
+      - description: Active merchant UUID
+        in: header
+        name: X-Merchant-ID
+        required: true
+        type: string
+      - description: Penyiapan
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/server.prepareRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "409":
+          description: Conflict
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: 'Penyiapan resep: catatan peracikan racikan + guard no-crush'
+      tags:
+      - pharmacy
+  /pharmacy/prescriptions/{id}/release-hold:
+    post:
+      parameters:
+      - description: Active merchant UUID
+        in: header
+        name: X-Merchant-ID
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "409":
+          description: Conflict
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Lepas tahan resep (on_hold → ordered)
+      tags:
+      - pharmacy
+  /pharmacy/prescriptions/{id}/return:
+    post:
+      consumes:
+      - application/json
+      parameters:
+      - description: Active merchant UUID
+        in: header
+        name: X-Merchant-ID
+        required: true
+        type: string
+      - description: Retur
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/server.returnRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "409":
+          description: Conflict
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Retur obat ke stok (lot sama via reversal dispense) + void charge
+      tags:
+      - pharmacy
+  /pharmacy/prescriptions/{id}/review:
+    post:
+      consumes:
+      - application/json
+      parameters:
+      - description: Active merchant UUID
+        in: header
+        name: X-Merchant-ID
+        required: true
+        type: string
+      - description: Hasil pengkajian
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/server.prescriptionReviewRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Upsert batch hasil pengkajian resep (Permenkes 72/2016)
+      tags:
+      - pharmacy
+  /pharmacy/prescriptions/{id}/revision-decision:
+    post:
+      consumes:
+      - application/json
+      parameters:
+      - description: Active merchant UUID
+        in: header
+        name: X-Merchant-ID
+        required: true
+        type: string
+      - description: Keputusan
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/server.revisionDecisionPayload'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Keputusan dokter atas usulan revision (approve/reject/koreksi manual)
+      tags:
+      - pharmacy
+  /pharmacy/prescriptions/{id}/revision-request:
+    post:
+      consumes:
+      - application/json
+      parameters:
+      - description: Active merchant UUID
+        in: header
+        name: X-Merchant-ID
+        required: true
+        type: string
+      - description: Usulan
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/server.revisionRequestPayload'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Usulan perbaikan resep per baris (Tingkat 1 tangga penyelesaian)
+      tags:
+      - pharmacy
+  /pharmacy/prescriptions/{id}/takeover:
+    post:
+      consumes:
+      - application/json
+      parameters:
+      - description: Active merchant UUID
+        in: header
+        name: X-Merchant-ID
+        required: true
+        type: string
+      - description: Penulis baru
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/server.takeoverPayload'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Dokter lain mengambil alih penulisan resep (SIP valid)
+      tags:
+      - pharmacy
+  /pharmacy/prescriptions/{id}/verify:
+    post:
+      consumes:
+      - application/json
+      parameters:
+      - description: Active merchant UUID
+        in: header
+        name: X-Merchant-ID
+        required: true
+        type: string
+      - description: Verify
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/server.verifyPrescriptionRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: 'Verify resep: guard pengkajian, alergi, PRB → tagihan'
+      tags:
+      - pharmacy
+  /pharmacy/prescriptions/external:
+    post:
+      consumes:
+      - application/json
+      parameters:
+      - description: Active merchant UUID
+        in: header
+        name: X-Merchant-ID
+        required: true
+        type: string
+      - description: Resep luar
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/server.createPrescriptionRequest'
+      produces:
+      - application/json
+      responses:
+        "201":
+          description: Created
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Terima resep luar (external_in)
+      tags:
+      - pharmacy
+  /pharmacy/settings:
+    get:
+      parameters:
+      - description: Active merchant UUID
+        in: header
+        name: X-Merchant-ID
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+      security:
+      - BearerAuth: []
+      summary: Baca setting farmasi merchant (lazy create baris default)
+      tags:
+      - pharmacy
+    put:
+      consumes:
+      - application/json
+      parameters:
+      - description: Active merchant UUID
+        in: header
+        name: X-Merchant-ID
+        required: true
+        type: string
+      - description: Setting
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/server.pharmacySettingsPatch'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "409":
+          description: Conflict
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Ubah sebagian setting farmasi merchant (patch COALESCE + row_version)
+      tags:
+      - pharmacy
+  /pharmacy/templates:
+    get:
+      parameters:
+      - description: Active merchant UUID
+        in: header
+        name: X-Merchant-ID
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+      security:
+      - BearerAuth: []
+      summary: Template resep pribadi (owner_user_id = user aktif)
+      tags:
+      - pharmacy
+    post:
+      consumes:
+      - application/json
+      parameters:
+      - description: Active merchant UUID
+        in: header
+        name: X-Merchant-ID
+        required: true
+        type: string
+      - description: Template
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/server.templateRequest'
+      produces:
+      - application/json
+      responses:
+        "201":
+          description: Created
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Simpan blok resep sebagai template pribadi
+      tags:
+      - pharmacy
+  /pharmacy/templates/{id}:
+    delete:
+      parameters:
+      - description: Active merchant UUID
+        in: header
+        name: X-Merchant-ID
+        required: true
+        type: string
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Soft delete template resep (pemilik saja)
+      tags:
+      - pharmacy
   /physician-leaves:
     get:
       parameters:

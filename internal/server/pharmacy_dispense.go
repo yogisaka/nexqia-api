@@ -579,10 +579,6 @@ func ReturnPrescriptionHandler(c *gin.Context) {
 	}
 	rx := rowToPrescription(rxRow)
 	ctx := c.Request.Context()
-	if rx.Status != "dispensed" {
-		c.JSON(http.StatusConflict, gin.H{"error": "invalid status transition"})
-		return
-	}
 	var req returnRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
@@ -610,9 +606,15 @@ func ReturnPrescriptionHandler(c *gin.Context) {
 	// Guard kumulatif LINTAS request: Σ|qty dispensed| dari SEMUA move
 	// dispense (tanpa saringan reversal) membatasi total retur semua
 	// permintaan per item; retur bertahap diakumulasi dari move
-	// prescription_return (qty POSITIF).
-	for itemID := range returnedQty {
-		item := byItemID[itemID]
+	// prescription_return (qty POSITIF). Loop berjalan atas SEMUA item
+	// resep agar retur permintaan sebelumnya tetap dihitung untuk item
+	// yang tidak disentuh permintaan ini (keputusan returned vs partial).
+	// Guard berjalan SEBELUM cek status (basis spec:211 retur total →
+	// returned): kelebihan qty pada resep yang sudah returned tetap 409
+	// return qty exceeds dispensed, bukan invalid status transition.
+	cumulativeQty := make(map[string]float64, len(items))
+	for _, item := range items {
+		itemID := item.ItemID.String()
 		moves, errM := q.ListDispenseMovesByRef(ctx, sqlcgen.ListDispenseMovesByRefParams{
 			RefID: rx.ID, ItemID: item.ItemID,
 		})
@@ -639,6 +641,13 @@ func ReturnPrescriptionHandler(c *gin.Context) {
 			c.JSON(http.StatusConflict, gin.H{"error": "return qty exceeds dispensed"})
 			return
 		}
+		// Kumulatif lintas request: retur sebelumnya ikut dihitung untuk
+		// keputusan "returned" vs partial di akhir handler.
+		cumulativeQty[itemID] = returnedQty[itemID] + returnedSoFar
+	}
+	if rx.Status != "dispensed" {
+		c.JSON(http.StatusConflict, gin.H{"error": "invalid status transition"})
+		return
 	}
 
 	// Tagihan: akun finalized → 409; masih open → void charge aktif resep.
@@ -736,10 +745,17 @@ func ReturnPrescriptionHandler(c *gin.Context) {
 			if take > remaining {
 				take = remaining
 			}
-			supplier, errS := balanceSupplierAtSlot(ctx, TxFromContext(c), rx.MerchantID, rx.ApotekLocationID, mv.LotID, mv.Source, backStatus)
-			if errS != nil {
-				respondInternalError(c, errS)
-				return
+			// Dimensi supplier hanya terkunci untuk lot consignment (pola
+			// stock_out); lot purchase → supplier NULL agar constraint
+			// chk_stock_balance_supplier tidak menolak retur.
+			var supplier pgtype.UUID
+			if mv.Source == "consignment" {
+				sup, errS := balanceSupplierAtSlot(ctx, TxFromContext(c), rx.MerchantID, rx.ApotekLocationID, mv.LotID, mv.Source, backStatus)
+				if errS != nil {
+					respondInternalError(c, errS)
+					return
+				}
+				supplier = sup
 			}
 			if _, err := applyStockMove(ctx, q, rx.MerchantID, rx.CompanyID, userID, stockMoveInput{
 				Key: stockKey{
@@ -773,11 +789,22 @@ func ReturnPrescriptionHandler(c *gin.Context) {
 		})
 	}
 
-	// Retur seluruh item → returned; sebagian → tetap dispensed.
-	full := len(returnedQty) == len(items)
+	// Retur seluruh item (kumulatif lintas request) → returned; sebagian →
+	// tetap dispensed. Status penuh murni dari cek kumulatif per item resep
+	// (basis spec:211, AC-21) — permintaan retur tidak wajib menyentuh
+	// semua item sekaligus. Flag `partial` milik PERMINTAAN ini (semantik
+	// HEAD): true bila permintaan tidak menutup seluruh item + qty penuh.
+	full := true
 	for _, it := range items {
-		if returnedQty[it.ItemID.String()] < milliFloat(it.Quantity) {
+		if cumulativeQty[it.ItemID.String()] < milliFloat(it.Quantity) {
 			full = false
+			break
+		}
+	}
+	fullReq := len(returnedQty) == len(items)
+	for _, ri := range req.Items {
+		if ri.Qty < milliFloat(byItemID[ri.ItemID].Quantity) {
+			fullReq = false
 			break
 		}
 	}
@@ -799,12 +826,12 @@ func ReturnPrescriptionHandler(c *gin.Context) {
 	}
 	if err := insertPrescriptionEvent(ctx, q, companyID, rx.ID, userID, "returned",
 		mustJSON(map[string]any{
-			"alasan": req.Alasan, "items": returned, "partial": !full,
+			"alasan": req.Alasan, "items": returned, "partial": !fullReq,
 		})); err != nil {
 		respondInternalError(c, err)
 		return
 	}
-	data := gin.H{"returned": returned, "partial": !full, "alasan": req.Alasan}
+	data := gin.H{"returned": returned, "partial": !fullReq, "alasan": req.Alasan}
 	if updated != nil {
 		data["prescription"] = prescriptionJSON(*updated)
 	} else {

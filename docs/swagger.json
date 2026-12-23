@@ -23514,6 +23514,1269 @@
                 }
             }
         },
+        "/pharmacy/interventions": {
+            "get": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "pharmacy"
+                ],
+                "summary": "Laporan intervensi farmasi (total, jenis, waktu tunggu, eskalasi)",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Active merchant UUID",
+                        "name": "X-Merchant-ID",
+                        "in": "header",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "YYYY-MM-DD (zona merchant, inklusif)",
+                        "name": "from",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "YYYY-MM-DD (zona merchant, inklusif)",
+                        "name": "to",
+                        "in": "query"
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/server.apiResponse"
+                        }
+                    }
+                }
+            }
+        },
+        "/pharmacy/prescriptions": {
+            "get": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "pharmacy"
+                ],
+                "summary": "Worklist farmasi (filter status/q/cito/admission/arsip narkotika)",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Active merchant UUID",
+                        "name": "X-Merchant-ID",
+                        "in": "header",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/server.apiResponse"
+                        }
+                    }
+                }
+            },
+            "post": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "pharmacy"
+                ],
+                "summary": "Order resep farmasi (CPPT tab Resep / resep keluar)",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Active merchant UUID",
+                        "name": "X-Merchant-ID",
+                        "in": "header",
+                        "required": true
+                    },
+                    {
+                        "description": "Resep",
+                        "name": "request",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/server.createPrescriptionRequest"
+                        }
+                    }
+                ],
+                "responses": {
+                    "201": {
+                        "description": "Created",
+                        "schema": {
+                            "$ref": "#/definitions/server.apiResponse"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/server.apiErrorResponse"
+                        }
+                    }
+                }
+            }
+        },
+        "/pharmacy/prescriptions/external": {
+            "post": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "pharmacy"
+                ],
+                "summary": "Terima resep luar (external_in)",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Active merchant UUID",
+                        "name": "X-Merchant-ID",
+                        "in": "header",
+                        "required": true
+                    },
+                    {
+                        "description": "Resep luar",
+                        "name": "request",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/server.createPrescriptionRequest"
+                        }
+                    }
+                ],
+                "responses": {
+                    "201": {
+                        "description": "Created",
+                        "schema": {
+                            "$ref": "#/definitions/server.apiResponse"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/server.apiErrorResponse"
+                        }
+                    }
+                }
+            }
+        },
+        "/pharmacy/prescriptions/{id}": {
+            "get": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "pharmacy"
+                ],
+                "summary": "Detail gabungan resep (header + items + reviews + events + warnings + release)",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Active merchant UUID",
+                        "name": "X-Merchant-ID",
+                        "in": "header",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/server.apiResponse"
+                        }
+                    },
+                    "404": {
+                        "description": "Not Found",
+                        "schema": {
+                            "$ref": "#/definitions/server.apiErrorResponse"
+                        }
+                    }
+                }
+            }
+        },
+        "/pharmacy/prescriptions/{id}/cancel": {
+            "post": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "pharmacy"
+                ],
+                "summary": "Batal resep (pasien memilih / dokter menghentikan terapi)",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Active merchant UUID",
+                        "name": "X-Merchant-ID",
+                        "in": "header",
+                        "required": true
+                    },
+                    {
+                        "description": "Pembatalan",
+                        "name": "request",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/server.cancelPayload"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/server.apiResponse"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/server.apiErrorResponse"
+                        }
+                    }
+                }
+            }
+        },
+        "/pharmacy/prescriptions/{id}/copy": {
+            "post": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "pharmacy"
+                ],
+                "summary": "Terbitkan salinan resep (det/nedet per item, tanpa stok/tagihan)",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Active merchant UUID",
+                        "name": "X-Merchant-ID",
+                        "in": "header",
+                        "required": true
+                    },
+                    {
+                        "description": "Salinan",
+                        "name": "request",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/server.copyRequest"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/server.apiResponse"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/server.apiErrorResponse"
+                        }
+                    },
+                    "409": {
+                        "description": "Conflict",
+                        "schema": {
+                            "$ref": "#/definitions/server.apiErrorResponse"
+                        }
+                    }
+                }
+            }
+        },
+        "/pharmacy/prescriptions/{id}/dispense": {
+            "post": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "pharmacy"
+                ],
+                "summary": "Penyerahan obat: guard lunas, SIPA, identitas pengambil, edukasi, FEFO",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Active merchant UUID",
+                        "name": "X-Merchant-ID",
+                        "in": "header",
+                        "required": true
+                    },
+                    {
+                        "description": "Penyerahan",
+                        "name": "request",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/server.dispenseRequest"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/server.apiResponse"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/server.apiErrorResponse"
+                        }
+                    },
+                    "404": {
+                        "description": "Not Found",
+                        "schema": {
+                            "$ref": "#/definitions/server.apiErrorResponse"
+                        }
+                    },
+                    "409": {
+                        "description": "Conflict",
+                        "schema": {
+                            "$ref": "#/definitions/server.apiErrorResponse"
+                        }
+                    }
+                }
+            }
+        },
+        "/pharmacy/prescriptions/{id}/double-check": {
+            "post": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "pharmacy"
+                ],
+                "summary": "Periksa akhir: cek ganda high-alert/LASA + guard ED lot FEFO",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Active merchant UUID",
+                        "name": "X-Merchant-ID",
+                        "in": "header",
+                        "required": true
+                    },
+                    {
+                        "description": "Periksa akhir",
+                        "name": "request",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/server.doubleCheckRequest"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/server.apiResponse"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/server.apiErrorResponse"
+                        }
+                    },
+                    "409": {
+                        "description": "Conflict",
+                        "schema": {
+                            "$ref": "#/definitions/server.apiErrorResponse"
+                        }
+                    }
+                }
+            }
+        },
+        "/pharmacy/prescriptions/{id}/escalate": {
+            "post": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "pharmacy"
+                ],
+                "summary": "Catat eskalasi resep on_hold (payload tingkat; pengingat read-derived)",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Active merchant UUID",
+                        "name": "X-Merchant-ID",
+                        "in": "header",
+                        "required": true
+                    },
+                    {
+                        "description": "Tingkat eskalasi",
+                        "name": "request",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/server.escalatePayload"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/server.apiResponse"
+                        }
+                    },
+                    "409": {
+                        "description": "Conflict",
+                        "schema": {
+                            "$ref": "#/definitions/server.apiErrorResponse"
+                        }
+                    }
+                }
+            }
+        },
+        "/pharmacy/prescriptions/{id}/hold": {
+            "post": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "pharmacy"
+                ],
+                "summary": "Tahan resep (on_hold, charge belum dibuat, SLA eskalasi merchant)",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Active merchant UUID",
+                        "name": "X-Merchant-ID",
+                        "in": "header",
+                        "required": true
+                    },
+                    {
+                        "description": "Alasan",
+                        "name": "request",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/server.holdPayload"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/server.apiResponse"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/server.apiErrorResponse"
+                        }
+                    }
+                }
+            }
+        },
+        "/pharmacy/prescriptions/{id}/iterate": {
+            "post": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "pharmacy"
+                ],
+                "summary": "Iterasi resep → resep baru pada kunjungan aktif pasien",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Active merchant UUID",
+                        "name": "X-Merchant-ID",
+                        "in": "header",
+                        "required": true
+                    },
+                    {
+                        "description": "Kunjungan target",
+                        "name": "request",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/server.iteratePrescriptionRequest"
+                        }
+                    }
+                ],
+                "responses": {
+                    "201": {
+                        "description": "Created",
+                        "schema": {
+                            "$ref": "#/definitions/server.apiResponse"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/server.apiErrorResponse"
+                        }
+                    }
+                }
+            }
+        },
+        "/pharmacy/prescriptions/{id}/phone-cosign": {
+            "post": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "pharmacy"
+                ],
+                "summary": "Co-sign apoteker atas persetujuan telepon (bukti wajib lengkap)",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Active merchant UUID",
+                        "name": "X-Merchant-ID",
+                        "in": "header",
+                        "required": true
+                    },
+                    {
+                        "description": "Co-sign",
+                        "name": "request",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/server.phoneCosignPayload"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/server.apiResponse"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/server.apiErrorResponse"
+                        }
+                    }
+                }
+            }
+        },
+        "/pharmacy/prescriptions/{id}/prepare": {
+            "post": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "pharmacy"
+                ],
+                "summary": "Penyiapan resep: catatan peracikan racikan + guard no-crush",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Active merchant UUID",
+                        "name": "X-Merchant-ID",
+                        "in": "header",
+                        "required": true
+                    },
+                    {
+                        "description": "Penyiapan",
+                        "name": "request",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/server.prepareRequest"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/server.apiResponse"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/server.apiErrorResponse"
+                        }
+                    },
+                    "409": {
+                        "description": "Conflict",
+                        "schema": {
+                            "$ref": "#/definitions/server.apiErrorResponse"
+                        }
+                    }
+                }
+            }
+        },
+        "/pharmacy/prescriptions/{id}/release-hold": {
+            "post": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "pharmacy"
+                ],
+                "summary": "Lepas tahan resep (on_hold → ordered)",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Active merchant UUID",
+                        "name": "X-Merchant-ID",
+                        "in": "header",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/server.apiResponse"
+                        }
+                    },
+                    "409": {
+                        "description": "Conflict",
+                        "schema": {
+                            "$ref": "#/definitions/server.apiErrorResponse"
+                        }
+                    }
+                }
+            }
+        },
+        "/pharmacy/prescriptions/{id}/return": {
+            "post": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "pharmacy"
+                ],
+                "summary": "Retur obat ke stok (lot sama via reversal dispense) + void charge",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Active merchant UUID",
+                        "name": "X-Merchant-ID",
+                        "in": "header",
+                        "required": true
+                    },
+                    {
+                        "description": "Retur",
+                        "name": "request",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/server.returnRequest"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/server.apiResponse"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/server.apiErrorResponse"
+                        }
+                    },
+                    "409": {
+                        "description": "Conflict",
+                        "schema": {
+                            "$ref": "#/definitions/server.apiErrorResponse"
+                        }
+                    }
+                }
+            }
+        },
+        "/pharmacy/prescriptions/{id}/review": {
+            "post": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "pharmacy"
+                ],
+                "summary": "Upsert batch hasil pengkajian resep (Permenkes 72/2016)",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Active merchant UUID",
+                        "name": "X-Merchant-ID",
+                        "in": "header",
+                        "required": true
+                    },
+                    {
+                        "description": "Hasil pengkajian",
+                        "name": "request",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/server.prescriptionReviewRequest"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/server.apiResponse"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/server.apiErrorResponse"
+                        }
+                    }
+                }
+            }
+        },
+        "/pharmacy/prescriptions/{id}/revision-decision": {
+            "post": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "pharmacy"
+                ],
+                "summary": "Keputusan dokter atas usulan revision (approve/reject/koreksi manual)",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Active merchant UUID",
+                        "name": "X-Merchant-ID",
+                        "in": "header",
+                        "required": true
+                    },
+                    {
+                        "description": "Keputusan",
+                        "name": "request",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/server.revisionDecisionPayload"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/server.apiResponse"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/server.apiErrorResponse"
+                        }
+                    }
+                }
+            }
+        },
+        "/pharmacy/prescriptions/{id}/revision-request": {
+            "post": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "pharmacy"
+                ],
+                "summary": "Usulan perbaikan resep per baris (Tingkat 1 tangga penyelesaian)",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Active merchant UUID",
+                        "name": "X-Merchant-ID",
+                        "in": "header",
+                        "required": true
+                    },
+                    {
+                        "description": "Usulan",
+                        "name": "request",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/server.revisionRequestPayload"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/server.apiResponse"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/server.apiErrorResponse"
+                        }
+                    }
+                }
+            }
+        },
+        "/pharmacy/prescriptions/{id}/takeover": {
+            "post": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "pharmacy"
+                ],
+                "summary": "Dokter lain mengambil alih penulisan resep (SIP valid)",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Active merchant UUID",
+                        "name": "X-Merchant-ID",
+                        "in": "header",
+                        "required": true
+                    },
+                    {
+                        "description": "Penulis baru",
+                        "name": "request",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/server.takeoverPayload"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/server.apiResponse"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/server.apiErrorResponse"
+                        }
+                    }
+                }
+            }
+        },
+        "/pharmacy/prescriptions/{id}/verify": {
+            "post": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "pharmacy"
+                ],
+                "summary": "Verify resep: guard pengkajian, alergi, PRB → tagihan",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Active merchant UUID",
+                        "name": "X-Merchant-ID",
+                        "in": "header",
+                        "required": true
+                    },
+                    {
+                        "description": "Verify",
+                        "name": "request",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/server.verifyPrescriptionRequest"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/server.apiResponse"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/server.apiErrorResponse"
+                        }
+                    }
+                }
+            }
+        },
+        "/pharmacy/settings": {
+            "get": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "pharmacy"
+                ],
+                "summary": "Baca setting farmasi merchant (lazy create baris default)",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Active merchant UUID",
+                        "name": "X-Merchant-ID",
+                        "in": "header",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/server.apiResponse"
+                        }
+                    }
+                }
+            },
+            "put": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "pharmacy"
+                ],
+                "summary": "Ubah sebagian setting farmasi merchant (patch COALESCE + row_version)",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Active merchant UUID",
+                        "name": "X-Merchant-ID",
+                        "in": "header",
+                        "required": true
+                    },
+                    {
+                        "description": "Setting",
+                        "name": "request",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/server.pharmacySettingsPatch"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/server.apiResponse"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/server.apiErrorResponse"
+                        }
+                    },
+                    "409": {
+                        "description": "Conflict",
+                        "schema": {
+                            "$ref": "#/definitions/server.apiErrorResponse"
+                        }
+                    }
+                }
+            }
+        },
+        "/pharmacy/templates": {
+            "get": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "pharmacy"
+                ],
+                "summary": "Template resep pribadi (owner_user_id = user aktif)",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Active merchant UUID",
+                        "name": "X-Merchant-ID",
+                        "in": "header",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/server.apiResponse"
+                        }
+                    }
+                }
+            },
+            "post": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "pharmacy"
+                ],
+                "summary": "Simpan blok resep sebagai template pribadi",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Active merchant UUID",
+                        "name": "X-Merchant-ID",
+                        "in": "header",
+                        "required": true
+                    },
+                    {
+                        "description": "Template",
+                        "name": "request",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/server.templateRequest"
+                        }
+                    }
+                ],
+                "responses": {
+                    "201": {
+                        "description": "Created",
+                        "schema": {
+                            "$ref": "#/definitions/server.apiResponse"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/server.apiErrorResponse"
+                        }
+                    }
+                }
+            }
+        },
+        "/pharmacy/templates/{id}": {
+            "delete": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "tags": [
+                    "pharmacy"
+                ],
+                "summary": "Soft delete template resep (pemilik saja)",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Active merchant UUID",
+                        "name": "X-Merchant-ID",
+                        "in": "header",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/server.apiResponse"
+                        }
+                    },
+                    "404": {
+                        "description": "Not Found",
+                        "schema": {
+                            "$ref": "#/definitions/server.apiErrorResponse"
+                        }
+                    }
+                }
+            }
+        },
         "/physician-leaves": {
             "get": {
                 "security": [
@@ -31617,6 +32880,27 @@
                 }
             }
         },
+        "server.cancelPayload": {
+            "type": "object",
+            "required": [
+                "cancel_actor"
+            ],
+            "properties": {
+                "cancel_actor": {
+                    "type": "string",
+                    "enum": [
+                        "patient",
+                        "physician"
+                    ]
+                },
+                "reason": {
+                    "type": "string"
+                },
+                "replacement_prescription_id": {
+                    "type": "string"
+                }
+            }
+        },
         "server.cancelPurchaseOrderRequest": {
             "type": "object",
             "required": [
@@ -31835,6 +33119,32 @@
                 "supplier_id": {
                     "description": "The PO's supplier — purchase_request carries none and\npurchase_order.supplier_id is NOT NULL (KEPUTUSAN, spec §4.2 #1).",
                     "type": "string"
+                }
+            }
+        },
+        "server.copyRequest": {
+            "type": "object",
+            "required": [
+                "items"
+            ],
+            "properties": {
+                "items": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                        "type": "object",
+                        "required": [
+                            "item_id"
+                        ],
+                        "properties": {
+                            "det": {
+                                "type": "boolean"
+                            },
+                            "item_id": {
+                                "type": "string"
+                            }
+                        }
+                    }
                 }
             }
         },
@@ -32981,6 +34291,72 @@
                 }
             }
         },
+        "server.createPrescriptionRequest": {
+            "type": "object",
+            "required": [
+                "admission_id",
+                "apotek_location_id",
+                "blocks"
+            ],
+            "properties": {
+                "admission_id": {
+                    "type": "string"
+                },
+                "apotek_location_id": {
+                    "type": "string"
+                },
+                "blocks": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                        "$ref": "#/definitions/server.rxBlockPayload"
+                    }
+                },
+                "external_rx_date": {
+                    "type": "string"
+                },
+                "external_scan_media_id": {
+                    "description": "external_in only:",
+                    "type": "string"
+                },
+                "is_chronic": {
+                    "type": "boolean"
+                },
+                "is_cito": {
+                    "type": "boolean"
+                },
+                "is_discharge_med": {
+                    "type": "boolean"
+                },
+                "is_external": {
+                    "type": "boolean"
+                },
+                "is_prb": {
+                    "type": "boolean"
+                },
+                "iter_quota": {
+                    "type": "integer"
+                },
+                "iter_requested": {
+                    "type": "boolean"
+                },
+                "origin": {
+                    "$ref": "#/definitions/server.rxExternalOrigin"
+                },
+                "patient_weight_kg": {
+                    "type": "number"
+                },
+                "pharmacy_note": {
+                    "type": "string"
+                },
+                "prescriber": {
+                    "$ref": "#/definitions/server.rxExternalPrescriber"
+                },
+                "prescriber_user_id": {
+                    "type": "string"
+                }
+            }
+        },
         "server.createPriceListRequest": {
             "type": "object",
             "required": [
@@ -33298,6 +34674,17 @@
                 }
             }
         },
+        "server.dispenseRequest": {
+            "type": "object",
+            "properties": {
+                "education_note": {
+                    "type": "string"
+                },
+                "taker": {
+                    "$ref": "#/definitions/server.takerIdentity"
+                }
+            }
+        },
         "server.displayBoardInput": {
             "type": "object",
             "required": [
@@ -33338,6 +34725,36 @@
                     }
                 },
                 "voice": {
+                    "type": "string"
+                }
+            }
+        },
+        "server.doubleCheckRequest": {
+            "type": "object",
+            "properties": {
+                "overrides": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "required": [
+                            "alasan",
+                            "item_id",
+                            "override_lot_id"
+                        ],
+                        "properties": {
+                            "alasan": {
+                                "type": "string"
+                            },
+                            "item_id": {
+                                "type": "string"
+                            },
+                            "override_lot_id": {
+                                "type": "string"
+                            }
+                        }
+                    }
+                },
+                "second_checker_user_id": {
                     "type": "string"
                 }
             }
@@ -33463,6 +34880,14 @@
                 }
             }
         },
+        "server.escalatePayload": {
+            "type": "object",
+            "properties": {
+                "level": {
+                    "type": "string"
+                }
+            }
+        },
         "server.fridgeRequest": {
             "type": "object",
             "required": [
@@ -33568,6 +34993,17 @@
                 }
             }
         },
+        "server.holdPayload": {
+            "type": "object",
+            "required": [
+                "reason"
+            ],
+            "properties": {
+                "reason": {
+                    "type": "string"
+                }
+            }
+        },
         "server.impersonateRequest": {
             "type": "object",
             "required": [
@@ -33625,6 +35061,28 @@
         "server.interMerchantTransferRequest": {
             "type": "object"
         },
+        "server.itemChangePayload": {
+            "type": "object",
+            "required": [
+                "baru",
+                "field",
+                "item_id"
+            ],
+            "properties": {
+                "baru": {
+                    "type": "string"
+                },
+                "field": {
+                    "type": "string"
+                },
+                "item_id": {
+                    "type": "string"
+                },
+                "lama": {
+                    "type": "string"
+                }
+            }
+        },
         "server.itemIngredientInput": {
             "type": "object",
             "properties": {
@@ -33644,6 +35102,17 @@
                     "type": "string"
                 },
                 "strength_unit": {
+                    "type": "string"
+                }
+            }
+        },
+        "server.iteratePrescriptionRequest": {
+            "type": "object",
+            "required": [
+                "admission_id"
+            ],
+            "properties": {
+                "admission_id": {
                     "type": "string"
                 }
             }
@@ -34199,6 +35668,59 @@
                 }
             }
         },
+        "server.pharmacySettingsPatch": {
+            "type": "object",
+            "required": [
+                "row_version"
+            ],
+            "properties": {
+                "allow_external_narcotic": {
+                    "type": "boolean"
+                },
+                "external_rx_max_age_days": {
+                    "type": "integer"
+                },
+                "handover_mode": {
+                    "type": "string"
+                },
+                "hold_sla_minutes": {
+                    "type": "integer"
+                },
+                "release_policy": {
+                    "type": "string"
+                },
+                "row_version": {
+                    "type": "integer"
+                }
+            }
+        },
+        "server.phoneCosignPayload": {
+            "type": "object",
+            "required": [
+                "changes"
+            ],
+            "properties": {
+                "alasan_beda": {
+                    "type": "string"
+                },
+                "changes": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                        "$ref": "#/definitions/server.itemChangePayload"
+                    }
+                },
+                "doctor_name": {
+                    "type": "string"
+                },
+                "phone": {
+                    "type": "string"
+                },
+                "waktu": {
+                    "type": "string"
+                }
+            }
+        },
         "server.pinDisableRequest": {
             "type": "object",
             "required": [
@@ -34355,6 +35877,121 @@
                 },
                 "secret": {
                     "type": "string"
+                }
+            }
+        },
+        "server.prepareBahan": {
+            "type": "object",
+            "required": [
+                "item_id",
+                "qty_taken"
+            ],
+            "properties": {
+                "item_id": {
+                    "type": "string"
+                },
+                "qty_taken": {
+                    "type": "number"
+                }
+            }
+        },
+        "server.prepareBlock": {
+            "type": "object",
+            "required": [
+                "block_no"
+            ],
+            "properties": {
+                "block_no": {
+                    "type": "integer",
+                    "minimum": 1
+                },
+                "compounding": {
+                    "$ref": "#/definitions/server.prepareCompounding"
+                }
+            }
+        },
+        "server.prepareCompounding": {
+            "type": "object",
+            "properties": {
+                "bahan": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/server.prepareBahan"
+                    }
+                },
+                "perhitungan": {
+                    "type": "string"
+                },
+                "preparer_user_id": {
+                    "type": "string"
+                }
+            }
+        },
+        "server.prepareRequest": {
+            "type": "object",
+            "required": [
+                "blocks"
+            ],
+            "properties": {
+                "blocks": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                        "$ref": "#/definitions/server.prepareBlock"
+                    }
+                },
+                "no_crush_override": {
+                    "type": "object",
+                    "properties": {
+                        "reason": {
+                            "type": "string"
+                        }
+                    }
+                }
+            }
+        },
+        "server.prescriptionReviewItem": {
+            "type": "object",
+            "required": [
+                "group_name",
+                "item_key",
+                "result"
+            ],
+            "properties": {
+                "group_name": {
+                    "type": "string"
+                },
+                "item_key": {
+                    "type": "string"
+                },
+                "note": {
+                    "type": "string"
+                },
+                "resolved": {
+                    "type": "boolean"
+                },
+                "result": {
+                    "type": "string",
+                    "enum": [
+                        "pending",
+                        "sesuai",
+                        "bermasalah"
+                    ]
+                }
+            }
+        },
+        "server.prescriptionReviewRequest": {
+            "type": "object",
+            "required": [
+                "reviews"
+            ],
+            "properties": {
+                "reviews": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                        "$ref": "#/definitions/server.prescriptionReviewItem"
+                    }
                 }
             }
         },
@@ -35019,6 +36656,104 @@
                 }
             }
         },
+        "server.returnItem": {
+            "type": "object",
+            "required": [
+                "condition",
+                "item_id",
+                "qty"
+            ],
+            "properties": {
+                "condition": {
+                    "type": "string",
+                    "enum": [
+                        "layak",
+                        "karantina"
+                    ]
+                },
+                "item_id": {
+                    "type": "string"
+                },
+                "qty": {
+                    "type": "number"
+                }
+            }
+        },
+        "server.returnRequest": {
+            "type": "object",
+            "required": [
+                "alasan",
+                "items"
+            ],
+            "properties": {
+                "alasan": {
+                    "type": "string"
+                },
+                "items": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                        "$ref": "#/definitions/server.returnItem"
+                    }
+                }
+            }
+        },
+        "server.revisionDecisionPayload": {
+            "type": "object",
+            "required": [
+                "decision"
+            ],
+            "properties": {
+                "decision": {
+                    "type": "string",
+                    "enum": [
+                        "approve",
+                        "reject",
+                        "manual"
+                    ]
+                },
+                "items": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/server.itemChangePayload"
+                    }
+                },
+                "reason": {
+                    "type": "string"
+                }
+            }
+        },
+        "server.revisionRequestPayload": {
+            "type": "object",
+            "required": [
+                "items"
+            ],
+            "properties": {
+                "items": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                        "type": "object",
+                        "required": [
+                            "alasan",
+                            "item_id",
+                            "usulan"
+                        ],
+                        "properties": {
+                            "alasan": {
+                                "type": "string"
+                            },
+                            "item_id": {
+                                "type": "string"
+                            },
+                            "usulan": {
+                                "type": "string"
+                            }
+                        }
+                    }
+                }
+            }
+        },
         "server.roleWidgetOverrideInput": {
             "type": "object",
             "properties": {
@@ -35027,6 +36762,112 @@
                 },
                 "visible": {
                     "type": "boolean"
+                }
+            }
+        },
+        "server.rxBlockPayload": {
+            "type": "object",
+            "required": [
+                "block_kind",
+                "block_no",
+                "items"
+            ],
+            "properties": {
+                "block_kind": {
+                    "type": "string",
+                    "enum": [
+                        "non_racikan",
+                        "racikan"
+                    ]
+                },
+                "block_no": {
+                    "type": "integer",
+                    "minimum": 1
+                },
+                "items": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                        "$ref": "#/definitions/server.rxItemPayload"
+                    }
+                },
+                "racikan_form": {
+                    "type": "string"
+                },
+                "racikan_name": {
+                    "type": "string"
+                },
+                "racikan_note": {
+                    "type": "string"
+                }
+            }
+        },
+        "server.rxExternalOrigin": {
+            "type": "object",
+            "properties": {
+                "address": {
+                    "type": "string"
+                },
+                "kind": {
+                    "type": "string"
+                },
+                "license_no": {
+                    "type": "string"
+                },
+                "name": {
+                    "type": "string"
+                }
+            }
+        },
+        "server.rxExternalPrescriber": {
+            "type": "object",
+            "properties": {
+                "address": {
+                    "type": "string"
+                },
+                "name": {
+                    "type": "string"
+                },
+                "phone": {
+                    "type": "string"
+                },
+                "sip": {
+                    "type": "string"
+                }
+            }
+        },
+        "server.rxItemPayload": {
+            "type": "object",
+            "required": [
+                "days",
+                "dose",
+                "frequency",
+                "item_id",
+                "quantity",
+                "route"
+            ],
+            "properties": {
+                "days": {
+                    "type": "integer",
+                    "minimum": 1
+                },
+                "dose": {
+                    "type": "string"
+                },
+                "frequency": {
+                    "type": "string"
+                },
+                "instruction": {
+                    "type": "string"
+                },
+                "item_id": {
+                    "type": "string"
+                },
+                "quantity": {
+                    "type": "number"
+                },
+                "route": {
+                    "type": "string"
                 }
             }
         },
@@ -35580,6 +37421,53 @@
             ],
             "properties": {
                 "role_id": {
+                    "type": "string"
+                }
+            }
+        },
+        "server.takeoverPayload": {
+            "type": "object",
+            "required": [
+                "prescriber_user_id"
+            ],
+            "properties": {
+                "prescriber_user_id": {
+                    "type": "string"
+                }
+            }
+        },
+        "server.takerIdentity": {
+            "type": "object",
+            "properties": {
+                "address": {
+                    "type": "string"
+                },
+                "name": {
+                    "type": "string"
+                },
+                "phone": {
+                    "type": "string"
+                }
+            }
+        },
+        "server.templateRequest": {
+            "type": "object",
+            "required": [
+                "blocks",
+                "name"
+            ],
+            "properties": {
+                "blocks": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                        "$ref": "#/definitions/server.rxBlockPayload"
+                    }
+                },
+                "name": {
+                    "type": "string"
+                },
+                "note": {
                     "type": "string"
                 }
             }
@@ -36441,6 +38329,22 @@
                     "type": "integer"
                 },
                 "start_time": {
+                    "type": "string"
+                }
+            }
+        },
+        "server.verifyPrescriptionRequest": {
+            "type": "object",
+            "properties": {
+                "allergy_block_override": {
+                    "type": "object",
+                    "properties": {
+                        "reason": {
+                            "type": "string"
+                        }
+                    }
+                },
+                "prb_media_id": {
                     "type": "string"
                 }
             }
