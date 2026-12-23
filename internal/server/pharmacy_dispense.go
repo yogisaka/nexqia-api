@@ -72,6 +72,11 @@ type takerIdentity struct {
 type dispenseRequest struct {
 	Taker         *takerIdentity `json:"taker"`
 	EducationNote string         `json:"education_note"`
+	// FEFO override lot (AC-11): lot lain beralasan — lot wajib milik salah
+	// satu item resep di lokasi apotek; salah lot → 400 override lot not
+	// allowed; override ≠ pilihan FEFO wajib beralasan.
+	OverrideLotID  *string `json:"override_lot_id"`
+	OverrideReason string  `json:"override_reason"`
 }
 
 type returnItem struct {
@@ -491,13 +496,61 @@ func DispensePrescriptionHandler(c *gin.Context) {
 		return
 	}
 
+	// FEFO override lot (AC-11): lot valid milik salah satu item resep →
+	// dipakai untuk item itu (menggantikan pilihan FEFO); lot tidak dikenal →
+	// 400 override lot not allowed; override ≠ pilihan FEFO wajib beralasan
+	// (400 override needs a reason — literal sama dengan ledger). Validasi
+	// berjalan SEBELUM penulisan stok; respons ≥400 rollback via RunRequestTx.
+	overrideLotID := pgtype.UUID{}
+	overrideItemID := pgtype.UUID{}
+	useOverride := false
+	if req.OverrideLotID != nil && strings.TrimSpace(*req.OverrideLotID) != "" {
+		id, okLot := parseUUID(strings.TrimSpace(*req.OverrideLotID))
+		if !okLot {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid override_lot_id"})
+			return
+		}
+		overrideLotID = id
+		reason := strings.TrimSpace(req.OverrideReason)
+		for _, item := range items {
+			lot, errF := fefoFirstLot(ctx, q, rx.MerchantID, rx.ApotekLocationID, item.ItemID, id, now.Time)
+			if errF != nil {
+				respondInternalError(c, errF)
+				return
+			}
+			if !lot.LotID.Valid || lot.LotID != id {
+				continue
+			}
+			overrideItemID = item.ItemID
+			fefo, errF := fefoFirstLot(ctx, q, rx.MerchantID, rx.ApotekLocationID, item.ItemID, pgtype.UUID{}, now.Time)
+			if errF != nil {
+				respondInternalError(c, errF)
+				return
+			}
+			useOverride = fefo.LotID != id
+			if useOverride && reason == "" {
+				c.JSON(http.StatusBadRequest, gin.H{"error": "override needs a reason"})
+				return
+			}
+			break
+		}
+		if !overrideItemID.Valid {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "override lot not allowed"})
+			return
+		}
+	}
+
 	// Stok keluar FEFO per item non-racikan & per komponen racikan — SATU
 	// ref dispense; gagal stok → 409 (rollback tx, status tetap ready).
 	lots := make([]gin.H, 0, len(items))
 	for _, item := range items {
+		ovLot, ovReason := pgtype.UUID{}, ""
+		if useOverride && item.ItemID == overrideItemID {
+			ovLot, ovReason = overrideLotID, strings.TrimSpace(req.OverrideReason)
+		}
 		parts, errIssue := issueStock(ctx, q, rx.MerchantID, rx.CompanyID, userID,
 			rx.ApotekLocationID, item.ItemID, item.Quantity, now.Time,
-			stockRef{RefType: "dispense", RefID: rx.ID}, pgtype.UUID{}, "")
+			stockRef{RefType: "dispense", RefID: rx.ID}, ovLot, ovReason)
 		if errIssue != nil {
 			if respondStockError(c, errIssue) {
 				return

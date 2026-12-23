@@ -640,6 +640,65 @@ func TestPharmacyDispense_EducationStock(t *testing.T) {
 	}
 }
 
+// ---- @AC-11 override lot FEFO beralasan ----
+
+// TestPharmacyDispense_OverrideLot @AC-11 — override lot dipakai menggantikan
+// pilihan FEFO; override ≠ FEFO tanpa alasan → 400 override needs a reason;
+// lot yang bukan milik item resep → 400 override lot not allowed; sukses →
+// move dispense keluar dari lot override, lot FEFO tidak tersentuh.
+func TestPharmacyDispense_OverrideLot(t *testing.T) {
+	e := phNewEnv(t, "ovr")
+	ctx := context.Background()
+	lotEarly := phSeedLot(t, ctx, e, e.bebas, time.Now().AddDate(0, 1, 0), "100")
+	lotLate := phSeedLot(t, ctx, e, e.bebas, time.Now().AddDate(1, 0, 0), "100")
+	lotKeras := phSeedLot(t, ctx, e, e.keras, time.Now().AddDate(1, 0, 0), "100")
+
+	adm := phAdmission(t, e, "ovr", e.phySip)
+	body := phOrderBody(adm, []map[string]any{phItem(e.bebas, 2)})
+	body["apotek_location_id"] = e.apotekID
+	status, out := phOrder(t, e, body)
+	rx := payMapData(t, status, out, http.StatusCreated)
+	rxID, _ := rx["id"].(string)
+	phToReady(t, e, rxID)
+
+	// Override lot FEFO-pilihan tanpa alasan → 400 override needs a reason.
+	status, out = phDispense(t, e, rxID, map[string]any{
+		"education_note":  "edukasi",
+		"override_lot_id": lotLate,
+	})
+	phWantError(t, status, out, http.StatusBadRequest, "override needs a reason")
+
+	// Lot milik item lain (bukan kandidat item resep) → 400 override lot not
+	// allowed, status tetap ready.
+	status, out = phDispense(t, e, rxID, map[string]any{
+		"education_note":  "edukasi",
+		"override_lot_id": lotKeras,
+		"override_reason": "ganti lot",
+	})
+	phWantError(t, status, out, http.StatusBadRequest, "override lot not allowed")
+	if got := phStatus(t, e, rxID); got != "ready" {
+		t.Fatalf("status setelah override lot not allowed = %s, want ready", got)
+	}
+
+	// Override lot lain beralasan → dispensed dari lot override.
+	status, out = phDispense(t, e, rxID, map[string]any{
+		"education_note":  "edukasi",
+		"override_lot_id": lotLate,
+		"override_reason": "ED lot FEFO terlalu dekat, pakai lot cadangan",
+	})
+	payMapData(t, status, out, http.StatusOK)
+	moves := phMoves(t, e, rxID, e.bebas, "dispense")
+	if len(moves) != 1 {
+		t.Fatalf("move dispense = %d, want 1: %v", len(moves), moves)
+	}
+	if absF(moves[0].Qty) != 2 || moves[0].LotID != lotLate {
+		t.Fatalf("move = %+v, want qty 2 dari lot override %s", moves[0], lotLate)
+	}
+	if qty, ok := phBalanceQty(t, e, e.bebas, lotEarly, "available"); !ok || qty != 100 {
+		t.Fatalf("saldo lot FEFO %s = %v/%v, want 100 (tidak tersentuh)", lotEarly[:8], ok, qty)
+	}
+}
+
 // ---- @AC-50 + @AC-10 tagihan: charge lines, pharmacy_fee, HET ----
 
 // TestPharmacyBilling_ChargeLines @AC-50 — verify → 1 charge per item +
