@@ -571,3 +571,23 @@ WHERE company_id = sqlc.arg('company_id')::uuid
   AND ref_id = sqlc.arg('ref_id')::uuid
   AND item_id = sqlc.arg('item_id')::uuid
 ORDER BY id;
+
+-- Pemilih kunjungan aktif farmasi (halaman resep luar): rajal berjalan
+-- (status 'registered') milik merchant, dicari nama/MRN via q opsional.
+-- Bacaan saja — izin endpoint tetap pharmacy.prescription.view.
+-- name: ListPharmacyActiveAdmissions :many
+SELECT a.id, a.person_id, a.admission_at, a.admission_type,
+       p.full_name AS patient_name, p.medical_record_no,
+       COALESCE(pay.name, '') AS payer_name
+FROM operations.admission a
+JOIN core.person p ON p.id = a.person_id
+LEFT JOIN core.payer pay ON pay.id = a.primary_payer_id
+WHERE a.merchant_id = sqlc.arg('merchant_id')::uuid
+  AND a.status = 'registered'
+  AND a.deleted_at IS NULL
+  AND a.admission_type = 'outpatient'
+  AND (sqlc.narg('q')::text IS NULL
+       OR p.full_name ILIKE '%' || sqlc.narg('q')::text || '%'
+       OR p.medical_record_no ILIKE '%' || sqlc.narg('q')::text || '%')
+ORDER BY a.admission_at DESC
+LIMIT sqlc.arg('row_limit')::integer OFFSET sqlc.arg('row_offset')::integer;

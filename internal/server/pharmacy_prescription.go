@@ -62,6 +62,7 @@ func RegisterPharmacyRoutes(rg *gin.RouterGroup) {
 	rg.POST("/pharmacy/prescriptions/:id/cancel", CancelPrescriptionHandler)
 	rg.POST("/pharmacy/prescriptions/:id/escalate", EscalatePrescriptionHandler)
 	rg.GET("/pharmacy/templates", ListPrescriptionTemplatesHandler)
+	rg.GET("/pharmacy/active-admissions", AccessLog("pharmacy", "list", "active-admissions"), ListPharmacyActiveAdmissionsHandler)
 	rg.POST("/pharmacy/templates", CreatePrescriptionTemplateHandler)
 	rg.DELETE("/pharmacy/templates/:id", DeletePrescriptionTemplateHandler)
 }
@@ -723,6 +724,58 @@ func CreateExternalPrescriptionHandler(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusCreated, gin.H{"data": prescriptionJSON(rx)})
+}
+
+// ---- pemilih kunjungan aktif (GET /pharmacy/active-admissions) ----
+
+// ListPharmacyActiveAdmissionsHandler godoc
+// @Summary Daftar kunjungan rajal aktif (pemilih resep luar farmasi)
+// @Description Kunjungan outpatient berstatus registered milik merchant,
+// @Description dicari nama pasien / no. RM lewat q opsional — dipakai halaman
+// @Description "Terima resep luar" yang diakses apoteker (izin
+// @Description pharmacy.prescription.view, bukan visit.manage).
+// @Tags pharmacy
+// @Produce json
+// @Security BearerAuth
+// @Param X-Merchant-ID header string true "Active merchant UUID"
+// @Param q query string false "Cari nama pasien / no. RM"
+// @Success 200 {object} apiResponse
+// @Router /pharmacy/active-admissions [get]
+func ListPharmacyActiveAdmissionsHandler(c *gin.Context) {
+	merchantID, ok := requireMerchantHeader(c)
+	if !ok {
+		return
+	}
+	if !RequirePermissionForMerchant(c, PermPharmacyPrescriptionView, merchantID) {
+		return
+	}
+	limit, offset := paginationParams(c)
+	var qText pgtype.Text
+	if raw := c.Query("q"); raw != "" {
+		qText = pgtype.Text{String: raw, Valid: true}
+	}
+	rows, err := sqlcgen.New(TxFromContext(c)).ListPharmacyActiveAdmissions(c.Request.Context(),
+		sqlcgen.ListPharmacyActiveAdmissionsParams{
+			MerchantID: merchantID, Q: qText,
+			RowLimit: limit, RowOffset: offset,
+		})
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	data := make([]gin.H, 0, len(rows))
+	for _, r := range rows {
+		data = append(data, gin.H{
+			"id":                r.ID,
+			"person_id":         r.PersonID,
+			"patient_name":      r.PatientName,
+			"medical_record_no": optTextStr(r.MedicalRecordNo),
+			"admission_at":      r.AdmissionAt,
+			"admission_type":    r.AdmissionType,
+			"payer_name":        r.PayerName,
+		})
+	}
+	c.JSON(http.StatusOK, gin.H{"data": data, "meta": gin.H{"limit": limit, "offset": offset}})
 }
 
 // ---- worklist (GET /pharmacy/prescriptions) ----
