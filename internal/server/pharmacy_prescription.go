@@ -51,6 +51,16 @@ func RegisterPharmacyRoutes(rg *gin.RouterGroup) {
 	rg.GET("/pharmacy/prescriptions", ListPrescriptionsHandler)
 	rg.GET("/pharmacy/prescriptions/:id", GetPrescriptionHandler)
 	rg.POST("/pharmacy/prescriptions/:id/iterate", IteratePrescriptionHandler)
+	rg.POST("/pharmacy/prescriptions/:id/review", ReviewPrescriptionHandler)
+	rg.POST("/pharmacy/prescriptions/:id/verify", VerifyPrescriptionHandler)
+	rg.POST("/pharmacy/prescriptions/:id/revision-request", RevisionRequestHandler)
+	rg.POST("/pharmacy/prescriptions/:id/revision-decision", RevisionDecisionHandler)
+	rg.POST("/pharmacy/prescriptions/:id/phone-cosign", PhoneCosignHandler)
+	rg.POST("/pharmacy/prescriptions/:id/takeover", TakeoverPrescriptionHandler)
+	rg.POST("/pharmacy/prescriptions/:id/hold", HoldPrescriptionHandler)
+	rg.POST("/pharmacy/prescriptions/:id/release-hold", ReleaseHoldPrescriptionHandler)
+	rg.POST("/pharmacy/prescriptions/:id/cancel", CancelPrescriptionHandler)
+	rg.POST("/pharmacy/prescriptions/:id/escalate", EscalatePrescriptionHandler)
 	rg.GET("/pharmacy/templates", ListPrescriptionTemplatesHandler)
 	rg.POST("/pharmacy/templates", CreatePrescriptionTemplateHandler)
 	rg.DELETE("/pharmacy/templates/:id", DeletePrescriptionTemplateHandler)
@@ -475,6 +485,13 @@ func CreatePrescriptionHandler(c *gin.Context) {
 		respondInternalError(c, err)
 		return
 	}
+	// Narkotika: SIP aktif penulis WAJIB — dicek SEBELUM guard incomplete
+	// (identity.incomplete() juga true bila Sip kosong, jadi urutan terbalik
+	// membuat guard ini tak terjangkau).
+	if containsNarcotic && (identity == nil || identity.Sip == "") {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "prescriber sip required"})
+		return
+	}
 	if identity == nil || identity.incomplete() {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "prescription incomplete"})
 		return
@@ -482,10 +499,6 @@ func CreatePrescriptionHandler(c *gin.Context) {
 	weight, weightOK := patientWeightKg(req.PatientWeightKg)
 	if !weightOK {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "prescription incomplete"})
-		return
-	}
-	if containsNarcotic && identity.Sip == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "prescriber sip required"})
 		return
 	}
 
@@ -757,6 +770,14 @@ func ListPrescriptionsHandler(c *gin.Context) {
 			}
 		}
 	}
+	// Tanpa filter status = status aktif saja (spec §R: NOT IN
+	// cancelled/returned) — cardinality NULL menghasilkan WHERE false.
+	if len(statuses) == 0 {
+		statuses = []string{
+			"ordered", "revision_requested", "on_hold", "verified", "prepared",
+			"ready", "blocked_c6", "dispensed", "external",
+		}
+	}
 	var dateFrom, dateTo pgtype.Timestamptz
 	if raw := c.Query("date"); raw != "" {
 		loc, err := merchantLocation(ctx, q, merchantID)
@@ -917,7 +938,9 @@ func ListPrescriptionsHandler(c *gin.Context) {
 				}
 				return x.waitingMin > y.waitingMin
 			}
-			if better(ai, bi) {
+			// better(x,y) bermakna "x lebih dulu" → tukar hanya bila b
+			// lebih dulu dari a (urutan CITO dulu, waiting desc).
+			if better(bi, ai) {
 				entries[j-1], entries[j] = bi, ai
 			} else {
 				break

@@ -607,6 +607,39 @@ func ReturnPrescriptionHandler(c *gin.Context) {
 		}
 		returnedQty[ri.ItemID] += ri.Qty
 	}
+	// Guard kumulatif LINTAS request: Σ|qty dispensed| dari SEMUA move
+	// dispense (tanpa saringan reversal) membatasi total retur semua
+	// permintaan per item; retur bertahap diakumulasi dari move
+	// prescription_return (qty POSITIF).
+	for itemID := range returnedQty {
+		item := byItemID[itemID]
+		moves, errM := q.ListDispenseMovesByRef(ctx, sqlcgen.ListDispenseMovesByRefParams{
+			RefID: rx.ID, ItemID: item.ItemID,
+		})
+		if errM != nil {
+			respondInternalError(c, errM)
+			return
+		}
+		dispensed := 0.0
+		for _, mv := range moves {
+			dispensed += milliFloat(negateNumeric(mv.Quantity))
+		}
+		retMoves, errR := q.ListReturnMovesByRef(ctx, sqlcgen.ListReturnMovesByRefParams{
+			CompanyID: rx.CompanyID, RefID: rx.ID, ItemID: item.ItemID,
+		})
+		if errR != nil {
+			respondInternalError(c, errR)
+			return
+		}
+		returnedSoFar := 0.0
+		for _, rm := range retMoves {
+			returnedSoFar += milliFloat(rm.Quantity)
+		}
+		if returnedQty[itemID]+returnedSoFar > dispensed {
+			c.JSON(http.StatusConflict, gin.H{"error": "return qty exceeds dispensed"})
+			return
+		}
+	}
 
 	// Tagihan: akun finalized → 409; masih open → void charge aktif resep.
 	acct, err := q.GetBillingAccountByAdmission(ctx, rx.AdmissionID)
@@ -663,17 +696,47 @@ func ReturnPrescriptionHandler(c *gin.Context) {
 			respondInternalError(c, errM)
 			return
 		}
+		// Kondisi retur menentukan status saldo stok kembali: layak →
+		// available, karantina → quarantine (tidak langsung terjual).
+		backStatus := "available"
+		if ri.Condition == "karantina" {
+			backStatus = "quarantine"
+		}
 		remaining := ri.Qty
+		// Sisa open per move dispense = |qty move| − Σ qty retur yang
+		// sudah mereversal move itu (retur bertahap lintas request).
+		retMoves, errR := q.ListReturnMovesByRef(ctx, sqlcgen.ListReturnMovesByRefParams{
+			CompanyID: rx.CompanyID, RefID: rx.ID, ItemID: item.ItemID,
+		})
+		if errR != nil {
+			respondInternalError(c, errR)
+			return
+		}
+		reversedByMove := make(map[string]float64, len(retMoves))
+		for _, rm := range retMoves {
+			reversedByMove[rm.ReversalOf.String()] += milliFloat(rm.Quantity)
+		}
+		totalOpen := 0.0
+		for _, mv := range moves {
+			totalOpen += milliFloat(negateNumeric(mv.Quantity)) - reversedByMove[mv.ID.String()]
+		}
+		if totalOpen < remaining {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "prescription incomplete"})
+			return
+		}
 		for _, mv := range moves {
 			if remaining <= 0 {
 				break
 			}
-			avail := milliFloat(negateNumeric(mv.Quantity))
-			take := avail
+			openMove := milliFloat(negateNumeric(mv.Quantity)) - reversedByMove[mv.ID.String()]
+			if openMove <= 0 {
+				continue
+			}
+			take := openMove
 			if take > remaining {
 				take = remaining
 			}
-			supplier, errS := balanceSupplierAtSlot(ctx, TxFromContext(c), rx.MerchantID, rx.ApotekLocationID, mv.LotID, mv.Source, "available")
+			supplier, errS := balanceSupplierAtSlot(ctx, TxFromContext(c), rx.MerchantID, rx.ApotekLocationID, mv.LotID, mv.Source, backStatus)
 			if errS != nil {
 				respondInternalError(c, errS)
 				return
@@ -681,7 +744,7 @@ func ReturnPrescriptionHandler(c *gin.Context) {
 			if _, err := applyStockMove(ctx, q, rx.MerchantID, rx.CompanyID, userID, stockMoveInput{
 				Key: stockKey{
 					LocationID: rx.ApotekLocationID, LotID: mv.LotID,
-					Source: mv.Source, Status: "available", SupplierID: supplier,
+					Source: mv.Source, Status: backStatus, SupplierID: supplier,
 				},
 				ItemID:     item.ItemID,
 				Qty:        floatToNumeric(take),

@@ -298,3 +298,276 @@ WHERE id = sqlc.arg('id')::uuid
   AND owner_user_id = sqlc.arg('owner_user_id')::uuid
   AND deleted_at IS NULL
 RETURNING *;
+
+-- ---- Task 2 (order + worklist + detail + resep luar + iterasi) ----
+
+-- Gerbang prescribable: item harus is_prescribable DAN aktif di formularium
+-- merchant (merchant_item deleted_at NULL, is_active) — 400 item not
+-- prescribable bila tidak ada baris.
+-- name: GetPrescribableMerchantItem :one
+SELECT mi.item_id,
+       i.name AS item_name, i.code AS item_code, i.drug_class,
+       i.dosage_form, i.min_fraction, i.is_high_alert, i.is_lasa,
+       u.code AS base_unit_code
+FROM inventory.merchant_item mi
+JOIN inventory.item i ON i.id = mi.item_id
+JOIN inventory.unit u ON u.id = i.base_unit_id
+WHERE mi.merchant_id = sqlc.arg('merchant_id')::uuid
+  AND mi.item_id = sqlc.arg('item_id')::uuid
+  AND mi.deleted_at IS NULL AND mi.is_active AND i.is_prescribable;
+
+-- Snapshot penulis resep: nama/SIP/alamat/telepon SAAT order (isi minimum).
+-- name: GetPrescriberIdentityByPhysician :one
+SELECT du.full_name, du.address, du.phone, ph.sip_number
+FROM core.physician ph
+JOIN core.person du ON du.id = ph.person_id
+WHERE ph.id = sqlc.arg('physician_id')::uuid;
+
+-- name: GetPrescriberIdentityByUser :one
+SELECT du.full_name, du.address, du.phone, ph.sip_number
+FROM core.app_user u
+JOIN core.person du ON du.id = u.person_id
+LEFT JOIN core.physician ph ON ph.person_id = u.person_id
+WHERE u.id = sqlc.arg('user_id')::uuid;
+
+-- Takeover (Tingkat 3): dokter lain HARUS physician aktif (is_active, belum
+-- dihapus) — query terpisah agar makna snapshot order (Task 2) tidak berubah.
+-- name: GetActivePhysicianIdentityByUser :one
+SELECT du.full_name, du.address, du.phone, ph.sip_number
+FROM core.app_user u
+JOIN core.person du ON du.id = u.person_id
+JOIN core.physician ph ON ph.person_id = u.person_id
+WHERE u.id = sqlc.arg('user_id')::uuid
+  AND ph.is_active AND ph.deleted_at IS NULL;
+
+-- Nomor harian RX-YYYYMMDD-0001: hitung setelah lockDailySequence rx:<merchantID>.
+-- name: CountPrescriptionsByMerchantSince :one
+SELECT count(*) FROM pharmacy.prescription
+WHERE merchant_id = sqlc.arg('merchant_id')::uuid
+  AND created_at >= sqlc.arg('since')::timestamptz;
+
+-- Worklist farmasi: filter status multi / rentang tanggal zona merchant / q /
+-- cito / admission_id / arsip narkotika. SQL urut FIFO (created_at ASC) —
+-- re-sort problem_flag DESC, is_cito DESC, waiting_minutes DESC dilakukan
+-- handler. Flag list (item_count/has_compounded/problem_flag) subquery agar
+-- tidak N+1 di handler.
+-- name: ListPrescriptionWorklist :many
+SELECT p.*,
+       pat.full_name AS patient_name,
+       pat.medical_record_no AS patient_mrn,
+       du.full_name AS prescriber_name,
+       (SELECT COUNT(*) FROM pharmacy.prescription_item pi
+         WHERE pi.prescription_id = p.id)::integer AS item_count,
+       EXISTS (SELECT 1 FROM pharmacy.prescription_item pi
+                WHERE pi.prescription_id = p.id AND pi.block_kind = 'racikan') AS has_compounded,
+       EXISTS (SELECT 1 FROM pharmacy.prescription_review pr
+                WHERE pr.prescription_id = p.id AND pr.result = 'bermasalah'
+                  AND pr.resolved IS NOT TRUE) AS problem_flag
+FROM pharmacy.prescription p
+JOIN operations.admission a ON a.id = p.admission_id
+JOIN core.person pat ON pat.id = a.person_id
+LEFT JOIN core.app_user u ON u.id = p.prescriber_user_id
+LEFT JOIN core.person du ON du.id = u.person_id
+WHERE p.merchant_id = sqlc.arg('merchant_id')::uuid
+  AND (cardinality(sqlc.arg('statuses')::text[]) = 0
+       OR p.status = ANY(sqlc.arg('statuses')::text[]))
+  AND (sqlc.narg('date_from')::timestamptz IS NULL OR p.created_at >= sqlc.narg('date_from')::timestamptz)
+  AND (sqlc.narg('date_to')::timestamptz IS NULL OR p.created_at < sqlc.narg('date_to')::timestamptz)
+  AND (sqlc.narg('q')::text IS NULL
+       OR p.prescription_no ILIKE '%' || sqlc.narg('q')::text || '%'
+       OR pat.full_name ILIKE '%' || sqlc.narg('q')::text || '%')
+  AND (sqlc.narg('cito')::boolean IS NULL OR p.is_cito = sqlc.narg('cito')::boolean)
+  AND (sqlc.narg('admission_id')::uuid IS NULL OR p.admission_id = sqlc.narg('admission_id')::uuid)
+  AND (NOT sqlc.arg('narcotic_archive')::boolean OR p.contains_narcotic)
+ORDER BY p.created_at ASC, p.id
+LIMIT sqlc.arg('row_limit')::integer OFFSET sqlc.arg('row_offset')::integer;
+
+-- name: CountPrescriptionWorklist :one
+SELECT COUNT(*)
+FROM pharmacy.prescription p
+JOIN operations.admission a ON a.id = p.admission_id
+JOIN core.person pat ON pat.id = a.person_id
+WHERE p.merchant_id = sqlc.arg('merchant_id')::uuid
+  AND (cardinality(sqlc.arg('statuses')::text[]) = 0
+       OR p.status = ANY(sqlc.arg('statuses')::text[]))
+  AND (sqlc.narg('date_from')::timestamptz IS NULL OR p.created_at >= sqlc.narg('date_from')::timestamptz)
+  AND (sqlc.narg('date_to')::timestamptz IS NULL OR p.created_at < sqlc.narg('date_to')::timestamptz)
+  AND (sqlc.narg('q')::text IS NULL
+       OR p.prescription_no ILIKE '%' || sqlc.narg('q')::text || '%'
+       OR pat.full_name ILIKE '%' || sqlc.narg('q')::text || '%')
+  AND (sqlc.narg('cito')::boolean IS NULL OR p.is_cito = sqlc.narg('cito')::boolean)
+  AND (sqlc.narg('admission_id')::uuid IS NULL OR p.admission_id = sqlc.narg('admission_id')::uuid)
+  AND (NOT sqlc.arg('narcotic_archive')::boolean OR p.contains_narcotic);
+
+-- Ringkasan tagihan kunjungan utk billing_summary worklist & releaseInfo:
+-- bagian pasien vs penjamin atas charge aktif.
+-- name: SumAdmissionSplitTotals :one
+SELECT COALESCE(SUM(cs.amount) FILTER (WHERE cs.party = 'patient'), 0)::numeric AS patient_total,
+       COALESCE(SUM(cs.amount) FILTER (WHERE cs.party = 'payer'), 0)::numeric AS payer_total,
+       COUNT(*)::integer AS split_count
+FROM operations.charge_split cs
+JOIN operations.charge ch ON ch.id = cs.charge_id
+WHERE ch.admission_id = sqlc.arg('admission_id')::uuid AND ch.status = 'active';
+
+-- Saldo stok available (satuan dasar) beberapa item di satu lokasi apotek —
+-- warnings.stock detail resep. Bacaan saja; penulisan stok tetap issueStock.
+-- name: SumStockAvailableByLocation :many
+SELECT sb.item_id, COALESCE(SUM(sb.quantity), 0)::numeric AS qty_available
+FROM inventory.stock_balance sb
+WHERE sb.merchant_id = sqlc.arg('merchant_id')::uuid
+  AND sb.location_id = sqlc.arg('location_id')::uuid
+  AND sb.status = 'available'
+  AND sb.item_id = ANY(sqlc.arg('items')::uuid[])
+GROUP BY sb.item_id;
+
+-- ---- Task 3 (pengkajian + verify + tangga penyelesaian) ----
+
+-- Item resep → service item katalog (formularium merchant aktif): dasar harga
+-- charge dispense (resolvePrice + capAtHET di server, bukan SQL).
+-- name: GetMerchantItemServiceItem :one
+SELECT si.* FROM inventory.merchant_item mi
+JOIN core.service_item si ON si.id = mi.service_item_id
+WHERE mi.merchant_id = sqlc.arg('merchant_id')::uuid
+  AND mi.item_id = sqlc.arg('item_id')::uuid
+  AND mi.deleted_at IS NULL AND si.deleted_at IS NULL AND si.is_active;
+
+-- Item tuslah/embalase merchant (item_type 'pharmacy_fee', aktif, satu baris).
+-- name: GetMerchantServiceItemByType :one
+SELECT * FROM core.service_item
+WHERE merchant_id = sqlc.arg('merchant_id')::uuid
+  AND item_type = sqlc.arg('item_type')::text
+  AND deleted_at IS NULL AND is_active
+ORDER BY created_at, id
+LIMIT 1;
+
+-- Charge dispense resep (source 'dispense'; source_ref = id resep — kolom
+-- operations.charge.source_ref bertipe uuid, prescription_no dicatat di note).
+-- name: InsertDispenseCharge :one
+INSERT INTO operations.charge
+    (company_id, merchant_id, account_id, admission_id, service_item_id,
+     quantity, service_date, source, source_ref, note, created_by)
+VALUES (
+    sqlc.arg('company_id')::uuid, sqlc.arg('merchant_id')::uuid,
+    sqlc.arg('account_id')::uuid, sqlc.arg('admission_id')::uuid,
+    sqlc.arg('service_item_id')::uuid, sqlc.arg('quantity')::numeric,
+    sqlc.arg('service_date')::date, 'dispense',
+    sqlc.arg('source_ref')::uuid, sqlc.narg('note')::text,
+    sqlc.arg('created_by')::uuid
+)
+RETURNING *;
+
+-- Charge aktif milik satu resep (dibaca saat hold/cancel — void saat cancel).
+-- name: ListActiveChargesBySourceRef :many
+SELECT * FROM operations.charge
+WHERE source_ref = sqlc.arg('source_ref')::uuid AND status = 'active'
+ORDER BY created_at, id;
+
+-- Transisi dengan field hold (hold/release-hold): nilai NULL membersihkan.
+-- name: UpdatePrescriptionHold :one
+UPDATE pharmacy.prescription SET
+    status      = sqlc.arg('status')::text,
+    hold_reason = sqlc.narg('hold_reason')::text,
+    hold_at     = sqlc.narg('hold_at')::timestamptz,
+    escalate_at = sqlc.narg('escalate_at')::timestamptz,
+    updated_by  = sqlc.arg('updated_by')::uuid,
+    updated_at  = now(),
+    row_version = row_version + 1
+WHERE id = sqlc.arg('id')::uuid AND row_version = sqlc.arg('row_version')::integer
+RETURNING *;
+
+-- Alih penulis (takeover): prescriber_user_id + snapshot baru, status target.
+-- name: UpdatePrescriptionPrescriber :one
+UPDATE pharmacy.prescription SET
+    prescriber_user_id  = sqlc.arg('prescriber_user_id')::uuid,
+    prescriber_snapshot = sqlc.arg('prescriber_snapshot')::jsonb,
+    status              = sqlc.arg('status')::text,
+    updated_by          = sqlc.arg('updated_by')::uuid,
+    updated_at          = now(),
+    row_version         = row_version + 1
+WHERE id = sqlc.arg('id')::uuid AND row_version = sqlc.arg('row_version')::integer
+RETURNING *;
+
+-- Edit satu baris resep (approve/koreksi revision, phone cosign): nilai baru
+-- via COALESCE (NULL = tidak diubah), line_status selalu 'changed'.
+-- name: UpdatePrescriptionItemEdit :one
+UPDATE pharmacy.prescription_item SET
+    dose        = COALESCE(sqlc.narg('dose')::text, dose),
+    route       = COALESCE(sqlc.narg('route')::text, route),
+    frequency   = COALESCE(sqlc.narg('frequency')::text, frequency),
+    days        = COALESCE(sqlc.narg('days')::integer, days),
+    quantity    = COALESCE(sqlc.narg('quantity')::numeric, quantity),
+    instruction = COALESCE(sqlc.narg('instruction')::text, instruction),
+    line_status = 'changed',
+    updated_by  = sqlc.arg('updated_by')::uuid,
+    updated_at  = now(),
+    row_version = row_version + 1
+WHERE id = sqlc.arg('id')::uuid
+RETURNING *;
+
+-- Flag blokir tagihan C6 (kapitasi/paket) setelah verify.
+-- name: UpdatePrescriptionBillingBlocked :one
+UPDATE pharmacy.prescription SET
+    billing_blocked_c6 = sqlc.arg('billing_blocked_c6')::boolean,
+    updated_by         = sqlc.arg('updated_by')::uuid,
+    updated_at         = now(),
+    row_version        = row_version + 1
+WHERE id = sqlc.arg('id')::uuid
+RETURNING *;
+
+-- Berkas pendukung PRB: media_link admission purpose 'berkas_prb' yang
+-- menunjuk media tertentu (verify → 400 prb document required bila 0).
+-- name: CountAdmissionPrbMedia :one
+SELECT count(*) FROM core.media_link
+WHERE owner_table = 'admission'
+  AND owner_id = sqlc.arg('admission_id')::uuid
+  AND purpose = 'berkas_prb'
+  AND media_id = sqlc.arg('media_id')::uuid
+  AND deleted_at IS NULL;
+
+-- ---- Task 4 (penyiapan → periksa akhir → penyerahan/retur/salinan) ----
+
+-- Tandai line_status satu baris (dispensed / copy_det / copy_nedet).
+-- name: UpdatePrescriptionItemLineStatus :one
+UPDATE pharmacy.prescription_item SET
+    line_status = sqlc.arg('line_status')::text,
+    updated_by  = sqlc.arg('updated_by')::uuid,
+    updated_at  = now(),
+    row_version = row_version + 1
+WHERE id = sqlc.arg('id')::uuid
+RETURNING *;
+
+-- Salinan resep (copy): seluruh resep keluar → status external + kind
+-- external_out dalam satu langkah terkunci row_version.
+-- name: UpdatePrescriptionExternal :one
+UPDATE pharmacy.prescription SET
+    status      = 'external',
+    kind        = 'external_out',
+    updated_by  = sqlc.arg('updated_by')::uuid,
+    updated_at  = now(),
+    row_version = row_version + 1
+WHERE id = sqlc.arg('id')::uuid AND row_version = sqlc.arg('row_version')::integer
+RETURNING *;
+
+-- Gerakan stok keluar satu resep (ref dispense) per item — SEMUA move
+-- dispense (tidak disaring reversal); pembagian sisa open per move dihitung
+-- di handler dari Σ move retur (ListReturnMovesByRef).
+-- name: ListDispenseMovesByRef :many
+SELECT id, item_id, lot_id, source, quantity, unit_cost
+FROM inventory.stock_move
+WHERE ref_type = 'dispense'
+  AND ref_id = sqlc.arg('ref_id')::uuid
+  AND item_id = sqlc.arg('item_id')::uuid
+  AND move_type = 'issue'
+  AND quantity < 0
+ORDER BY id;
+
+-- Gerakan retur satu resep per item (MoveType 'reversal', qty POSITIF,
+-- ReversalOf = id move dispense asli) — sumber akumulasi retur bertahap.
+-- name: ListReturnMovesByRef :many
+SELECT id, quantity, reversal_of
+FROM inventory.stock_move
+WHERE company_id = sqlc.arg('company_id')::uuid
+  AND ref_type = 'prescription_return'
+  AND ref_id = sqlc.arg('ref_id')::uuid
+  AND item_id = sqlc.arg('item_id')::uuid
+ORDER BY id;
