@@ -1342,6 +1342,14 @@ definitions:
     properties:
       education_note:
         type: string
+      override_lot_id:
+        description: |-
+          FEFO override lot (AC-11): lot lain beralasan — lot wajib milik salah
+          satu item resep di lokasi apotek; salah lot → 400 override lot not
+          allowed; override ≠ pilihan FEFO wajib beralasan.
+        type: string
+      override_reason:
+        type: string
       taker:
         $ref: '#/definitions/server.takerIdentity'
     type: object
@@ -18836,6 +18844,35 @@ paths:
       summary: Search persons by name
       tags:
       - person
+  /pharmacy/active-admissions:
+    get:
+      description: |-
+        Kunjungan outpatient berstatus registered milik merchant,
+        dicari nama pasien / no. RM lewat q opsional — dipakai halaman
+        "Terima resep luar" yang diakses apoteker (izin
+        pharmacy.prescription.view, bukan visit.manage).
+      parameters:
+      - description: Active merchant UUID
+        in: header
+        name: X-Merchant-ID
+        required: true
+        type: string
+      - description: Cari nama pasien / no. RM
+        in: query
+        name: q
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+      security:
+      - BearerAuth: []
+      summary: Daftar kunjungan rajal aktif (pemilih resep luar farmasi)
+      tags:
+      - pharmacy
   /pharmacy/interventions:
     get:
       parameters:

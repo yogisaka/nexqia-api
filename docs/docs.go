@@ -23521,6 +23521,46 @@ const docTemplate = `{
                 }
             }
         },
+        "/pharmacy/active-admissions": {
+            "get": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "Kunjungan outpatient berstatus registered milik merchant,\ndicari nama pasien / no. RM lewat q opsional — dipakai halaman\n\"Terima resep luar\" yang diakses apoteker (izin\npharmacy.prescription.view, bukan visit.manage).",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "pharmacy"
+                ],
+                "summary": "Daftar kunjungan rajal aktif (pemilih resep luar farmasi)",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Active merchant UUID",
+                        "name": "X-Merchant-ID",
+                        "in": "header",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Cari nama pasien / no. RM",
+                        "name": "q",
+                        "in": "query"
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/server.apiResponse"
+                        }
+                    }
+                }
+            }
+        },
         "/pharmacy/interventions": {
             "get": {
                 "security": [
@@ -34685,6 +34725,13 @@ const docTemplate = `{
             "type": "object",
             "properties": {
                 "education_note": {
+                    "type": "string"
+                },
+                "override_lot_id": {
+                    "description": "FEFO override lot (AC-11): lot lain beralasan — lot wajib milik salah\nsatu item resep di lokasi apotek; salah lot → 400 override lot not\nallowed; override ≠ pilihan FEFO wajib beralasan.",
+                    "type": "string"
+                },
+                "override_reason": {
                     "type": "string"
                 },
                 "taker": {
