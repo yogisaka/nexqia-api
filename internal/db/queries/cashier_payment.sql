@@ -157,3 +157,76 @@ WHERE id = sqlc.arg('id')::uuid
 -- name: LockDepositBalance :exec
 -- Kunci konkurensi saldo uang muka (spec §T.5 — pola empi.sql:14).
 SELECT pg_advisory_xact_lock(hashtext('cashier_deposit:' || sqlc.arg('person_id')::uuid::text));
+
+-- ---- plan-06 Task 1: pembatalan kwitansi (baris cermin mirror penuh) ----
+
+-- name: GetPaymentByIDForMerchant :one
+SELECT * FROM operations.payment
+WHERE id = sqlc.arg('id')::uuid
+  AND merchant_id = sqlc.arg('merchant_id')::uuid;
+
+-- name: GetPaymentVoidByPayment :one
+SELECT * FROM operations.payment_void
+WHERE payment_id = sqlc.arg('payment_id')::uuid;
+
+-- name: ListDepositsByPayment :many
+SELECT * FROM operations.deposit
+WHERE payment_id = sqlc.arg('payment_id')::uuid
+ORDER BY recorded_at, id;
+
+-- name: GetPendingDepositRefundByPerson :one
+SELECT rr.* FROM cashier.refund_request rr
+WHERE rr.merchant_id = sqlc.arg('merchant_id')::uuid
+  AND rr.person_id = sqlc.arg('person_id')::uuid
+  AND rr.source = 'deposit'
+  AND rr.status = 'requested'
+LIMIT 1;
+
+-- name: InsertPaymentVoid :one
+INSERT INTO operations.payment_void (
+    company_id, merchant_id, payment_id, reason_id, note, session_id,
+    voided_by, tx_day)
+VALUES (
+    sqlc.arg('company_id')::uuid, sqlc.arg('merchant_id')::uuid,
+    sqlc.arg('payment_id')::uuid, sqlc.arg('reason_id')::uuid,
+    sqlc.narg('note')::text, sqlc.narg('session_id')::uuid,
+    sqlc.arg('voided_by')::uuid, sqlc.arg('tx_day')::date)
+RETURNING *;
+
+-- name: InsertPaymentLineReversal :one
+INSERT INTO operations.payment_line (
+    company_id, merchant_id, payment_id, session_id, method_id, direction,
+    amount, tendered, change_amount, reference, reversal_of)
+VALUES (
+    sqlc.arg('company_id')::uuid, sqlc.arg('merchant_id')::uuid,
+    sqlc.arg('payment_id')::uuid, sqlc.narg('session_id')::uuid,
+    sqlc.arg('method_id')::uuid, sqlc.arg('direction')::text,
+    sqlc.arg('amount')::numeric, sqlc.arg('tendered')::numeric,
+    sqlc.arg('change_amount')::numeric, sqlc.narg('reference')::text,
+    sqlc.arg('reversal_of')::uuid)
+RETURNING *;
+
+-- name: InsertPaymentAllocationReversal :one
+INSERT INTO operations.payment_allocation (
+    company_id, merchant_id, payment_id, admission_id, account_id, source,
+    amount, discount_type, discount_value, reason_id, reversal_of)
+VALUES (
+    sqlc.arg('company_id')::uuid, sqlc.arg('merchant_id')::uuid,
+    sqlc.arg('payment_id')::uuid, sqlc.arg('admission_id')::uuid,
+    sqlc.arg('account_id')::uuid, sqlc.arg('source')::text,
+    sqlc.arg('amount')::numeric, sqlc.narg('discount_type')::text,
+    sqlc.narg('discount_value')::numeric, sqlc.narg('reason_id')::uuid,
+    sqlc.arg('reversal_of')::uuid)
+RETURNING *;
+
+-- name: InsertDepositReversal :one
+INSERT INTO operations.deposit (
+    company_id, merchant_id, person_id, admission_id, payment_id, kind,
+    amount, tx_day, reversal_of)
+VALUES (
+    sqlc.arg('company_id')::uuid, sqlc.arg('merchant_id')::uuid,
+    sqlc.arg('person_id')::uuid, sqlc.narg('admission_id')::uuid,
+    sqlc.narg('payment_id')::uuid, sqlc.arg('kind')::text,
+    sqlc.arg('amount')::numeric, sqlc.arg('tx_day')::date,
+    sqlc.arg('reversal_of')::uuid)
+RETURNING *;

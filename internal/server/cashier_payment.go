@@ -27,6 +27,7 @@ func RegisterCashierPaymentRoutes(rg *gin.RouterGroup) {
 	rg.POST("/cashier/admissions/:id/payments", CreateCashierAdmissionPaymentHandler)
 	rg.POST("/cashier/deposits/topup", CreateCashierDepositTopupHandler)
 	rg.GET("/cashier/accounts", AccessLog("cashier", "accounts", ""), ListCashierAccountsHandler)
+	rg.POST("/cashier/payments/:id/void", VoidPaymentHandler) // plan-06: izin cashier.payment.create (gate di handler)
 }
 
 // ---- fungsi murni ada di cashier_balance.go (cashierPayStatus,
