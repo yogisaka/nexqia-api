@@ -1138,6 +1138,17 @@ func VoidChargeHandler(c *gin.Context) {
 		respondInternalError(c, err)
 		return
 	}
+	// plan-06 Task 2 (R2.10/AC-13): charge sumber farmasi dispensed →
+	// retur farmasi otomatis dalam tx yang sama (seam; void charge sudah
+	// dilakukan di atas). Retur pasca-lunas tidak mengurangi kas — sisa
+	// akun boleh negatif (kredit pasien, Task 3).
+	if err := reverseDispensedCharge(c, q, charge); err != nil {
+		if errors.Is(err, errAlreadyResponded) {
+			return
+		}
+		respondInternalError(c, err)
+		return
+	}
 	if _, err := recomputeAccount(c, q, acct); err != nil {
 		if errors.Is(err, errAlreadyResponded) {
 			return
@@ -1515,6 +1526,23 @@ func ReopenBillingHandler(c *gin.Context) {
 	}
 	if acct.Status != "finalized" {
 		c.JSON(http.StatusConflict, gin.H{"error": "billing is not finalized"})
+		return
+	}
+	// plan-06 Task 2 (§T.5 alokasi bersih, R2.11): reopen hanya bila
+	// alokasi bersih = 0 — baris cermin reversal ikut terhitung, jadi
+	// kwitansi yang sudah dibatalkan tidak menghalangi reopen.
+	netAlloc, err := q.SumAllocationNetByAccount(c.Request.Context(), acct.ID)
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	netCents, err := numericToCents(netAlloc)
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	if netCents != 0 {
+		c.JSON(http.StatusConflict, gin.H{"error": "billing has payments"})
 		return
 	}
 	// Spec 2026-10-07-tariff-b2 §4.1.2: fresh open receivables are deleted
