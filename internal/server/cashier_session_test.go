@@ -616,6 +616,57 @@ func TestCashierSession_MovementVoid(t *testing.T) {
 	}
 }
 
+// TestCashierSession_OtherUserActive — @AC-15: buka sesi saat PENGGUNA LAIN
+// punya sesi aktif → 201 (desain multi-kasir, AC-22 bukti TestCashierReport_
+// SessionsAndPerUser); sesi milik SENDIRI berstatus <>closed (pending_
+// verification — TAK terlihat /me yang hanya menyaring open) → 409
+// `open cash session exists`, bukan 500 dari pelanggaran uq_cash_session_
+// active (KEPUTUSAN USER 26 Des: 500 → 409).
+func TestCashierSession_OtherUserActive(t *testing.T) {
+	w := sessNewWorld(t, "otheractive")
+	e := w.qeEnv
+	ctx := context.Background()
+
+	staffID, _ := seedStaffUser(t, w.router, w.token, w.companyID, w.merchantID, "915", "3174010101900005")
+	seedActiveRole(t, ctx, w.pool, w.companyID, w.merchantID, staffID, "Kasir OtherActive", "cashier.session.manage")
+	staffToken := sessStaffToken(t, w, "revoke.915")
+
+	// kasir lain membuka sesi lebih dulu.
+	status, out := sessPost(t, w, staffToken, "/api/v1/cashier/sessions", map[string]any{"opening_float": "500000.00"})
+	payMapData(t, status, out, http.StatusCreated)
+
+	// owner (tanpa sesi sendiri) tetap bisa membuka sesi → 201.
+	status, out = sessOpen(t, e, "0.00")
+	own := payMapData(t, status, out, http.StatusCreated)
+
+	// /me owner menunjukkan sesinya.
+	status, out = qeRequest(t, e, http.MethodGet, "/api/v1/cashier/sessions/me", nil)
+	if data := payMapData(t, status, out, http.StatusOK); data["id"] != own["id"] {
+		t.Fatalf("owner me = %v, want %v", data, own["id"])
+	}
+
+	// sesi owner masuk pending_verification (blind close disetujui proses
+	// verifikasi); /me hanya menyaring status 'open' → null.
+	sessSQLPending(t, w, own["id"].(string))
+	status, out = qeRequest(t, e, http.MethodGet, "/api/v1/cashier/sessions/me", nil)
+	if status != http.StatusOK || out["data"] != nil {
+		t.Fatalf("owner me pending = %d %v, want null", status, out)
+	}
+
+	// buka lagi saat sesi sendiri masih <>closed → 409 pesan kontrak
+	// (SEBELUM fix: 500 dari uq_cash_session_active).
+	status, out = sessOpen(t, e, "0.00")
+	if status != http.StatusConflict || sessErr(t, out) != "open cash session exists" {
+		t.Fatalf("open while own pending = %d %v", status, out)
+	}
+
+	// buka kedua milik kasir lain (sesinya masih open) tetap 409.
+	status, out = sessPost(t, w, staffToken, "/api/v1/cashier/sessions", map[string]any{"opening_float": "0.00"})
+	if status != http.StatusConflict || sessErr(t, out) != "open cash session exists" {
+		t.Fatalf("second own open = %d %v", status, out)
+	}
+}
+
 // TestCashierSession_Mine — GET /cashier/sessions/mine: open + pending +
 // maks 10 closed terakhir, isolasi user lain, kosong, tanpa izin 403.
 func TestCashierSession_Mine(t *testing.T) {

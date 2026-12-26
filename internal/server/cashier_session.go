@@ -498,15 +498,21 @@ func CreateCashierSessionHandler(c *gin.Context) {
 	}
 	q := sqlcgen.New(TxFromContext(c))
 	ctx := c.Request.Context()
-	// 409 sebelum validasi nominal (urutan kontrak).
-	if _, err := q.GetOpenSessionByUser(ctx, sqlcgen.GetOpenSessionByUserParams{
-		MerchantID: merchantID, UserID: AuthUserID(c),
-	}); err == nil {
-		cashierBadRequest(c, http.StatusConflict, "open cash session exists")
-		return
-	} else if !errors.Is(err, pgx.ErrNoRows) {
+	// 409 sebelum validasi nominal (urutan kontrak). Konflik = peminta punya
+	// sesi status <> 'closed' di merchant ini — bukan hanya 'open': sesi
+	// pending_verification milik sendiri tidak terlihat GetOpenSessionByUser
+	// (/me) namun tetap memblokir uq_cash_session_active (INSERT → 500
+	// generik sebelum fix). Lintas kasir tetap boleh (desain multi-kasir).
+	actives, err := q.ListActiveSessions(ctx, merchantID)
+	if err != nil {
 		respondInternalError(c, err)
 		return
+	}
+	for _, s := range actives {
+		if s.UserID == AuthUserID(c) {
+			cashierBadRequest(c, http.StatusConflict, "open cash session exists")
+			return
+		}
 	}
 	var req openSessionReq
 	if err := c.ShouldBindJSON(&req); err != nil {
