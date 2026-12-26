@@ -32,6 +32,8 @@ func RegisterCashierSessionRoutes(rg *gin.RouterGroup) {
 	rg.POST("/cashier/sessions/:id/movements/:mid/void", VoidCashMovementHandler)
 	rg.GET("/cashier/sessions/:id/x-report", GetXReportHandler)
 	rg.POST("/cashier/sessions/:id/close", CloseCashSessionHandler)
+	rg.POST("/cashier/sessions/:id/verify", VerifyCashSessionHandler)
+	rg.POST("/cashier/sessions/:id/force-close", ForceCloseCashSessionHandler)
 }
 
 // ---- request bodies (§T.4e literal) ----
