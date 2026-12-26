@@ -186,6 +186,7 @@ func NewRouter(pool *pgxpool.Pool, redisClient *redis.Client, cfg config.Config)
 	RegisterPharmacyDispenseRoutes(locked)
 	RegisterPharmacySettingsRoutes(locked)
 	RegisterPharmacyReportRoutes(locked)
+	RegisterCashierRoutes(locked)
 	// CPPT fase 1: clinical form templates + draft entry CRUD (spec
 	// 2026-10-21-cppt-rajal-fase1-design §9).
 	RegisterClinicalRoutes(locked, objStore)
