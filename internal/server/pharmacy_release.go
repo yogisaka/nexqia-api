@@ -12,14 +12,52 @@ import (
 	"github.com/yogisaka/nexqia-api/internal/db/sqlcgen"
 )
 
-// SEAM:PAYMENT — diisi plan kasir (payung 13 K1a). Kontrak: kembalikan
-// (paidPatientAmount string numerik, known bool, err) = total pembayaran pasien
-// tercatat utk admission. v1: return "0", false, nil.
+// SEAM:PAYMENT — diisi plan kasir (payung 13 K1a / plan-03 Task 2). Kontrak:
+// kembalikan (nilai string numerik cents, known bool, err). due = Σ split
+// pasien (charge aktif) + Σ receivable_adjustment to_patient; paid = Σ
+// payment_allocation (SEMUA source). Lunas menurut §T.5: 0 ≤ due − paid < 100
+// sen (selisih pembulatan) → kembalikan due agar unpaid ≤ 0 di gate;
+// paid ≥ due → kembalikan paid. known = kunjungan punya baris tagihan.
 func paymentStatusForAdmission(ctx context.Context, q *sqlcgen.Queries, admissionID pgtype.UUID) (string, bool, error) {
-	_ = ctx
-	_ = q
-	_ = admissionID
-	return "0", false, nil
+	totals, err := q.SumAdmissionSplitTotals(ctx, admissionID)
+	if err != nil {
+		return "", false, err
+	}
+	due, err := numericToCents(totals.PatientTotal)
+	if err != nil {
+		return "", false, err
+	}
+	adjusts, err := q.ListReceivableAdjustmentsForAdmission(ctx, admissionID)
+	if err != nil {
+		return "", false, err
+	}
+	for _, ra := range adjusts {
+		c, err := numericToCents(ra.Amount)
+		if err != nil {
+			return "", false, err
+		}
+		due += c
+	}
+	allocs, err := q.SumPaymentAllocationsBySource(ctx, admissionID)
+	if err != nil {
+		return "", false, err
+	}
+	paid := int64(0)
+	for _, a := range allocs {
+		c, err := numericToCents(a.Total)
+		if err != nil {
+			return "", false, err
+		}
+		paid += c
+	}
+	known := totals.SplitCount > 0 || len(adjusts) > 0
+	if !known {
+		return "0", false, nil
+	}
+	if paid < due && due-paid < 100 {
+		return formatCents(due), true, nil
+	}
+	return formatCents(paid), true, nil
 }
 
 // releaseInfo computes the release gate of one prescription: policy comes from
