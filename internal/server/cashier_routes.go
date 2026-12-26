@@ -6,6 +6,7 @@ import "github.com/gin-gonic/gin"
 func RegisterCashierRoutes(rg *gin.RouterGroup) {
 	RegisterCashierMasterRoutes(rg)
 	RegisterCashierPaymentRoutes(rg)
+	RegisterCashierReceiptRoutes(rg)
 	RegisterCashierSessionRoutes(rg)
 	RegisterCashierRefundRoutes(rg)
 	RegisterCashierReportRoutes(rg)

@@ -313,3 +313,71 @@ VALUES (
     sqlc.arg('kind')::text, sqlc.arg('amount')::numeric,
     sqlc.arg('tx_day')::date)
 RETURNING *;
+
+-- ---- plan-07 Task 1: payload kwitansi GET /cashier/payments/:id ----
+
+-- name: GetPaymentForReceipt :one
+SELECT * FROM operations.payment
+WHERE id = sqlc.arg('id')::uuid
+  AND merchant_id = sqlc.arg('merchant_id')::uuid;
+
+-- name: ListReceiptLines :many
+SELECT l.*, m.name AS method_name, m.kind AS method_kind
+FROM operations.payment_line l
+JOIN cashier.payment_method m ON m.id = l.method_id
+WHERE l.payment_id = sqlc.arg('payment_id')::uuid
+  AND l.reversal_of IS NULL
+ORDER BY l.id;
+
+-- name: ListReceiptCharges :many
+-- Rincian tagihan AKTIF kwitansi (plan-07 Task 1): SATU baris per
+-- operations.charge aktif, amount = jumlah PENUH baris (SUM charge_split —
+-- pola baris aktif summary.charges[] §T.4b; kolom charge.amount tidak ada).
+SELECT si.name AS item_name, COALESCE(SUM(cs.amount), 0)::numeric AS amount
+FROM operations.charge c
+JOIN operations.billing_account b ON b.id = c.account_id
+JOIN core.service_item si ON si.id = c.service_item_id
+LEFT JOIN operations.charge_split cs ON cs.charge_id = c.id
+WHERE b.admission_id = sqlc.arg('admission_id')::uuid
+  AND c.status = 'active'
+GROUP BY c.id, si.name
+ORDER BY c.id;
+
+-- name: GetPaymentVoidForReceipt :one
+SELECT voided_at FROM operations.payment_void
+WHERE payment_id = sqlc.arg('payment_id')::uuid;
+
+-- name: GetReceiptMerchant :one
+SELECT name, address, phone
+FROM core.merchant
+WHERE id = sqlc.arg('id')::uuid;
+
+-- name: GetReceiptPatient :one
+SELECT id, full_name, medical_record_no
+FROM core.person
+WHERE id = sqlc.arg('id')::uuid;
+
+-- name: GetReceiptAdmission :one
+SELECT a.id, a.visit_no, a.admission_at, a.status, d.name AS department
+FROM operations.admission a
+JOIN core.department d ON d.id = a.department_id
+WHERE a.id = sqlc.arg('id')::uuid;
+
+-- name: GetReceiptReasonText :one
+-- Teks "Keperluan" Bukti Pengeluaran (plan-07 Task 1, MAYOR-6):
+-- (a) cash_out dengan alokasi refund → "<nama alasan>" atau
+--     "<nama alasan> — <note payment>";
+-- (b) cash_out tanpa alokasi → operations.payment.note apa adanya.
+SELECT COALESCE(
+    (SELECT r.name || CASE WHEN btrim(COALESCE(p.note, '')) <> ''
+                           THEN ' — ' || p.note ELSE '' END
+     FROM operations.payment_allocation a
+     JOIN cashier.reason r ON r.id = a.reason_id
+     JOIN operations.payment p ON p.id = a.payment_id
+     WHERE a.payment_id = sqlc.arg('payment_id')::uuid
+       AND a.reversal_of IS NULL
+       AND a.source = 'refund'
+     LIMIT 1),
+    (SELECT p2.note FROM operations.payment p2
+     WHERE p2.id = sqlc.arg('payment_id')::uuid)
+) AS reason_text;
