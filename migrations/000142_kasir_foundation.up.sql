@@ -94,7 +94,7 @@ CREATE TRIGGER trg_bank_tenant_check BEFORE INSERT OR UPDATE ON cashier.bank
 
 -- Blok E: setting kasir per merchant (pola pharmacy.merchant_setting 000139:135-152)
 CREATE TABLE cashier.merchant_setting (
-    merchant_id            uuid PRIMARY KEY REFERENCES core.merchant(id),
+    merchant_id            uuid PRIMARY KEY REFERENCES core.merchant(id), id uuid NOT NULL DEFAULT uuid_generate_v7() UNIQUE, -- id surrogate utk audit (trg_audit_row baca cur_row->>'id')
     company_id             uuid NOT NULL REFERENCES core.company(id),
     close_mode             text NOT NULL DEFAULT 'self' CHECK (close_mode IN ('self','supervisor','threshold')),
     close_threshold_amount numeric(15,2) NOT NULL DEFAULT 10000 CHECK (close_threshold_amount >= 0),
