@@ -28,6 +28,10 @@ func RegisterCashierPaymentRoutes(rg *gin.RouterGroup) {
 	rg.POST("/cashier/deposits/topup", CreateCashierDepositTopupHandler)
 	rg.GET("/cashier/accounts", AccessLog("cashier", "accounts", ""), ListCashierAccountsHandler)
 	rg.POST("/cashier/payments/:id/void", VoidPaymentHandler) // plan-06: izin cashier.payment.create (gate di handler)
+	// plan-06 Task 3: kredit pasien 3 jalur (handler di cashier_refund.go).
+	rg.POST("/cashier/admissions/:id/credit/to-deposit", CreditToDepositHandler)
+	rg.POST("/cashier/admissions/:id/credit/cash-refund", CreditCashRefundHandler)
+	rg.POST("/cashier/deposits/cash-refund", DepositCashRefundHandler)
 }
 
 // ---- fungsi murni ada di cashier_balance.go (cashierPayStatus,
@@ -186,16 +190,17 @@ func cashierDue(ctx context.Context, q *sqlcgen.Queries, admissionID pgtype.UUID
 }
 
 // cashierPaidBySource sums the NET payment_allocation rows of the visit per
-// source (termasuk baris cermin).
-func cashierPaidBySource(ctx context.Context, q *sqlcgen.Queries, admissionID pgtype.UUID) (money, deposit, discount int64, err error) {
+// source (termasuk baris cermin). refund ikut dihitung (negatif) — saldo
+// kredit NET memasukkan alokasi refund (to-deposit), plan-06.md:45.
+func cashierPaidBySource(ctx context.Context, q *sqlcgen.Queries, admissionID pgtype.UUID) (money, deposit, discount, refund int64, err error) {
 	rows, err := q.SumPaymentAllocationsBySource(ctx, admissionID)
 	if err != nil {
-		return 0, 0, 0, err
+		return 0, 0, 0, 0, err
 	}
 	for _, r := range rows {
 		cents, err := numericToCents(r.Total)
 		if err != nil {
-			return 0, 0, 0, err
+			return 0, 0, 0, 0, err
 		}
 		switch r.Source {
 		case "money":
@@ -204,9 +209,11 @@ func cashierPaidBySource(ctx context.Context, q *sqlcgen.Queries, admissionID pg
 			deposit += cents
 		case "discount":
 			discount += cents
+		case "refund":
+			refund += cents
 		}
 	}
-	return money, deposit, discount, nil
+	return money, deposit, discount, refund, nil
 }
 
 // cashierPaymentDocJSON renders one payment with its lines (bentuk payments[]
@@ -269,11 +276,11 @@ func cashierSummary(ctx context.Context, q *sqlcgen.Queries, merchantID, userID,
 	if err != nil {
 		return nil, err
 	}
-	paidMoney, paidDeposit, paidDiscount, err := cashierPaidBySource(ctx, q, admissionID)
+	paidMoney, paidDeposit, paidDiscount, paidRefund, err := cashierPaidBySource(ctx, q, admissionID)
 	if err != nil {
 		return nil, err
 	}
-	paid := paidMoney + paidDeposit + paidDiscount
+	paid := paidMoney + paidDeposit + paidDiscount + paidRefund
 	balance := due - paid
 
 	// charges (termasuk voided + alasan voidnya — kolom operations.charge).
@@ -689,12 +696,12 @@ func CreateCashierAdmissionPaymentHandler(c *gin.Context) {
 		respondInternalError(c, err)
 		return
 	}
-	paidMoney, paidDepositBefore, _, err := cashierPaidBySource(ctx, q, adm.ID)
+	paidMoney, paidDepositBefore, _, paidRefundBefore, err := cashierPaidBySource(ctx, q, adm.ID)
 	if err != nil {
 		respondInternalError(c, err)
 		return
 	}
-	sisa := due - (paidMoney + paidDepositBefore)
+	sisa := due - (paidMoney + paidDepositBefore + paidRefundBefore)
 
 	if req.Discount != nil {
 		val, _ := parseCents(req.Discount.Value)
@@ -705,25 +712,19 @@ func CreateCashierAdmissionPaymentHandler(c *gin.Context) {
 		}
 	}
 
-	// saldo deposit: kunci advisory dulu, lalu hitung (§T.5).
+	// saldo deposit: kunci advisory dulu, lalu hitung TERSEDIA (§T.5 —
+	// held = pengajuan pengembalian requested mengunci saldo).
 	if depositApply > 0 {
 		if err := q.LockDepositBalance(ctx, adm.PersonID); err != nil {
 			respondInternalError(c, err)
 			return
 		}
-		balRow, err := q.SumDepositBalance(ctx, sqlcgen.SumDepositBalanceParams{
-			MerchantID: merchantID, PersonID: adm.PersonID,
-		})
+		available, err := cashierDepositAvailable(ctx, q, merchantID, adm.PersonID)
 		if err != nil {
 			respondInternalError(c, err)
 			return
 		}
-		bal, err := numericToCents(balRow)
-		if err != nil {
-			respondInternalError(c, err)
-			return
-		}
-		if depositApply > bal {
+		if depositApply > available {
 			cashierBadRequest(c, http.StatusConflict, "insufficient deposit balance")
 			return
 		}

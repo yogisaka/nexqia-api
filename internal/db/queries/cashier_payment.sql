@@ -230,3 +230,86 @@ VALUES (
     sqlc.arg('amount')::numeric, sqlc.arg('tx_day')::date,
     sqlc.arg('reversal_of')::uuid)
 RETURNING *;
+
+-- ---- plan-06 Task 3: kredit pasien 3 jalur + pengembalian deposit + antrean pengembalian dana ----
+
+-- name: GetRefundRequestForReplay :one
+SELECT * FROM cashier.refund_request
+WHERE merchant_id = sqlc.arg('merchant_id')::uuid
+  AND request_id = sqlc.arg('request_id')::uuid;
+
+-- name: GetRefundRequestByID :one
+SELECT * FROM cashier.refund_request
+WHERE id = sqlc.arg('id')::uuid
+  AND merchant_id = sqlc.arg('merchant_id')::uuid;
+
+-- name: InsertRefundRequest :one
+INSERT INTO cashier.refund_request (
+    company_id, merchant_id, person_id, admission_id, source, amount,
+    method_id, bank_id, account_number, account_name, reason_id, note,
+    status, requested_by, requested_at, request_id, tx_day)
+VALUES (
+    sqlc.arg('company_id')::uuid, sqlc.arg('merchant_id')::uuid,
+    sqlc.arg('person_id')::uuid, sqlc.narg('admission_id')::uuid,
+    sqlc.arg('source')::text, sqlc.arg('amount')::numeric,
+    sqlc.arg('method_id')::uuid, sqlc.arg('bank_id')::uuid,
+    sqlc.arg('account_number')::text, sqlc.arg('account_name')::text,
+    sqlc.arg('reason_id')::uuid, sqlc.narg('note')::text,
+    'requested', sqlc.arg('requested_by')::uuid,
+    sqlc.arg('requested_at')::timestamptz, sqlc.arg('request_id')::uuid,
+    sqlc.arg('tx_day')::date)
+RETURNING *;
+
+-- name: ListRefundRequests :many
+SELECT rr.*, p.full_name AS patient_name, p.medical_record_no AS patient_mrn,
+       b.id AS bank_id2, b.name AS bank_name,
+       m.id AS method_id2, m.name AS method_name, m.kind AS method_kind
+FROM cashier.refund_request rr
+JOIN core.person p ON p.id = rr.person_id
+LEFT JOIN cashier.bank b ON b.id = rr.bank_id
+LEFT JOIN cashier.payment_method m ON m.id = rr.method_id
+WHERE rr.merchant_id = sqlc.arg('merchant_id')::uuid
+  AND (sqlc.arg('status')::text = ''
+       OR (sqlc.arg('status')::text = 'requested' AND rr.status = 'requested')
+       OR (sqlc.arg('status')::text = 'decided' AND rr.status IN ('paid','rejected')))
+  AND (sqlc.narg('requested_by')::uuid IS NULL
+       OR rr.requested_by = sqlc.narg('requested_by')::uuid)
+ORDER BY rr.requested_at DESC
+LIMIT sqlc.arg('limit')::bigint OFFSET sqlc.arg('offset')::bigint;
+
+-- name: CountRefundRequests :one
+SELECT COUNT(*)
+FROM cashier.refund_request rr
+WHERE rr.merchant_id = sqlc.arg('merchant_id')::uuid
+  AND (sqlc.arg('status')::text = ''
+       OR (sqlc.arg('status')::text = 'requested' AND rr.status = 'requested')
+       OR (sqlc.arg('status')::text = 'decided' AND rr.status IN ('paid','rejected')))
+  AND (sqlc.narg('requested_by')::uuid IS NULL
+       OR rr.requested_by = sqlc.narg('requested_by')::uuid);
+
+-- name: DecideRefundRequest :one
+UPDATE cashier.refund_request SET
+    status             = sqlc.arg('status')::text,
+    decided_by         = sqlc.arg('decided_by')::uuid,
+    decided_at         = sqlc.arg('decided_at')::timestamptz,
+    decision           = sqlc.arg('decision')::text,
+    decision_reason_id = sqlc.narg('decision_reason_id')::uuid,
+    paid_reference     = sqlc.narg('paid_reference')::text,
+    payment_id         = sqlc.narg('payment_id')::uuid
+WHERE id = sqlc.arg('id')::uuid
+  AND status = 'requested'
+RETURNING *;
+
+-- name: InsertDepositRefund :one
+-- Deposit hasil keputusan "dibayar" — seperti InsertDeposit plan-03 TAPI
+-- dengan refund_request_id (tautan wajib CHECK tanda withdraw_transfer).
+INSERT INTO operations.deposit (
+    company_id, merchant_id, person_id, admission_id, payment_id,
+    refund_request_id, kind, amount, tx_day)
+VALUES (
+    sqlc.arg('company_id')::uuid, sqlc.arg('merchant_id')::uuid,
+    sqlc.arg('person_id')::uuid, sqlc.narg('admission_id')::uuid,
+    sqlc.narg('payment_id')::uuid, sqlc.arg('refund_request_id')::uuid,
+    sqlc.arg('kind')::text, sqlc.arg('amount')::numeric,
+    sqlc.arg('tx_day')::date)
+RETURNING *;
