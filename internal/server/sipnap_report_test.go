@@ -5,10 +5,15 @@ package server_test
 // TestSipnap* — Laporan SIPNAP (spec 2026-12-27-sipnap-bulanan): migrasi, agregat ringkasan, laporan khusus, pelaporan.
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
 	"math/big"
 	"net/http"
+	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -125,6 +130,35 @@ func sipnapGrant(t *testing.T, e *phEnv) {
 func sipnapGet(t *testing.T, e *phEnv, query string) (int, map[string]any) {
 	t.Helper()
 	return qeRequest(t, e.qeEnv, http.MethodGet, "/api/v1/reports/sipnap/summary?"+query, nil)
+}
+
+// sipnapReq performs an authenticated request to an arbitrary SIPNAP path:
+// map[string]any → json.Marshal + header Content-Type application/json;
+// string → dikirim MENTAH sebagai body (kasus invalid body); nil → tanpa body.
+func sipnapReq(t *testing.T, e *phEnv, method, path string, body any) (int, map[string]any) {
+	t.Helper()
+	var rdr io.Reader
+	switch b := body.(type) {
+	case nil:
+	case string:
+		rdr = bytes.NewReader([]byte(b))
+	default:
+		raw, err := json.Marshal(b)
+		if err != nil {
+			t.Fatalf("marshal body: %v", err)
+		}
+		rdr = bytes.NewReader(raw)
+	}
+	req := httptest.NewRequest(method, path, rdr)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+e.token)
+	req.Header.Set("X-Company-ID", e.companyID)
+	req.Header.Set("X-Merchant-ID", e.merchantID)
+	rec := httptest.NewRecorder()
+	e.router.ServeHTTP(rec, req)
+	out := map[string]any{}
+	_ = json.Unmarshal(rec.Body.Bytes(), &out)
+	return rec.Code, out
 }
 
 // sipnapFlattenRows menggabungkan rows dari semua groups (urutan asli).
@@ -508,5 +542,431 @@ func TestSipnapReport_Summary(t *testing.T) {
 	groups2, _ := data2["groups"].([]any)
 	if len(groups2) != 0 {
 		t.Fatalf("merchant2 groups = %v, want kosong", groups2)
+	}
+}
+
+// sipnapDispenseSpecial runs one REAL narkotika handover through the pharmacy
+// flow (order → ready → dispense with taker identity) for one person+visit and
+// returns (rxID, prescription_no, person_id).
+func sipnapDispenseSpecial(t *testing.T, e *phEnv, label, patientName, mrn string, address *string, qty float64) (string, string, string) {
+	t.Helper()
+	ctx := context.Background()
+	personID, adm := bilNewPersonAndVisit(t, e.qeEnv, "sipnap-"+label, patientName)
+	if _, err := e.pool.Exec(ctx,
+		"UPDATE core.person SET medical_record_no = $2, address = $3 WHERE id = $1",
+		personID, mrn, address); err != nil {
+		t.Fatalf("set pasien mrn/address: %v", err)
+	}
+	if _, err := e.pool.Exec(ctx,
+		"UPDATE operations.admission SET physician_id = $1 WHERE id = $2", e.phySip, adm); err != nil {
+		t.Fatalf("attach prescriber: %v", err)
+	}
+	body := phOrderBody(adm, []map[string]any{phItem(e.narkotika, qty)})
+	body["apotek_location_id"] = e.apotekID
+	status, out := phOrder(t, e, body)
+	rx := payMapData(t, status, out, http.StatusCreated)
+	rxID, _ := rx["id"].(string)
+	rxNo, _ := rx["prescription_no"].(string)
+	phToReady(t, e, rxID)
+	status, out = phDispense(t, e, rxID, map[string]any{
+		"education_note": "edukasi",
+		"taker":          map[string]any{"name": "Pengambil " + label, "address": "Jl. Pengambil 1", "phone": "08170000000" + label},
+	})
+	payMapData(t, status, out, http.StatusOK)
+	return rxID, rxNo, personID
+}
+
+// TestSipnapReport_SpecialRows @AC-4 — laporan khusus morfin/petidin: dua
+// penyerahan nyata bulan berjalan, baris urut terbaru dulu dengan `remaining`
+// sisa ledger tepat setelah tiap penyerahan, identitas pasien/dokter/item,
+// paginasi, periode kosong, validasi periode dan 403 tanpa izin.
+func TestSipnapReport_SpecialRows(t *testing.T) {
+	jak, err := time.LoadLocation("Asia/Jakarta")
+	if err != nil {
+		t.Fatalf("load tz: %v", err)
+	}
+	now := time.Now().In(jak)
+	period := fmt.Sprintf("%04d-%02d-01", now.Year(), int(now.Month()))
+
+	e := phNewEnv(t, "sipnap.special")
+	sipnapGrant(t, e)
+	item := e.narkotika
+
+	// Sisipkan ingredient morfin (kode ^91[0-9]{6,}$, 000067:116).
+	if _, err := e.pool.Exec(context.Background(),
+		"INSERT INTO inventory.item_ingredient (company_id, item_id, ingredient_code, ingredient_name) VALUES ($1,$2,'910000001','Morfin sulfat')",
+		e.companyID, item); err != nil {
+		t.Fatalf("seed ingredient: %v", err)
+	}
+
+	// Saldo ledger: penerimaan +100 pada 1 bulan berjalan (sebelum penyerahan).
+	lot := phSeedLot(t, context.Background(), e, item, time.Now().AddDate(1, 0, 0), "1000")
+	sipnapMove(t, e, item, lot, "receipt", "goods_receipt", nil, "+100", period)
+
+	// Prasyarat alur farmasi: SIPA aktif + release policy trust.
+	phSeedSipa(t, e, "SIPA-SIPNAP-SP1")
+	phSetSetting(t, e, func(b map[string]any) { b["release_policy"] = "trust" })
+
+	addrA := "Jl. Pasien SIPNAP A"
+	_, rxNoA, personA := sipnapDispenseSpecial(t, e, "pa", "Pasien SIPNAP A", "RM-SIP-A", &addrA, 2)
+	time.Sleep(1100 * time.Millisecond) // dispensed_at berbeda → urutan deterministik
+	_, rxNoB, personB := sipnapDispenseSpecial(t, e, "pb", "Pasien SIPNAP B", "RM-SIP-B", nil, 1)
+
+	// Nama dokter prescriber (snapshot identitas — bukan incomplete()).
+	var docName string
+	if err := e.pool.QueryRow(context.Background(),
+		"SELECT p.full_name FROM core.physician ph JOIN core.person p ON p.id = ph.person_id WHERE ph.id = $1::uuid",
+		e.phySip).Scan(&docName); err != nil {
+		t.Fatalf("resolve prescriber: %v", err)
+	}
+
+	// Penyerahan A mengambil address dari core.person; B explicit NULL → nil.
+	var addrAdb, addrBdb any
+	if err := e.pool.QueryRow(context.Background(),
+		"SELECT address FROM core.person WHERE id = $1::uuid", personA).Scan(&addrAdb); err != nil {
+		t.Fatalf("read address A: %v", err)
+	}
+	if err := e.pool.QueryRow(context.Background(),
+		"SELECT address FROM core.person WHERE id = $1::uuid", personB).Scan(&addrBdb); err != nil {
+		t.Fatalf("read address B: %v", err)
+	}
+
+	getSpecial := func(query string) (int, map[string]any) {
+		t.Helper()
+		return sipnapReq(t, e, http.MethodGet, "/api/v1/reports/sipnap/special?"+query, nil)
+	}
+	status, out := getSpecial(fmt.Sprintf("year=%d&month=%d", now.Year(), int(now.Month())))
+	if status != http.StatusOK {
+		t.Fatalf("200 special = %d %v", status, out)
+	}
+	data, _ := out["data"].(map[string]any)
+	if data == nil {
+		t.Fatalf("missing data: %v", out)
+	}
+	if data["total"] != float64(2) {
+		t.Fatalf("total = %v, want 2", data["total"])
+	}
+	rowsRaw, _ := data["rows"].([]any)
+	if len(rowsRaw) != 2 {
+		t.Fatalf("rows = %d, want 2", len(rowsRaw))
+	}
+	rowAt := func(i int) map[string]any { return rowsRaw[i].(map[string]any) }
+	// ORDER BY dispensed_at DESC: rows[0] = TERBARU (B), rows[1] = PERTAMA (A).
+	if rowAt(0)["qty"] != "1" || rowAt(0)["remaining"] != "97" {
+		t.Fatalf("rows[0] qty/remaining = %v/%v, want 1/97", rowAt(0)["qty"], rowAt(0)["remaining"])
+	}
+	if rowAt(1)["qty"] != "2" || rowAt(1)["remaining"] != "98" {
+		t.Fatalf("rows[1] qty/remaining = %v/%v, want 2/98", rowAt(1)["qty"], rowAt(1)["remaining"])
+	}
+	if rowAt(0)["prescription_no"] != rxNoB || rowAt(1)["prescription_no"] != rxNoA {
+		t.Fatalf("prescription_no = %v/%v, want %s/%s", rowAt(0)["prescription_no"], rowAt(1)["prescription_no"], rxNoB, rxNoA)
+	}
+	d0 := rowAt(0)["dispensed_at"].(string)
+	d1 := rowAt(1)["dispensed_at"].(string)
+	ts0, err0 := time.Parse(time.RFC3339, d0)
+	ts1, err1 := time.Parse(time.RFC3339, d1)
+	if err0 != nil || err1 != nil || !ts0.After(ts1) {
+		t.Fatalf("dispensed_at RFC3339 urut = %v(%v) / %v(%v)", d0, err0, d1, err1)
+	}
+	// rows[0] = pasien B (address NULL ↔ nil), rows[1] = pasien A.
+	p0 := rowAt(0)["patient"].(map[string]any)
+	if p0["name"] != "Pasien SIPNAP B" || p0["medical_record_no"] != "RM-SIP-B" || p0["address"] != addrBdb {
+		t.Fatalf("rows[0].patient = %v (db address %v)", p0, addrBdb)
+	}
+	p1 := rowAt(1)["patient"].(map[string]any)
+	if p1["name"] != "Pasien SIPNAP A" || p1["medical_record_no"] != "RM-SIP-A" || p1["address"] != addrAdb {
+		t.Fatalf("rows[1].patient = %v (db address %v)", p1, addrAdb)
+	}
+	doc0 := rowAt(0)["doctor"].(map[string]any)
+	doc1 := rowAt(1)["doctor"].(map[string]any)
+	if doc0["name"] != docName || doc1["name"] != docName {
+		t.Fatalf("doctor.name = %v/%v, want %s", doc0["name"], doc1["name"], docName)
+	}
+	if doc0["address"] == nil || doc1["address"] == nil {
+		t.Fatalf("doctor.address kosong: %v / %v", doc0, doc1)
+	}
+	for _, r := range []map[string]any{rowAt(0), rowAt(1)} {
+		im := r["item"].(map[string]any)
+		if im["id"] != item {
+			t.Fatalf("item.id = %v, want %s", im["id"], item)
+		}
+	}
+
+	// Ringkasan periode sama: baris item closing = sisa terakhir (97).
+	status, out = sipnapGet(t, e, fmt.Sprintf("year=%d&month=%d", now.Year(), int(now.Month())))
+	if status != http.StatusOK {
+		t.Fatalf("200 summary = %d %v", status, out)
+	}
+	closingOK := false
+	for _, r := range sipnapFlattenRows(t, out["data"].(map[string]any)) {
+		if r["item_id"] == item {
+			if r["closing"] != "97" {
+				t.Fatalf("summary closing = %v, want 97", r["closing"])
+			}
+			closingOK = true
+		}
+	}
+	if !closingOK {
+		t.Fatalf("summary tanpa baris item %s", item)
+	}
+
+	// Paginasi: limit=1 → 1 baris, total tetap 2.
+	status, out = getSpecial(fmt.Sprintf("year=%d&month=%d&limit=1", now.Year(), int(now.Month())))
+	if status != http.StatusOK {
+		t.Fatalf("200 limit=1 = %d %v", status, out)
+	}
+	dataL, _ := out["data"].(map[string]any)
+	if dataL["total"] != float64(2) {
+		t.Fatalf("limit=1 total = %v, want 2", dataL["total"])
+	}
+	if rowsL, _ := dataL["rows"].([]any); len(rowsL) != 1 {
+		t.Fatalf("limit=1 rows = %d, want 1", len(rowsL))
+	}
+
+	// Periode bulan lalu → kosong.
+	pm := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, jak).AddDate(0, -1, 0)
+	status, out = getSpecial(fmt.Sprintf("year=%d&month=%d", pm.Year(), int(pm.Month())))
+	if status != http.StatusOK {
+		t.Fatalf("200 bulan lalu = %d %v", status, out)
+	}
+	dataP, _ := out["data"].(map[string]any)
+	if dataP["total"] != float64(0) {
+		t.Fatalf("bulan lalu total = %v, want 0", dataP["total"])
+	}
+	if rowsP, _ := dataP["rows"].([]any); len(rowsP) != 0 {
+		t.Fatalf("bulan lalu rows = %v, want kosong", rowsP)
+	}
+
+	// Validasi periode.
+	status, out = getSpecial("year=abc&month=1")
+	if status != http.StatusBadRequest || out["error"] != "invalid period" {
+		t.Fatalf("400 year=abc = %d %v", status, out)
+	}
+
+	// 403 tanpa izin (pola Summary 4f).
+	if _, err := e.pool.Exec(context.Background(), `DELETE FROM core.role_permission rp
+		USING core.role r, core.permission p
+		WHERE rp.role_id = r.id AND rp.permission_id = p.id
+		  AND r.name = 'Owner' AND r.is_system AND p.code = 'reporting.sipnap.view'`); err != nil {
+		t.Fatalf("revoke permission: %v", err)
+	}
+	status, out = getSpecial(fmt.Sprintf("year=%d&month=%d", now.Year(), int(now.Month())))
+	if status != http.StatusForbidden {
+		t.Fatalf("403 tanpa izin = %d %v", status, out)
+	}
+}
+
+// TestSipnapReport_SpecialSubmission @AC-7 @AC-13 — pelaporan periode: upsert
+// idempoten, due date + late, riwayat 12 bulan, sisipan late P−1, validasi
+// payload, dan access log mark_reported.
+func TestSipnapReport_SpecialSubmission(t *testing.T) {
+	jak, err := time.LoadLocation("Asia/Jakarta")
+	if err != nil {
+		t.Fatalf("load tz: %v", err)
+	}
+	now := time.Now().In(jak)
+	firstOf := func(ts time.Time) time.Time { return time.Date(ts.Year(), ts.Month(), 1, 0, 0, 0, 0, jak) }
+	pm := firstOf(now).AddDate(0, -1, 0) // periode uji P = bulan lalu
+	pYear, pMonth := pm.Year(), int(pm.Month())
+	next := firstOf(pm).AddDate(0, 1, 0)
+	dueP := fmt.Sprintf("%04d-%02d-10", next.Year(), int(next.Month()))
+
+	e := phNewEnv(t, "sipnap.submission")
+	sipnapGrant(t, e)
+
+	// Langkah 1: PUT pertama periode P.
+	status, out := sipnapReq(t, e, http.MethodPut, "/api/v1/reports/sipnap/submissions", map[string]any{
+		"year": pYear, "month": pMonth, "status": "periodik", "note": "Disalin ke Web Form SIPNAP",
+	})
+	if status != http.StatusOK {
+		t.Fatalf("200 PUT = %d %v", status, out)
+	}
+	data, _ := out["data"].(map[string]any)
+	if data == nil {
+		t.Fatalf("missing data: %v", out)
+	}
+	if data["status"] != "periodik" || data["note"] != "Disalin ke Web Form SIPNAP" {
+		t.Fatalf("data.status/note = %v/%v", data["status"], data["note"])
+	}
+	if sub, _ := data["submitted_by"].(map[string]any); sub["name"].(string) == "" {
+		t.Fatalf("submitted_by.name kosong: %v", data["submitted_by"])
+	}
+	if data["due_date"] != dueP {
+		t.Fatalf("due_date = %v, want %s", data["due_date"], dueP)
+	}
+	subAt, err := time.Parse(time.RFC3339, data["submitted_at"].(string))
+	if err != nil {
+		t.Fatalf("submitted_at bukan RFC3339: %v", err)
+	}
+	// late = tanggal submit zona Jakarta > due_date (dihitung ulang di test).
+	wantLate := subAt.In(jak).Format("2006-01-02") > dueP
+	if data["late"] != wantLate {
+		t.Fatalf("late = %v, want %v (submit %s vs due %s)", data["late"], wantLate, subAt.In(jak), dueP)
+	}
+	var n int
+	if err := e.pool.QueryRow(context.Background(),
+		"SELECT count(*) FROM reporting.sipnap_submission WHERE merchant_id = $1::uuid", e.merchantID).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("count submission = %d err=%v, want 1", n, err)
+	}
+	firstAt := subAt
+
+	// Langkah 2: PUT kedua (idempoten) — status nihil, note blank → nil.
+	status, out = sipnapReq(t, e, http.MethodPut, "/api/v1/reports/sipnap/submissions", map[string]any{
+		"year": pYear, "month": pMonth, "status": "nihil", "note": "   ",
+	})
+	if status != http.StatusOK {
+		t.Fatalf("200 PUT kedua = %d %v", status, out)
+	}
+	data, _ = out["data"].(map[string]any)
+	if data["status"] != "nihil" || data["note"] != nil {
+		t.Fatalf("PUT2 status/note = %v/%v, want nihil/nil", data["status"], data["note"])
+	}
+	subAt2, err := time.Parse(time.RFC3339, data["submitted_at"].(string))
+	if err != nil || subAt2.Before(firstAt) {
+		t.Fatalf("PUT2 submitted_at = %v (%v), want >= %v", data["submitted_at"], err, firstAt)
+	}
+	if err := e.pool.QueryRow(context.Background(),
+		"SELECT count(*) FROM reporting.sipnap_submission WHERE merchant_id = $1::uuid", e.merchantID).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("count tetap = %d err=%v, want 1 (idempoten)", n, err)
+	}
+
+	// Langkah 3: riwayat 12 periode.
+	status, out = sipnapReq(t, e, http.MethodGet, "/api/v1/reports/sipnap/submissions", nil)
+	if status != http.StatusOK {
+		t.Fatalf("200 submissions = %d %v", status, out)
+	}
+	data, _ = out["data"].(map[string]any)
+	if name, _ := data["merchant_name"].(string); name == "" {
+		t.Fatalf("merchant_name kosong: %v", data)
+	}
+	rowsRaw, _ := data["rows"].([]any)
+	if len(rowsRaw) != 12 {
+		t.Fatalf("rows = %d, want 12", len(rowsRaw))
+	}
+	rows := make([]map[string]any, len(rowsRaw))
+	for i, r := range rowsRaw {
+		rows[i] = r.(map[string]any)
+	}
+	from := firstOf(now).AddDate(0, -11, 0)
+	if rows[0]["year"] != float64(now.Year()) || rows[0]["month"] != float64(int(now.Month())) {
+		t.Fatalf("rows[0] = %v/%v, want bulan berjalan", rows[0]["year"], rows[0]["month"])
+	}
+	if rows[11]["year"] != float64(from.Year()) || rows[11]["month"] != float64(int(from.Month())) {
+		t.Fatalf("rows[11] = %v/%v, want %d-%d", rows[11]["year"], rows[11]["month"], from.Year(), int(from.Month()))
+	}
+	for _, r := range rows {
+		isP := r["year"] == float64(pYear) && r["month"] == float64(pMonth)
+		if isP {
+			if r["status"] != "nihil" {
+				t.Fatalf("baris P status = %v, want nihil", r["status"])
+			}
+			continue
+		}
+		if r["status"] != nil || r["submitted_at"] != nil || r["late"] != false {
+			t.Fatalf("baris %v-%v = %v, want tanpa submission", r["year"], r["month"], r)
+		}
+	}
+
+	// Langkah 4 @AC-13: sisipkan baris P−1 lewat SQL — submit due+1 hari → late.
+	pmPrev := pm.AddDate(0, -1, 0)
+	duePrev := firstOf(pmPrev).AddDate(0, 1, 9)
+	lateAt := time.Date(duePrev.Year(), duePrev.Month(), duePrev.Day(), 12, 0, 0, 0, jak).AddDate(0, 0, 1)
+	tx, err := e.pool.Begin(context.Background())
+	if err != nil {
+		t.Fatalf("begin late tx: %v", err)
+	}
+	defer func() { _ = tx.Rollback(context.Background()) }()
+	for _, q := range []string{"SET LOCAL ROLE app_runtime",
+		fmt.Sprintf("SELECT set_config('app.current_company_id', '%s', true)", e.companyID),
+		fmt.Sprintf("SELECT set_config('app.current_merchant_id', '%s', true)", e.merchantID)} {
+		if _, err := tx.Exec(context.Background(), q); err != nil {
+			t.Fatalf("late GUC: %v", err)
+		}
+	}
+	if _, err := tx.Exec(context.Background(), `
+		INSERT INTO reporting.sipnap_submission (company_id, merchant_id, period_year, period_month, status, submitted_at, submitted_by, created_by)
+		VALUES ($1,$2,$3,$4,'periodik',$5,$6,$6)`,
+		e.companyID, e.merchantID, pmPrev.Year(), int(pmPrev.Month()), lateAt, e.userID); err != nil {
+		t.Fatalf("insert late submission: %v", err)
+	}
+	if err := tx.Commit(context.Background()); err != nil {
+		t.Fatalf("commit late tx: %v", err)
+	}
+	status, out = sipnapReq(t, e, http.MethodGet, "/api/v1/reports/sipnap/submissions", nil)
+	if status != http.StatusOK {
+		t.Fatalf("200 submissions ulang = %d %v", status, out)
+	}
+	lateOK := false
+	for _, r := range out["data"].(map[string]any)["rows"].([]any) {
+		rm := r.(map[string]any)
+		if rm["year"] == float64(pmPrev.Year()) && rm["month"] == float64(int(pmPrev.Month())) {
+			if rm["late"] != true || rm["status"] != "periodik" {
+				t.Fatalf("baris P-1 late/status = %v/%v, want true/periodik", rm["late"], rm["status"])
+			}
+			lateOK = true
+		}
+	}
+	if !lateOK {
+		t.Fatalf("baris P-1 hilang dari submissions")
+	}
+	status, out = sipnapGet(t, e, fmt.Sprintf("year=%d&month=%d", pmPrev.Year(), int(pmPrev.Month())))
+	if status != http.StatusOK {
+		t.Fatalf("200 summary P-1 = %d %v", status, out)
+	}
+	sub, _ := out["data"].(map[string]any)["submission"].(map[string]any)
+	if sub == nil || sub["late"] != true {
+		t.Fatalf("summary P-1 submission.late = %v, want true", sub)
+	}
+
+	// Langkah 5: validasi payload.
+	status, out = sipnapReq(t, e, http.MethodPut, "/api/v1/reports/sipnap/submissions", map[string]any{
+		"year": pYear, "month": pMonth, "status": "bogus",
+	})
+	if status != http.StatusBadRequest || out["error"] != "invalid status" {
+		t.Fatalf("400 bogus = %d %v", status, out)
+	}
+	status, out = sipnapReq(t, e, http.MethodPut, "/api/v1/reports/sipnap/submissions", map[string]any{
+		"year": pYear, "month": pMonth, "status": "periodik", "note": strings.Repeat("a", 501),
+	})
+	if status != http.StatusBadRequest || out["error"] != "note too long" {
+		t.Fatalf("400 note = %d %v", status, out)
+	}
+	nx := firstOf(now).AddDate(0, 1, 0)
+	status, out = sipnapReq(t, e, http.MethodPut, "/api/v1/reports/sipnap/submissions", map[string]any{
+		"year": nx.Year(), "month": int(nx.Month()), "status": "periodik",
+	})
+	if status != http.StatusBadRequest || out["error"] != "period in the future" {
+		t.Fatalf("400 future = %d %v", status, out)
+	}
+	status, out = sipnapReq(t, e, http.MethodPut, "/api/v1/reports/sipnap/submissions", map[string]any{
+		"year": now.Year(), "month": 13, "status": "periodik",
+	})
+	if status != http.StatusBadRequest || out["error"] != "invalid period" {
+		t.Fatalf("400 month=13 = %d %v", status, out)
+	}
+	// Body bukan JSON — dikirim MENTAH lewat helper.
+	status, out = sipnapReq(t, e, http.MethodPut, "/api/v1/reports/sipnap/submissions", "{")
+	if status != http.StatusBadRequest || out["error"] != "invalid body" {
+		t.Fatalf("400 raw body = %d %v", status, out)
+	}
+
+	// Langkah 6: access log mark_reported.
+	if err := e.pool.QueryRow(context.Background(),
+		"SELECT count(*) FROM core.access_log WHERE resource = 'reporting_sipnap' AND action = 'mark_reported'").Scan(&n); err != nil || n < 1 {
+		t.Fatalf("access_log mark_reported = %d err=%v, want >= 1", n, err)
+	}
+
+	// 403 tanpa izin.
+	if _, err := e.pool.Exec(context.Background(), `DELETE FROM core.role_permission rp
+		USING core.role r, core.permission p
+		WHERE rp.role_id = r.id AND rp.permission_id = p.id
+		  AND r.name = 'Owner' AND r.is_system AND p.code = 'reporting.sipnap.view'`); err != nil {
+		t.Fatalf("revoke permission: %v", err)
+	}
+	status, out = sipnapReq(t, e, http.MethodPut, "/api/v1/reports/sipnap/submissions", map[string]any{
+		"year": pYear, "month": pMonth, "status": "periodik",
+	})
+	if status != http.StatusForbidden {
+		t.Fatalf("403 tanpa izin = %d %v", status, out)
 	}
 }
