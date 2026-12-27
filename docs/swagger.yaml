@@ -24563,6 +24563,175 @@ paths:
       summary: Buku transaksi kasir (ledger UNION ALL)
       tags:
       - cashier
+  /reports/sipnap/special:
+    get:
+      parameters:
+      - description: Merchant ID
+        in: header
+        name: X-Merchant-ID
+        required: true
+        type: string
+      - description: Tahun
+        in: query
+        name: year
+        required: true
+        type: integer
+      - description: Bulan (1-12)
+        in: query
+        name: month
+        required: true
+        type: integer
+      - description: Offset
+        in: query
+        name: offset
+        type: integer
+      - description: Limit (maks 100)
+        in: query
+        name: limit
+        type: integer
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            additionalProperties: true
+            type: object
+        "400":
+          description: Bad Request
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "403":
+          description: Forbidden
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+      security:
+      - BearerAuth: []
+      summary: Laporan SIPNAP — khusus Morfin/Petidin per pasien
+      tags:
+      - cashier
+  /reports/sipnap/submissions:
+    get:
+      parameters:
+      - description: Merchant ID
+        in: header
+        name: X-Merchant-ID
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            additionalProperties: true
+            type: object
+        "403":
+          description: Forbidden
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+      security:
+      - BearerAuth: []
+      summary: Laporan SIPNAP — riwayat pelaporan periode (12 bulan terakhir)
+      tags:
+      - cashier
+    put:
+      consumes:
+      - application/json
+      parameters:
+      - description: Merchant ID
+        in: header
+        name: X-Merchant-ID
+        required: true
+        type: string
+      - description: Periode dan status pelaporan
+        in: body
+        name: body
+        required: true
+        schema:
+          type: object
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            additionalProperties: true
+            type: object
+        "400":
+          description: Bad Request
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "403":
+          description: Forbidden
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+      security:
+      - BearerAuth: []
+      summary: Laporan SIPNAP — tandai periode sudah dilaporkan
+      tags:
+      - cashier
+  /reports/sipnap/summary:
+    get:
+      parameters:
+      - description: Merchant ID
+        in: header
+        name: X-Merchant-ID
+        required: true
+        type: string
+      - description: Tahun
+        in: query
+        name: year
+        required: true
+        type: integer
+      - description: Bulan (1-12)
+        in: query
+        name: month
+        required: true
+        type: integer
+      - description: Offset
+        in: query
+        name: offset
+        type: integer
+      - description: Limit (maks 100)
+        in: query
+        name: limit
+        type: integer
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            additionalProperties: true
+            type: object
+        "400":
+          description: Bad Request
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "403":
+          description: Forbidden
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+      security:
+      - BearerAuth: []
+      summary: Laporan SIPNAP — ringkasan per sediaan
+      tags:
+      - cashier
   /role-templates:
     get:
       produces:
