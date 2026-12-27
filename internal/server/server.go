@@ -187,6 +187,8 @@ func NewRouter(pool *pgxpool.Pool, redisClient *redis.Client, cfg config.Config)
 	RegisterPharmacySettingsRoutes(locked)
 	RegisterPharmacyReportRoutes(locked)
 	RegisterCashierRoutes(locked)
+	// Laporan SIPNAP bulanan (plan-01 sipnap): ringkasan, khusus, pelaporan.
+	RegisterSipnapReportRoutes(locked)
 	// CPPT fase 1: clinical form templates + draft entry CRUD (spec
 	// 2026-10-21-cppt-rajal-fase1-design §9).
 	RegisterClinicalRoutes(locked, objStore)
