@@ -147,6 +147,87 @@ definitions:
     required:
     - cancel_reason
     type: object
+  server.cashInReq:
+    properties:
+      amount:
+        type: string
+      approved_by:
+        type: string
+      note:
+        type: string
+      reference:
+        type: string
+      request_id:
+        type: string
+    type: object
+  server.cashierDiscountReq:
+    properties:
+      note:
+        type: string
+      reason_id:
+        type: string
+      type:
+        type: string
+      value:
+        type: string
+    type: object
+  server.cashierPaymentLineReq:
+    properties:
+      amount:
+        type: string
+      method_id:
+        type: string
+      reference:
+        type: string
+      tendered:
+        type: string
+    type: object
+  server.cashierPaymentReq:
+    properties:
+      deposit_add:
+        type: string
+      deposit_apply:
+        type: string
+      discount:
+        $ref: '#/definitions/server.cashierDiscountReq'
+      lines:
+        items:
+          $ref: '#/definitions/server.cashierPaymentLineReq'
+        type: array
+      request_id:
+        type: string
+    type: object
+  server.cashierSettingsPatch:
+    properties:
+      close_mode:
+        type: string
+      close_threshold_amount:
+        type: string
+      receipt_layout:
+        type: string
+      row_version:
+        type: integer
+    type: object
+  server.cashierTopupReq:
+    properties:
+      lines:
+        items:
+          $ref: '#/definitions/server.cashierPaymentLineReq'
+        type: array
+      note:
+        type: string
+      person_id:
+        type: string
+      request_id:
+        type: string
+    type: object
+  server.cashierVoidReq:
+    properties:
+      note:
+        type: string
+      reason_id:
+        type: string
+    type: object
   server.changePasswordRequest:
     properties:
       current_password:
@@ -225,6 +306,13 @@ definitions:
         type: boolean
       new_pregnancy:
         $ref: '#/definitions/server.newPregnancyRequest'
+    type: object
+  server.closeSessionReq:
+    properties:
+      counted_cash:
+        type: string
+      variance_reason_id:
+        type: string
     type: object
   server.computePackageRequest:
     properties:
@@ -453,6 +541,43 @@ definitions:
     - full_name
     - password
     - username
+    type: object
+  server.createCashierBankRequest:
+    properties:
+      code:
+        type: string
+      is_active:
+        type: boolean
+      name:
+        type: string
+      sort_order:
+        type: integer
+    type: object
+  server.createCashierPaymentMethodRequest:
+    properties:
+      code:
+        type: string
+      is_active:
+        type: boolean
+      kind:
+        type: string
+      name:
+        type: string
+      sort_order:
+        type: integer
+    type: object
+  server.createCashierReasonRequest:
+    properties:
+      category:
+        type: string
+      code:
+        type: string
+      is_active:
+        type: boolean
+      name:
+        type: string
+      sort_order:
+        type: integer
     type: object
   server.createChargeRequest:
     properties:
@@ -1256,6 +1381,17 @@ definitions:
     type: object
   server.createSupplierRequest:
     type: object
+  server.creditOpReq:
+    properties:
+      amount:
+        type: string
+      note:
+        type: string
+      reason_id:
+        type: string
+      request_id:
+        type: string
+    type: object
   server.departmentCodeMapItem:
     properties:
       code:
@@ -1267,6 +1403,19 @@ definitions:
     required:
     - code
     - system
+    type: object
+  server.depositCashRefundReq:
+    properties:
+      amount:
+        type: string
+      note:
+        type: string
+      person_id:
+        type: string
+      reason_id:
+        type: string
+      request_id:
+        type: string
     type: object
   server.destructionLineRequest:
     properties:
@@ -1484,6 +1633,13 @@ definitions:
   server.escalatePayload:
     properties:
       level:
+        type: string
+    type: object
+  server.forceCloseSessionReq:
+    properties:
+      note:
+        type: string
+      reason_id:
         type: string
     type: object
   server.fridgeRequest:
@@ -1797,6 +1953,11 @@ definitions:
       target_gender:
         type: string
       target_profile:
+        type: string
+    type: object
+  server.openSessionReq:
+    properties:
+      opening_float:
         type: string
     type: object
   server.openedContainerRequest:
@@ -2553,6 +2714,42 @@ definitions:
     required:
     - documents
     type: object
+  server.refundDecideReq:
+    properties:
+      decision:
+        type: string
+      note:
+        type: string
+      reason_id:
+        type: string
+      reference:
+        type: string
+    type: object
+  server.refundRequestReq:
+    properties:
+      account_name:
+        type: string
+      account_number:
+        type: string
+      admission_id:
+        type: string
+      amount:
+        type: string
+      bank_id:
+        type: string
+      method_id:
+        type: string
+      note:
+        type: string
+      person_id:
+        type: string
+      reason_id:
+        type: string
+      request_id:
+        type: string
+      source:
+        type: string
+    type: object
   server.registerRequest:
     properties:
       company_name:
@@ -2963,6 +3160,23 @@ definitions:
     - amount
     - item_unit_id
     type: object
+  server.setoranReq:
+    properties:
+      amount:
+        type: string
+      approved_by:
+        type: string
+      bank_id:
+        type: string
+      destination:
+        type: string
+      note:
+        type: string
+      reference:
+        type: string
+      request_id:
+        type: string
+    type: object
   server.signPasswordRequest:
     properties:
       password:
@@ -3288,6 +3502,49 @@ definitions:
         type: string
       hospital_class:
         type: string
+    type: object
+  server.updateCashierBankRequest:
+    properties:
+      code:
+        type: string
+      is_active:
+        type: boolean
+      name:
+        type: string
+      row_version:
+        type: integer
+      sort_order:
+        type: integer
+    type: object
+  server.updateCashierPaymentMethodRequest:
+    properties:
+      code:
+        type: string
+      is_active:
+        type: boolean
+      kind:
+        type: string
+      name:
+        type: string
+      row_version:
+        type: integer
+      sort_order:
+        type: integer
+    type: object
+  server.updateCashierReasonRequest:
+    properties:
+      category:
+        type: string
+      code:
+        type: string
+      is_active:
+        type: boolean
+      name:
+        type: string
+      row_version:
+        type: integer
+      sort_order:
+        type: integer
     type: object
   server.updateClinicalFormRequest:
     type: object
@@ -3823,12 +4080,30 @@ definitions:
       prb_media_id:
         type: string
     type: object
+  server.verifySessionReq:
+    properties:
+      decision:
+        type: string
+      note:
+        type: string
+      reason_id:
+        type: string
+    type: object
   server.voidChargeRequest:
     properties:
       reason:
         type: string
     required:
     - reason
+    type: object
+  server.voidMovementReq:
+    properties:
+      note:
+        type: string
+      reason_id:
+        type: string
+      request_id:
+        type: string
     type: object
   server.voidOutboundRequest:
     properties:
@@ -5645,6 +5920,1105 @@ paths:
       summary: Switch active role
       tags:
       - auth
+  /cashier/accounts:
+    get:
+      parameters:
+      - description: all|unpaid|partial|paid|overpaid (default all)
+        in: query
+        name: status
+        type: string
+      - description: YYYY-MM-DD (inclusive)
+        in: query
+        name: from
+        type: string
+      - description: YYYY-MM-DD (inclusive)
+        in: query
+        name: to
+        type: string
+      - description: nama / RM / visit_no / nomor dokumen RT-/BK-
+        in: query
+        name: q
+        type: string
+      - description: default 0
+        in: query
+        name: offset
+        type: integer
+      - description: default 20, maks 100
+        in: query
+        name: limit
+        type: integer
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Daftar tagihan kasir merchant (filter status/tanggal, cari, cacah)
+      tags:
+      - cashier
+  /cashier/admissions/{id}:
+    get:
+      parameters:
+      - description: Admission UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Ringkasan kasir satu kunjungan (spec §T.4b)
+      tags:
+      - cashier
+  /cashier/admissions/{id}/credit/cash-refund:
+    post:
+      consumes:
+      - application/json
+      parameters:
+      - description: Admission UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Amount + reason
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/server.creditOpReq'
+      produces:
+      - application/json
+      responses:
+        "201":
+          description: Created
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+      security:
+      - BearerAuth: []
+      summary: Kembalikan lebih bayar secara tunai — Bukti Pengeluaran BK- (AC-11)
+      tags:
+      - cashier
+  /cashier/admissions/{id}/credit/to-deposit:
+    post:
+      consumes:
+      - application/json
+      parameters:
+      - description: Admission UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Amount
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/server.creditOpReq'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+      security:
+      - BearerAuth: []
+      summary: Pindahkan lebih bayar (kredit) ke saldo uang muka (AC-10)
+      tags:
+      - cashier
+  /cashier/admissions/{id}/payments:
+    post:
+      consumes:
+      - application/json
+      parameters:
+      - description: Admission UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Payment
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/server.cashierPaymentReq'
+      produces:
+      - application/json
+      responses:
+        "201":
+          description: Created
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+      security:
+      - BearerAuth: []
+      summary: Terima pembayaran kunjungan (idempoten, kunci akun)
+      tags:
+      - cashier
+  /cashier/banks:
+    get:
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+      security:
+      - BearerAuth: []
+      summary: List cashier banks (lazy-seed 20 defaults)
+      tags:
+      - cashier
+    post:
+      consumes:
+      - application/json
+      parameters:
+      - description: Bank
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/server.createCashierBankRequest'
+      produces:
+      - application/json
+      responses:
+        "201":
+          description: Created
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "409":
+          description: Conflict
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Create a cashier bank
+      tags:
+      - cashier
+  /cashier/banks/{id}:
+    delete:
+      parameters:
+      - description: Bank UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      responses:
+        "204":
+          description: No Content
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "409":
+          description: Conflict
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Delete a cashier bank (sistem tidak dapat dihapus; dipakai → 409)
+      tags:
+      - cashier
+    patch:
+      consumes:
+      - application/json
+      parameters:
+      - description: Bank UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Patch data + row_version
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/server.updateCashierBankRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "409":
+          description: Conflict
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Patch a cashier bank (optimistic row_version)
+      tags:
+      - cashier
+  /cashier/deposits/cash-refund:
+    post:
+      consumes:
+      - application/json
+      parameters:
+      - description: Person + amount + reason
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/server.depositCashRefundReq'
+      produces:
+      - application/json
+      responses:
+        "201":
+          description: Created
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+      security:
+      - BearerAuth: []
+      summary: Kembalikan saldo uang muka tunai — Bukti Pengeluaran BK- (AC-30)
+      tags:
+      - cashier
+  /cashier/deposits/topup:
+    post:
+      consumes:
+      - application/json
+      parameters:
+      - description: Topup
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/server.cashierTopupReq'
+      produces:
+      - application/json
+      responses:
+        "201":
+          description: Created
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+      security:
+      - BearerAuth: []
+      summary: Topup uang muka pasien tanpa kunjungan (kwitansi RT tanpa alokasi)
+      tags:
+      - cashier
+  /cashier/payment-methods:
+    get:
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+      security:
+      - BearerAuth: []
+      summary: List cashier payment methods (lazy-seed 5 defaults)
+      tags:
+      - cashier
+    post:
+      consumes:
+      - application/json
+      parameters:
+      - description: Payment method
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/server.createCashierPaymentMethodRequest'
+      produces:
+      - application/json
+      responses:
+        "201":
+          description: Created
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "409":
+          description: Conflict
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Create a cashier payment method
+      tags:
+      - cashier
+  /cashier/payment-methods/{id}:
+    delete:
+      parameters:
+      - description: Payment method UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      responses:
+        "204":
+          description: No Content
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "409":
+          description: Conflict
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Delete a cashier payment method (blocked when in use)
+      tags:
+      - cashier
+    patch:
+      consumes:
+      - application/json
+      parameters:
+      - description: Payment method UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Patch data + row_version
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/server.updateCashierPaymentMethodRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "409":
+          description: Conflict
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Patch a cashier payment method (optimistic row_version)
+      tags:
+      - cashier
+  /cashier/payments/{id}:
+    get:
+      parameters:
+      - description: Payment UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Payload kwitansi satu pembayaran (spec §T.4h)
+      tags:
+      - cashier
+  /cashier/payments/{id}/void:
+    post:
+      consumes:
+      - application/json
+      parameters:
+      - description: Payment UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Void reason
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/server.cashierVoidReq'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "409":
+          description: Conflict
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Batalkan kwitansi kasir (baris cermin mirror penuh)
+      tags:
+      - cashier
+  /cashier/reasons:
+    get:
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+      security:
+      - BearerAuth: []
+      summary: List cashier reasons (lazy-seed 37 system rows)
+      tags:
+      - cashier
+    post:
+      consumes:
+      - application/json
+      parameters:
+      - description: Reason
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/server.createCashierReasonRequest'
+      produces:
+      - application/json
+      responses:
+        "201":
+          description: Created
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "409":
+          description: Conflict
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Create a cashier reason (code optional — derived from name)
+      tags:
+      - cashier
+  /cashier/reasons/{id}:
+    delete:
+      parameters:
+      - description: Reason UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      responses:
+        "204":
+          description: No Content
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "409":
+          description: Conflict
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Delete a cashier reason (sistem tidak dapat dihapus; dipakai → 409)
+      tags:
+      - cashier
+    patch:
+      consumes:
+      - application/json
+      parameters:
+      - description: Reason UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Patch data + row_version
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/server.updateCashierReasonRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "409":
+          description: Conflict
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Patch a cashier reason (optimistic row_version; sistem tak boleh pindah
+        kategori)
+      tags:
+      - cashier
+  /cashier/refund-requests:
+    get:
+      parameters:
+      - description: requested|decided
+        in: query
+        name: status
+        type: string
+      - description: Offset
+        in: query
+        name: offset
+        type: integer
+      - description: Limit
+        in: query
+        name: limit
+        type: integer
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+      security:
+      - BearerAuth: []
+      summary: Antrean pengembalian dana (visibilitas per izin)
+      tags:
+      - cashier
+    post:
+      consumes:
+      - application/json
+      parameters:
+      - description: Refund request
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/server.refundRequestReq'
+      produces:
+      - application/json
+      responses:
+        "201":
+          description: Created
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+      security:
+      - BearerAuth: []
+      summary: Ajukan pengembalian dana non-tunai (idempoten)
+      tags:
+      - cashier
+  /cashier/refund-requests/{id}/decide:
+    post:
+      consumes:
+      - application/json
+      parameters:
+      - description: Refund request UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Decision
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/server.refundDecideReq'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+      security:
+      - BearerAuth: []
+      summary: Putuskan pengajuan pengembalian (dibayar / ditolak)
+      tags:
+      - cashier
+  /cashier/sessions:
+    get:
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Daftar sesi berjalan merchant (status=active)
+      tags:
+      - cashier
+    post:
+      consumes:
+      - application/json
+      parameters:
+      - description: Opening float
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/server.openSessionReq'
+      produces:
+      - application/json
+      responses:
+        "201":
+          description: Created
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "409":
+          description: Conflict
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Buka sesi kas (shift) — satu sesi open per kasir per merchant
+      tags:
+      - cashier
+  /cashier/sessions/{id}:
+    get:
+      parameters:
+      - description: Session UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Detail satu sesi + events + movements
+      tags:
+      - cashier
+  /cashier/sessions/{id}/cash-in:
+    post:
+      consumes:
+      - application/json
+      parameters:
+      - description: Session UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Kas masuk
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/server.cashInReq'
+      produces:
+      - application/json
+      responses:
+        "201":
+          description: Created
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "409":
+          description: Conflict
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Kas masuk brankas → laci (idempoten request_id)
+      tags:
+      - cashier
+  /cashier/sessions/{id}/close:
+    post:
+      consumes:
+      - application/json
+      parameters:
+      - description: Session UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Hitung fisik
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/server.closeSessionReq'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "409":
+          description: Conflict
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Tutup sesi kas (self / supervisor blind / threshold)
+      tags:
+      - cashier
+  /cashier/sessions/{id}/force-close:
+    post:
+      consumes:
+      - application/json
+      parameters:
+      - description: Session UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Alasan tutup paksa
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/server.forceCloseSessionReq'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "409":
+          description: Conflict
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Tutup paksa shift verifier (tanpa hitungan kasir)
+      tags:
+      - cashier
+  /cashier/sessions/{id}/movements:
+    get:
+      parameters:
+      - description: Session UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Daftar pergerakan kas satu sesi (urut waktu)
+      tags:
+      - cashier
+  /cashier/sessions/{id}/movements/{mid}/void:
+    post:
+      consumes:
+      - application/json
+      parameters:
+      - description: Session UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Movement UUID
+        in: path
+        name: mid
+        required: true
+        type: string
+      - description: Void
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/server.voidMovementReq'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "409":
+          description: Conflict
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Koreksi pergerakan kas dengan baris cermin ber-alasan
+      tags:
+      - cashier
+  /cashier/sessions/{id}/setoran:
+    post:
+      consumes:
+      - application/json
+      parameters:
+      - description: Session UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Setoran
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/server.setoranReq'
+      produces:
+      - application/json
+      responses:
+        "201":
+          description: Created
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "409":
+          description: Conflict
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Setoran laci → brankas/bank (idempoten request_id)
+      tags:
+      - cashier
+  /cashier/sessions/{id}/verify:
+    post:
+      consumes:
+      - application/json
+      parameters:
+      - description: Session UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Keputusan verifikasi
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/server.verifySessionReq'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "409":
+          description: Conflict
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Verifikasi tutup shift — terima (closed) / tolak (reopen open)
+      tags:
+      - cashier
+  /cashier/sessions/{id}/x-report:
+    get:
+      parameters:
+      - description: Session UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "409":
+          description: Conflict
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: X-report shift berjalan (mencatat event x_report)
+      tags:
+      - cashier
+  /cashier/sessions/me:
+    get:
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+      security:
+      - BearerAuth: []
+      summary: Sesi berjalan milik peminta — open atau pending verifikasi (data null
+        bila tidak ada)
+      tags:
+      - cashier
+  /cashier/sessions/mine:
+    get:
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+      security:
+      - BearerAuth: []
+      summary: Riwayat sesi milik peminta (open + pending + 10 closed terakhir)
+      tags:
+      - cashier
+  /cashier/settings:
+    get:
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+      security:
+      - BearerAuth: []
+      summary: Baca setting kasir merchant (lazy create baris default)
+      tags:
+      - cashier
+    put:
+      consumes:
+      - application/json
+      parameters:
+      - description: Setting
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/server.cashierSettingsPatch'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+        "409":
+          description: Conflict
+          schema:
+            $ref: '#/definitions/server.apiErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Ubah sebagian setting kasir merchant (lazy create + patch COALESCE
+        + row_version)
+      tags:
+      - cashier
   /charges/{id}/performers:
     put:
       consumes:
@@ -23017,6 +24391,154 @@ paths:
       summary: Void a posted repack (reversal pairs, HPP untouched)
       tags:
       - inventory
+  /reports/cash/daily:
+    get:
+      parameters:
+      - description: Active merchant UUID
+        in: header
+        name: X-Merchant-ID
+        required: true
+        type: string
+      - description: YYYY-MM-DD (zona merchant, inklusif)
+        in: query
+        name: from
+        required: true
+        type: string
+      - description: YYYY-MM-DD (zona merchant, inklusif)
+        in: query
+        name: to
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+      security:
+      - BearerAuth: []
+      summary: Laporan kas harian per metode + ringkasan kas laci
+      tags:
+      - cashier
+  /reports/cash/per-user:
+    get:
+      parameters:
+      - description: Active merchant UUID
+        in: header
+        name: X-Merchant-ID
+        required: true
+        type: string
+      - description: YYYY-MM-DD (zona merchant, inklusif)
+        in: query
+        name: from
+        required: true
+        type: string
+      - description: YYYY-MM-DD (zona merchant, inklusif)
+        in: query
+        name: to
+        required: true
+        type: string
+      - description: Filter kasir (UUID)
+        in: query
+        name: user_id
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+      security:
+      - BearerAuth: []
+      summary: Rekap transaksi per kasir dalam rentang
+      tags:
+      - cashier
+  /reports/cash/sessions:
+    get:
+      parameters:
+      - description: Active merchant UUID
+        in: header
+        name: X-Merchant-ID
+        required: true
+        type: string
+      - description: YYYY-MM-DD (zona merchant, inklusif)
+        in: query
+        name: from
+        required: true
+        type: string
+      - description: YYYY-MM-DD (zona merchant, inklusif)
+        in: query
+        name: to
+        required: true
+        type: string
+      - description: Filter kasir (UUID)
+        in: query
+        name: user_id
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+      security:
+      - BearerAuth: []
+      summary: Daftar sesi kas dalam rentang
+      tags:
+      - cashier
+  /reports/cash/transactions:
+    get:
+      parameters:
+      - description: Active merchant UUID
+        in: header
+        name: X-Merchant-ID
+        required: true
+        type: string
+      - description: YYYY-MM-DD (zona merchant, inklusif)
+        in: query
+        name: from
+        required: true
+        type: string
+      - description: YYYY-MM-DD (zona merchant, inklusif)
+        in: query
+        name: to
+        required: true
+        type: string
+      - description: receipt|receipt_void|cash_out|setoran|setoran_void|cash_in|cash_in_void|voids
+        in: query
+        name: kind
+        type: string
+      - description: Filter metode (UUID)
+        in: query
+        name: method_id
+        type: string
+      - description: Filter kasir (UUID)
+        in: query
+        name: user_id
+        type: string
+      - description: Default 0
+        in: query
+        name: offset
+        type: integer
+      - description: Default 20, maks 100
+        in: query
+        name: limit
+        type: integer
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/server.apiResponse'
+      security:
+      - BearerAuth: []
+      summary: Buku transaksi kasir (ledger UNION ALL)
+      tags:
+      - cashier
   /role-templates:
     get:
       produces:

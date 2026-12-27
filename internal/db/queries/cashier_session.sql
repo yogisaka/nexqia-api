@@ -31,6 +31,19 @@ WHERE merchant_id = sqlc.arg('merchant_id')::uuid
   AND status <> 'closed'
 ORDER BY opened_at;
 
+-- name: GetActiveSessionByUser :one
+-- Sesi BERJALAN milik satu kasir: open ATAU pending_verification — dipakai
+-- GET /cashier/sessions/me (known issue 27 Des 2026: sesi pending milik
+-- sendiri harus tetap terlihat; guard pembayaran tetap memakai
+-- GetOpenSessionByUser yang hanya 'open'). uq_cash_session_active menjamin
+-- maksimal satu baris <> closed per (merchant, user) — LIMIT 1 pengaman.
+SELECT * FROM cashier.cash_session
+WHERE merchant_id = sqlc.arg('merchant_id')::uuid
+  AND user_id = sqlc.arg('user_id')::uuid
+  AND status IN ('open', 'pending_verification')
+ORDER BY opened_at DESC
+LIMIT 1;
+
 -- name: ListSessionsByUser :many
 SELECT * FROM cashier.cash_session
 WHERE merchant_id = sqlc.arg('merchant_id')::uuid

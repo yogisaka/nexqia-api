@@ -646,11 +646,14 @@ func TestCashierSession_OtherUserActive(t *testing.T) {
 	}
 
 	// sesi owner masuk pending_verification (blind close disetujui proses
-	// verifikasi); /me hanya menyaring status 'open' → null.
+	// verifikasi); /me kini TETAP menunjukkan sesi pending milik sendiri
+	// (fix known issue 27 Des 2026 — dulu null → ShiftTab tampilkan form
+	// buka → 409 menggantung).
 	sessSQLPending(t, w, own["id"].(string))
 	status, out = qeRequest(t, e, http.MethodGet, "/api/v1/cashier/sessions/me", nil)
-	if status != http.StatusOK || out["data"] != nil {
-		t.Fatalf("owner me pending = %d %v, want null", status, out)
+	me := payMapData(t, status, out, http.StatusOK)
+	if me["id"] != own["id"] || me["status"] != "pending_verification" {
+		t.Fatalf("owner me pending = %v, want id %v status pending_verification", me, own["id"])
 	}
 
 	// buka lagi saat sesi sendiri masih <>closed → 409 pesan kontrak
@@ -664,6 +667,49 @@ func TestCashierSession_OtherUserActive(t *testing.T) {
 	status, out = sessPost(t, w, staffToken, "/api/v1/cashier/sessions", map[string]any{"opening_float": "0.00"})
 	if status != http.StatusConflict || sessErr(t, out) != "open cash session exists" {
 		t.Fatalf("second own open = %d %v", status, out)
+	}
+}
+
+// TestCashierSession_OpenCrossMerchant — bukti known issue (3b) 27 Des 2026:
+// open-check dan uq_cash_session_active konsisten ber-scope merchant — sesi
+// <>closed milik sendiri di merchant lain TIDAK memblokir buka sesi (201),
+// duplikat di merchant yang sama tetap 409, dan /me ber-scope merchant.
+func TestCashierSession_OpenCrossMerchant(t *testing.T) {
+	w := sessNewWorld(t, "xmerch")
+	e := w.qeEnv
+	ctx := context.Background()
+
+	// merchant kedua milik company yang sama, dibuat lewat endpoint asli.
+	m2 := createTenantMerchant(t, ctx, w.pool, w.router, w.token, w.cookie, w.companyID, "Sess XM2")
+
+	// sesi open di merchant pertama.
+	status, out := sessOpen(t, e, "0.00")
+	m1sess := payMapData(t, status, out, http.StatusCreated)
+
+	// buka sesi di merchant kedua dengan sesi m1 masih terbuka → 201
+	// (SEBELUM verifikasi ini: dugaan 409 lintas-merchant; buktinya tidak).
+	status, out = qeRequestToken(t, w.router, http.MethodPost, "/api/v1/cashier/sessions",
+		w.token, w.companyID, m2, map[string]any{"opening_float": "0.00"})
+	m2sess := payMapData(t, status, out, http.StatusCreated)
+	if m2sess["id"] == m1sess["id"] {
+		t.Fatalf("m2 session = m1 session id")
+	}
+
+	// duplikat di merchant yang sama tetap 409 pesan kontrak.
+	status, out = sessOpen(t, e, "0.00")
+	if status != http.StatusConflict || sessErr(t, out) != "open cash session exists" {
+		t.Fatalf("second own open m1 = %d %v", status, out)
+	}
+
+	// /me ber-scope merchant: di m1 → sesi m1; di m2 → sesi m2.
+	status, out = qeRequest(t, e, http.MethodGet, "/api/v1/cashier/sessions/me", nil)
+	if me := payMapData(t, status, out, http.StatusOK); me["id"] != m1sess["id"] {
+		t.Fatalf("m1 me = %v, want %v", me, m1sess["id"])
+	}
+	status, out = qeRequestToken(t, w.router, http.MethodGet, "/api/v1/cashier/sessions/me",
+		w.token, w.companyID, m2, nil)
+	if me := payMapData(t, status, out, http.StatusOK); me["id"] != m2sess["id"] {
+		t.Fatalf("m2 me = %v, want %v", me, m2sess["id"])
 	}
 }
 

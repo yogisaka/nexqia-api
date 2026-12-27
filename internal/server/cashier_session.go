@@ -561,7 +561,7 @@ func CreateCashierSessionHandler(c *gin.Context) {
 }
 
 // GetMyOpenSessionHandler godoc
-// @Summary Sesi open milik peminta (data null bila tidak ada)
+// @Summary Sesi berjalan milik peminta — open atau pending verifikasi (data null bila tidak ada)
 // @Tags cashier
 // @Produce json
 // @Security BearerAuth
@@ -574,7 +574,10 @@ func GetMyOpenSessionHandler(c *gin.Context) {
 	}
 	q := sqlcgen.New(TxFromContext(c))
 	ctx := c.Request.Context()
-	sess, err := q.GetOpenSessionByUser(ctx, sqlcgen.GetOpenSessionByUserParams{
+	// Sesi pending_verification milik sendiri ikut dikembalikan (known issue
+	// 27 Des 2026): tanpa itu ShiftTab menampilkan form buka → 409 menggantung.
+	// Guard pembayaran tetap GetOpenSessionByUser (open murni).
+	sess, err := q.GetActiveSessionByUser(ctx, sqlcgen.GetActiveSessionByUserParams{
 		MerchantID: merchantID, UserID: AuthUserID(c),
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
