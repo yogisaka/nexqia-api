@@ -197,6 +197,17 @@ func TestCashierReport_DailyAndStats(t *testing.T) {
 	if tr := repFind(t, rows, "method_name", "Transfer Bank"); tr["cash_in"] != "50000.00" {
 		t.Fatalf("Transfer row = %v", tr)
 	}
+	// Paginasi (gelombang pasca-gate #3): limit memotong, total = 2 grup
+	// metode; urut nama → "Transfer Bank" baris 0, "Tunai" baris 1.
+	status, out = repGet(t, e, e.token, "/api/v1/reports/cash/daily?from="+today+"&to="+today+"&limit=1")
+	payMapData(t, status, out, http.StatusOK)
+	if rows = repRows(t, out); len(rows) != 1 || rows[0]["method_name"] != "Transfer Bank" || repTotal(t, out) != 2 {
+		t.Fatalf("daily limit=1 rows=%v total=%v", rows, repTotal(t, out))
+	}
+	status, out = repGet(t, e, e.token, "/api/v1/reports/cash/daily?from="+today+"&to="+today+"&limit=1&offset=1")
+	if rows = repRows(t, out); len(rows) != 1 || rows[0]["method_name"] != "Tunai" {
+		t.Fatalf("daily limit=1 offset=1 = %v", rows)
+	}
 	sum := repSub(t, out, "summary")
 	if sum["total_received"] != "150000.00" || sum["cash_on_hand"] != "600000.00" {
 		t.Fatalf("summary = %v", sum)
@@ -463,6 +474,13 @@ func TestCashierReport_SessionsAndPerUser(t *testing.T) {
 	if rowB["status"] != "closed" || rowB["counted_cash"] != "60000.00" || rowB["variance"] != "5000.00" || rowB["closed_at"] == nil {
 		t.Fatalf("session B = %v", rowB)
 	}
+	// Paginasi (gelombang pasca-gate #3): limit=1&offset=1 → sesi kedua
+	// (urut opened_at), total tetap 2.
+	status, out = repGet(t, e, e.token, "/api/v1/reports/cash/sessions?from="+today+"&to="+today+"&limit=1&offset=1")
+	payMapData(t, status, out, http.StatusOK)
+	if rows = repRows(t, out); len(rows) != 1 || rows[0]["id"] != sessBID || repTotal(t, out) != 2 {
+		t.Fatalf("sessions limit=1 offset=1 = %v total=%v", rows, repTotal(t, out))
+	}
 	// Filter user_id menyaring.
 	status, out = repGet(t, e, e.token, "/api/v1/reports/cash/sessions?from="+today+"&to="+today+"&user_id="+staffAID)
 	rows = repRows(t, out)
@@ -486,6 +504,13 @@ func TestCashierReport_SessionsAndPerUser(t *testing.T) {
 	}
 	if pu["void_count"] != float64(1) || pu["refund_total"] != "35000.00" {
 		t.Fatalf("per-user void/refund = %v", pu)
+	}
+	// Paginasi (gelombang pasca-gate #3): offset melewati baris terakhir →
+	// halaman kosong, total tetap 1.
+	status, out = repGet(t, e, e.token, "/api/v1/reports/cash/per-user?from="+today+"&to="+today+"&limit=1&offset=1")
+	payMapData(t, status, out, http.StatusOK)
+	if rows = repRows(t, out); len(rows) != 0 || repTotal(t, out) != 1 {
+		t.Fatalf("per-user offset melewati akhir rows=%d total=%v", len(rows), repTotal(t, out))
 	}
 
 	// Tanpa izin → 403 pada kedua endpoint.

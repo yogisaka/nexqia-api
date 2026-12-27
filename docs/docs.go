@@ -31862,6 +31862,18 @@ const docTemplate = `{
                         "name": "to",
                         "in": "query",
                         "required": true
+                    },
+                    {
+                        "type": "integer",
+                        "description": "Default 0",
+                        "name": "offset",
+                        "in": "query"
+                    },
+                    {
+                        "type": "integer",
+                        "description": "Default 20, maks 100",
+                        "name": "limit",
+                        "in": "query"
                     }
                 ],
                 "responses": {
@@ -31915,6 +31927,18 @@ const docTemplate = `{
                         "description": "Filter kasir (UUID)",
                         "name": "user_id",
                         "in": "query"
+                    },
+                    {
+                        "type": "integer",
+                        "description": "Default 0",
+                        "name": "offset",
+                        "in": "query"
+                    },
+                    {
+                        "type": "integer",
+                        "description": "Default 20, maks 100",
+                        "name": "limit",
+                        "in": "query"
                     }
                 ],
                 "responses": {
@@ -31967,6 +31991,18 @@ const docTemplate = `{
                         "type": "string",
                         "description": "Filter kasir (UUID)",
                         "name": "user_id",
+                        "in": "query"
+                    },
+                    {
+                        "type": "integer",
+                        "description": "Default 0",
+                        "name": "offset",
+                        "in": "query"
+                    },
+                    {
+                        "type": "integer",
+                        "description": "Default 20, maks 100",
+                        "name": "limit",
                         "in": "query"
                     }
                 ],

@@ -116,6 +116,8 @@ func repDay(d pgtype.Date) string {
 // @Param X-Merchant-ID header string true "Active merchant UUID"
 // @Param from query string true "YYYY-MM-DD (zona merchant, inklusif)"
 // @Param to query string true "YYYY-MM-DD (zona merchant, inklusif)"
+// @Param offset query integer false "Default 0"
+// @Param limit query integer false "Default 20, maks 100"
 // @Success 200 {object} apiResponse
 // @Router /reports/cash/daily [get]
 func ReportCashDailyHandler(c *gin.Context) {
@@ -123,7 +125,16 @@ func ReportCashDailyHandler(c *gin.Context) {
 	if !ok {
 		return
 	}
+	limit, offset := repPageParams(c)
 	rows, err := q.ReportCashDaily(ctx, sqlcgen.ReportCashDailyParams{
+		MerchantID: merchantID, DateFrom: dateFrom, DateTo: dateTo,
+		Limit: limit, Offset: offset,
+	})
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	total, err := q.CountReportCashDaily(ctx, sqlcgen.CountReportCashDailyParams{
 		MerchantID: merchantID, DateFrom: dateFrom, DateTo: dateTo,
 	})
 	if err != nil {
@@ -177,7 +188,8 @@ func ReportCashDailyHandler(c *gin.Context) {
 		})
 	}
 	c.JSON(http.StatusOK, gin.H{"data": gin.H{
-		"rows": out,
+		"rows":  out,
+		"total": total,
 		"summary": gin.H{
 			"total_received": numStr2(sum.TotalReceived),
 			"cash_on_hand":   formatCents(cashOnHand),
@@ -196,6 +208,8 @@ func ReportCashDailyHandler(c *gin.Context) {
 // @Param from query string true "YYYY-MM-DD (zona merchant, inklusif)"
 // @Param to query string true "YYYY-MM-DD (zona merchant, inklusif)"
 // @Param user_id query string false "Filter kasir (UUID)"
+// @Param offset query integer false "Default 0"
+// @Param limit query integer false "Default 20, maks 100"
 // @Success 200 {object} apiResponse
 // @Router /reports/cash/sessions [get]
 func ReportCashSessionsHandler(c *gin.Context) {
@@ -210,7 +224,16 @@ func ReportCashSessionsHandler(c *gin.Context) {
 			return
 		}
 	}
+	limit, offset := repPageParams(c)
 	rows, err := q.ReportCashSessions(ctx, sqlcgen.ReportCashSessionsParams{
+		MerchantID: merchantID, DateFrom: dateFrom, DateTo: dateTo, UserID: userID,
+		Limit: limit, Offset: offset,
+	})
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	total, err := q.CountReportCashSessions(ctx, sqlcgen.CountReportCashSessionsParams{
 		MerchantID: merchantID, DateFrom: dateFrom, DateTo: dateTo, UserID: userID,
 	})
 	if err != nil {
@@ -233,7 +256,7 @@ func ReportCashSessionsHandler(c *gin.Context) {
 			"setoran":       numStr2(r.Setoran),
 		})
 	}
-	c.JSON(http.StatusOK, gin.H{"data": gin.H{"rows": out}})
+	c.JSON(http.StatusOK, gin.H{"data": gin.H{"rows": out, "total": total}})
 }
 
 // ReportCashPerUserHandler godoc
@@ -245,6 +268,8 @@ func ReportCashSessionsHandler(c *gin.Context) {
 // @Param from query string true "YYYY-MM-DD (zona merchant, inklusif)"
 // @Param to query string true "YYYY-MM-DD (zona merchant, inklusif)"
 // @Param user_id query string false "Filter kasir (UUID)"
+// @Param offset query integer false "Default 0"
+// @Param limit query integer false "Default 20, maks 100"
 // @Success 200 {object} apiResponse
 // @Router /reports/cash/per-user [get]
 func ReportCashPerUserHandler(c *gin.Context) {
@@ -259,7 +284,16 @@ func ReportCashPerUserHandler(c *gin.Context) {
 			return
 		}
 	}
+	limit, offset := repPageParams(c)
 	rows, err := q.ReportCashPerUser(ctx, sqlcgen.ReportCashPerUserParams{
+		MerchantID: merchantID, DateFrom: dateFrom, DateTo: dateTo, UserID: userID,
+		Limit: limit, Offset: offset,
+	})
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	total, err := q.CountReportCashPerUser(ctx, sqlcgen.CountReportCashPerUserParams{
 		MerchantID: merchantID, DateFrom: dateFrom, DateTo: dateTo, UserID: userID,
 	})
 	if err != nil {
@@ -301,7 +335,7 @@ func ReportCashPerUserHandler(c *gin.Context) {
 			"refund_total":   numStr2(refund),
 		})
 	}
-	c.JSON(http.StatusOK, gin.H{"data": gin.H{"rows": out}})
+	c.JSON(http.StatusOK, gin.H{"data": gin.H{"rows": out, "total": total}})
 }
 
 // reportTxKinds = nilai ?kind= yang sah: 7 kind ledger + agregat "voids".

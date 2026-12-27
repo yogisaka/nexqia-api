@@ -24409,6 +24409,14 @@ paths:
         name: to
         required: true
         type: string
+      - description: Default 0
+        in: query
+        name: offset
+        type: integer
+      - description: Default 20, maks 100
+        in: query
+        name: limit
+        type: integer
       produces:
       - application/json
       responses:
@@ -24443,6 +24451,14 @@ paths:
         in: query
         name: user_id
         type: string
+      - description: Default 0
+        in: query
+        name: offset
+        type: integer
+      - description: Default 20, maks 100
+        in: query
+        name: limit
+        type: integer
       produces:
       - application/json
       responses:
@@ -24477,6 +24493,14 @@ paths:
         in: query
         name: user_id
         type: string
+      - description: Default 0
+        in: query
+        name: offset
+        type: integer
+      - description: Default 20, maks 100
+        in: query
+        name: limit
+        type: integer
       produces:
       - application/json
       responses:

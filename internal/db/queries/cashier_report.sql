@@ -6,6 +6,7 @@
 -- pembatalan menetralkan baris aslinya.
 
 -- name: ReportCashDaily :many
+-- Paginasi (gelombang pasca-gate #3): rentang bebas bisa banyak metode.
 SELECT pl.method_id, m.name AS method_name,
        COALESCE(SUM(pl.amount) FILTER (WHERE pl.direction = 'in'), 0)::numeric AS cash_in,
        COALESCE(SUM(pl.amount) FILTER (WHERE pl.direction = 'out'), 0)::numeric AS cash_out,
@@ -16,7 +17,16 @@ JOIN cashier.payment_method m ON m.id = pl.method_id
 WHERE p.merchant_id = sqlc.arg('merchant_id')::uuid
   AND p.tx_day BETWEEN sqlc.arg('date_from')::date AND sqlc.arg('date_to')::date
 GROUP BY pl.method_id, m.name
-ORDER BY m.name;
+ORDER BY m.name
+LIMIT sqlc.arg('limit') OFFSET sqlc.arg('offset');
+
+-- name: CountReportCashDaily :one
+-- Pendamping ReportCashDaily: cacah grup metode, filter identik.
+SELECT COUNT(DISTINCT pl.method_id) AS count
+FROM operations.payment_line pl
+JOIN operations.payment p ON p.id = pl.payment_id
+WHERE p.merchant_id = sqlc.arg('merchant_id')::uuid
+  AND p.tx_day BETWEEN sqlc.arg('date_from')::date AND sqlc.arg('date_to')::date;
 
 -- name: ReportCashSummary :one
 -- void_count = jumlah KWITANSI dibatalkan (baris cermin pl.reversal_of),
@@ -73,10 +83,21 @@ LEFT JOIN LATERAL (
 WHERE s.merchant_id = sqlc.arg('merchant_id')::uuid
   AND s.opened_day BETWEEN sqlc.arg('date_from')::date AND sqlc.arg('date_to')::date
   AND (sqlc.narg('user_id')::uuid IS NULL OR s.user_id = sqlc.narg('user_id')::uuid)
-ORDER BY s.opened_at;
+ORDER BY s.opened_at
+LIMIT sqlc.arg('limit') OFFSET sqlc.arg('offset');
+
+-- name: CountReportCashSessions :one
+-- Pendamping ReportCashSessions: cacah sesi, filter identik (LATERAL tidak
+-- memengaruhi cacah baris).
+SELECT COUNT(*) AS count
+FROM cashier.cash_session s
+WHERE s.merchant_id = sqlc.arg('merchant_id')::uuid
+  AND s.opened_day BETWEEN sqlc.arg('date_from')::date AND sqlc.arg('date_to')::date
+  AND (sqlc.narg('user_id')::uuid IS NULL OR s.user_id = sqlc.narg('user_id')::uuid);
 
 -- name: ReportCashPerUser :many
 -- Per user dalam rentang payment.tx_day; baris cermin ikut (NET).
+-- ORDER BY user_name wajib: paginasi butuh urutan deterministik.
 SELECT p.recorded_by AS user_id, COALESCE(up.full_name, u.username) AS user_name,
        COUNT(DISTINCT p.id) AS tx_count,
        COALESCE(SUM(pl.cash_total), 0)::numeric AS cash_total,
@@ -94,7 +115,17 @@ LEFT JOIN LATERAL (
 WHERE p.merchant_id = sqlc.arg('merchant_id')::uuid
   AND p.tx_day BETWEEN sqlc.arg('date_from')::date AND sqlc.arg('date_to')::date
   AND (sqlc.narg('user_id')::uuid IS NULL OR p.recorded_by = sqlc.narg('user_id')::uuid)
-GROUP BY p.recorded_by, COALESCE(up.full_name, u.username);
+GROUP BY p.recorded_by, COALESCE(up.full_name, u.username)
+ORDER BY user_name
+LIMIT sqlc.arg('limit') OFFSET sqlc.arg('offset');
+
+-- name: CountReportCashPerUser :one
+-- Pendamping ReportCashPerUser: cacah kasir aktif, filter identik.
+SELECT COUNT(DISTINCT p.recorded_by) AS count
+FROM operations.payment p
+WHERE p.merchant_id = sqlc.arg('merchant_id')::uuid
+  AND p.tx_day BETWEEN sqlc.arg('date_from')::date AND sqlc.arg('date_to')::date
+  AND (sqlc.narg('user_id')::uuid IS NULL OR p.recorded_by = sqlc.narg('user_id')::uuid);
 
 -- name: CountPaymentVoidsPerUser :many
 -- Jumlah kwitansi yang dibatalkan per voided_by dalam rentang (pendamping
