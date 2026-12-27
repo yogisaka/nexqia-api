@@ -135,3 +135,90 @@ LEFT JOIN core.app_user u ON u.id = s.submitted_by
 LEFT JOIN core.person up ON up.id = u.person_id
 WHERE s.merchant_id = sqlc.arg('merchant_id')::uuid
   AND s.period_year = sqlc.arg('year')::int AND s.period_month = sqlc.arg('month')::int;
+
+-- name: SipnapSpecialRows :many
+-- Laporan khusus Morfin/Petidin per penyerahan (form resmi SIPNAP): pasien + alamat, dokter +
+-- alamat (snapshot), produk, jumlah, dan sisa = saldo item tepat setelah penyerahan baris itu
+-- (seluruh riwayat, urutan created_at,id). dm = move dispense terakhir baris ini.
+SELECT
+    rx.id AS prescription_id,
+    rx.prescription_no,
+    rx.dispensed_at,
+    per.full_name AS patient_name,
+    per.medical_record_no,
+    per.address AS patient_address,
+    COALESCE(btrim(rx.prescriber_snapshot->>'name'), '')::text AS doctor_name,
+    COALESCE(btrim(rx.prescriber_snapshot->>'address'), '')::text AS doctor_address,
+    i.id AS item_id,
+    i.name AS item_name,
+    u.name AS unit_name,
+    li.quantity::text AS qty,
+    CASE WHEN dm.id IS NULL THEN NULL
+         ELSE (SELECT COALESCE(SUM(m2.quantity), 0)::text
+                 FROM inventory.stock_move m2
+                WHERE m2.merchant_id = rx.merchant_id AND m2.item_id = li.item_id
+                  AND (m2.created_at, m2.id) <= (dm.created_at, dm.id)) END AS remaining
+FROM pharmacy.prescription_item li
+JOIN pharmacy.prescription rx ON rx.id = li.prescription_id
+JOIN operations.admission ad ON ad.id = rx.admission_id
+JOIN core.person per ON per.id = ad.person_id
+JOIN inventory.item i ON i.id = li.item_id
+LEFT JOIN inventory.unit u ON u.id = i.base_unit_id
+LEFT JOIN LATERAL (
+    SELECT m3.created_at, m3.id
+    FROM inventory.stock_move m3
+    WHERE m3.merchant_id = rx.merchant_id AND m3.ref_type = 'dispense' AND m3.ref_id = rx.id
+      AND m3.item_id = li.item_id
+    ORDER BY m3.created_at DESC, m3.id DESC
+    LIMIT 1
+) dm ON true
+WHERE rx.merchant_id = sqlc.arg('merchant_id')::uuid
+  AND li.line_status = 'dispensed'
+  AND rx.status = 'dispensed'
+  AND rx.dispensed_at >= sqlc.arg('start_ts')::timestamptz AND rx.dispensed_at < sqlc.arg('end_ts')::timestamptz
+  AND EXISTS (SELECT 1 FROM inventory.item_ingredient ing
+               WHERE ing.item_id = i.id
+                 AND (ing.ingredient_name ILIKE 'morfin%' OR ing.ingredient_name ILIKE 'petidin%'))
+ORDER BY rx.dispensed_at DESC, rx.prescription_no, li.id
+LIMIT sqlc.arg('lim')::int OFFSET sqlc.arg('off')::int;
+
+-- name: SipnapSpecialCount :one
+SELECT COUNT(*)::int AS total
+FROM pharmacy.prescription_item li
+JOIN pharmacy.prescription rx ON rx.id = li.prescription_id
+JOIN inventory.item i ON i.id = li.item_id
+WHERE rx.merchant_id = sqlc.arg('merchant_id')::uuid
+  AND li.line_status = 'dispensed'
+  AND rx.status = 'dispensed'
+  AND rx.dispensed_at >= sqlc.arg('start_ts')::timestamptz AND rx.dispensed_at < sqlc.arg('end_ts')::timestamptz
+  AND EXISTS (SELECT 1 FROM inventory.item_ingredient ing
+               WHERE ing.item_id = i.id
+                 AND (ing.ingredient_name ILIKE 'morfin%' OR ing.ingredient_name ILIKE 'petidin%'));
+
+-- name: SipnapListSubmissions :many
+-- Pelaporan periode dalam jendela [from_year/from_month .. to_year/to_month] (inklusif), terbaru dulu.
+SELECT s.period_year, s.period_month, s.status, s.note, s.submitted_at, s.submitted_by, COALESCE(up.full_name, u.username) AS submitted_by_name
+FROM reporting.sipnap_submission s
+LEFT JOIN core.app_user u ON u.id = s.submitted_by
+LEFT JOIN core.person up ON up.id = u.person_id
+WHERE s.merchant_id = sqlc.arg('merchant_id')::uuid
+  AND (s.period_year > sqlc.arg('from_year')::int
+       OR (s.period_year = sqlc.arg('from_year')::int AND s.period_month >= sqlc.arg('from_month')::int))
+  AND (s.period_year < sqlc.arg('to_year')::int
+       OR (s.period_year = sqlc.arg('to_year')::int AND s.period_month <= sqlc.arg('to_month')::int))
+ORDER BY s.period_year DESC, s.period_month DESC;
+
+-- name: SipnapUpsertSubmission :one
+-- Satu baris per merchant+periode: timpa status/catatan/pelapor, submitted_at = sekarang.
+INSERT INTO reporting.sipnap_submission
+    (company_id, merchant_id, period_year, period_month, status, note, submitted_at, submitted_by, created_by, updated_by)
+VALUES (sqlc.arg('company_id')::uuid, sqlc.arg('merchant_id')::uuid, sqlc.arg('year')::int, sqlc.arg('month')::int,
+        sqlc.arg('status')::text, sqlc.narg('note')::text, now(), sqlc.arg('user_id')::uuid,
+        sqlc.arg('user_id')::uuid, sqlc.arg('user_id')::uuid)
+ON CONFLICT (merchant_id, period_year, period_month) DO UPDATE
+SET status = EXCLUDED.status,
+    note = EXCLUDED.note,
+    submitted_at = now(),
+    submitted_by = EXCLUDED.submitted_by,
+    updated_by = EXCLUDED.updated_by
+RETURNING id, company_id, merchant_id, period_year, period_month, status, note, submitted_at, submitted_by;
