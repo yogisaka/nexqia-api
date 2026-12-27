@@ -29,6 +29,10 @@ func cashierAccountListJSON(r sqlcgen.ListCashierAccountsRow, loc *time.Location
 	if r.MedicalRecordNo.Valid {
 		mrn = r.MedicalRecordNo.String
 	}
+	receiptPaymentID := any(nil)
+	if r.ReceiptPaymentID.Valid {
+		receiptPaymentID = r.ReceiptPaymentID.String()
+	}
 	return gin.H{
 		"admission_id":     r.AdmissionID.String(),
 		"visit_no":         r.VisitNo,
@@ -39,9 +43,10 @@ func cashierAccountListJSON(r sqlcgen.ListCashierAccountsRow, loc *time.Location
 			"full_name":         r.FullName,
 			"medical_record_no": mrn,
 		},
-		"patient_total": numStr2(r.PatientTotal),
-		"balance":       numStr2(r.Balance),
-		"status":        r.PayStatus,
+		"patient_total":      numStr2(r.PatientTotal),
+		"balance":            numStr2(r.Balance),
+		"status":             r.PayStatus,
+		"receipt_payment_id": receiptPaymentID,
 	}
 }
 

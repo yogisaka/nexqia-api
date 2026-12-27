@@ -431,3 +431,76 @@ func TestCashierAccounts_AmountFormat(t *testing.T) {
 		t.Fatalf("sen = status %v, %v / %v, want paid 150309.25 / 0.25", r["status"], r["patient_total"], r["balance"])
 	}
 }
+
+// TestCashierAccounts_ReceiptPaymentID — receipt_payment_id baris daftar
+// (spec §T.4(f) diamend 27 Des, KEPUTUSAN USER 26 Des 22.30): lunas = id
+// kwitansi terakhir yang belum dibatalkan; unpaid = null; kwitansi dibatalkan
+// → null lagi.
+func TestCashierAccounts_ReceiptPaymentID(t *testing.T) {
+	w := kasNewWorld(t, "acc.rpid")
+	payOpenSession(t, w)
+
+	// SATU list default untuk kedua kunjungan — dua list membuat recompute
+	// saat void menghitung ulang charge dengan list baru (price_missing,
+	// pola accSeedTwoChargeVisit).
+	listID := plCreateList(t, w.qeEnv, "BILACCR", "", "", "")
+	itemID := plCreateItem(t, w.qeEnv, "BILACCR-ITEM", "consultation")
+	compID := plCreateComponent(t, w.qeEnv, "BILACCR-COMP")
+	if st, out := plSetPrice(t, w.qeEnv, listID, itemID, plToday(w.qeEnv, 0), map[string]string{compID: "185000.00"}); st != http.StatusOK {
+		t.Fatalf("set price = %d %v", st, out)
+	}
+	if st, out := qeRequest(t, w.qeEnv, http.MethodPatch, "/api/v1/merchants/"+w.merchantID+"/billing-profile",
+		map[string]any{"default_price_list_id": listID}); st != http.StatusOK {
+		t.Fatalf("set default list = %d %v", st, out)
+	}
+
+	_, admPaid := bilNewPersonAndVisit(t, w.qeEnv, "ACCR1", "Pasien Acc Kwitansi")
+	_, admUnpaid := bilNewPersonAndVisit(t, w.qeEnv, "ACCR2", "Pasien Acc Kwitansi Belum")
+	for _, adm := range []string{admPaid, admUnpaid} {
+		st, out := qeRequest(t, w.qeEnv, http.MethodPost, "/api/v1/admissions/"+adm+"/charges",
+			map[string]any{"service_item_id": itemID, "quantity": "1"})
+		payMapData(t, st, out, http.StatusCreated)
+	}
+
+	methods := payMethods(t, w.qeEnv)
+	status, out := payPostPayment(t, w.qeEnv, admPaid, map[string]any{
+		"lines":      []map[string]any{payMethodBody(methods, "cash", "185000.00", nil)},
+		"request_id": payReqID(),
+	})
+	data := payMapData(t, status, out, http.StatusCreated)
+	payment, _ := data["payment"].(map[string]any)
+	if payment == nil || payment["id"] == nil {
+		t.Fatalf("payment response = %v, want data.payment.id", data)
+	}
+	paymentID := payment["id"].(string)
+
+	// baris lunas membawa id kwitansi; baris unpaid null.
+	st, o := accList(t, w.qeEnv, "?status=all")
+	d := payMapData(t, st, o, http.StatusOK)
+	byID := map[string]map[string]any{}
+	for _, r := range accRows(t, d) {
+		byID[r["admission_id"].(string)] = r
+	}
+	if got := byID[admPaid]["receipt_payment_id"]; got != paymentID {
+		t.Fatalf("paid receipt_payment_id = %v, want %v", got, paymentID)
+	}
+	if got := byID[admUnpaid]["receipt_payment_id"]; got != nil {
+		t.Fatalf("unpaid receipt_payment_id = %v, want null", got)
+	}
+
+	// kwitansi dibatalkan → null lagi (status akun kembali unpaid — paid kosong).
+	st, o = voidPost(t, w.qeEnv, paymentID, map[string]any{"reason_id": voidReasonID(t, w.qeEnv)})
+	payMapData(t, st, o, http.StatusOK)
+	st, o = accList(t, w.qeEnv, "?status=all")
+	d = payMapData(t, st, o, http.StatusOK)
+	byID = map[string]map[string]any{}
+	for _, r := range accRows(t, d) {
+		byID[r["admission_id"].(string)] = r
+	}
+	if got := byID[admPaid]["receipt_payment_id"]; got != nil {
+		t.Fatalf("voided receipt_payment_id = %v, want null", got)
+	}
+	if byID[admPaid]["status"] != "unpaid" {
+		t.Fatalf("voided status = %v, want unpaid", byID[admPaid]["status"])
+	}
+}

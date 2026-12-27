@@ -50,7 +50,15 @@ bucketed AS (
     FROM calc
 )
 SELECT admission_id, visit_no, visit_date, visit_at, admission_status, full_name, medical_record_no,
-       patient_total::numeric(15,2) AS patient_total, balance::numeric(15,2) AS balance, pay_status
+       patient_total::numeric(15,2) AS patient_total, balance::numeric(15,2) AS balance, pay_status,
+       -- Kwitansi TERAKHIR yang belum dibatalkan (spec §T.4(f) diamend 27 Des,
+       -- KEPUTUSAN USER 26 Des 22.30): aksi "Cetak kwitansi" baris lunas daftar.
+       (SELECT pay.id FROM operations.payment pay
+        WHERE pay.admission_id = bucketed.admission_id
+          AND pay.doc_kind = 'receipt'
+          AND NOT EXISTS (SELECT 1 FROM operations.payment_void pv WHERE pv.payment_id = pay.id)
+        ORDER BY pay.recorded_at DESC, pay.id DESC
+        LIMIT 1) AS receipt_payment_id
 FROM bucketed
 WHERE (sqlc.narg(status)::text IS NULL OR pay_status = sqlc.narg(status))
   AND (sqlc.narg(date_from)::date IS NULL OR visit_date >= sqlc.narg(date_from))
